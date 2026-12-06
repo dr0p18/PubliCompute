@@ -31,6 +31,7 @@ use crate::{
     contribution::{Contribution, PreferenceMode, ModelSelection},
     engine::supervisor::EngineState,
     gpu::Telemetria,
+    models::{ModelPaths, Store},
 };
 
 /// Minimum interval between accepted preference changes.
@@ -382,7 +383,7 @@ pub struct Control {
     pub engine: watch::Receiver<EngineState>,
     model: Mutex<ModelState>,
     last_change: Mutex<Option<Instant>>,
-    store: Option<Arc<crate::models::Store>>,
+    store: Option<Arc<Store>>,
     stage_only: bool,
     stages: OnceLock<Arc<crate::stages::Stages>>,
     update_required: OnceLock<String>,
@@ -390,7 +391,7 @@ pub struct Control {
 
 struct ModelState {
     reference: ModelRef,
-    path: Option<PathBuf>,
+    paths: Option<ModelPaths>,
     error: Option<String>,
     verifying: bool,
     needs_repair: bool,
@@ -450,14 +451,14 @@ impl Control {
         live: Arc<Live>,
         engine: watch::Receiver<EngineState>,
         model: ModelRef,
-        model_path: Option<PathBuf>,
+        paths: Option<ModelPaths>,
     ) -> Self {
         Self {
             contribution, gpu, live, engine, last_change: Mutex::new(None), store: None,
             stage_only: false, stages: OnceLock::new(),
             update_required: OnceLock::new(),
             model: Mutex::new(ModelState {
-                reference: model, path: model_path, error: None, verifying: false, needs_repair: false,
+                reference: model, paths, error: None, verifying: false, needs_repair: false,
             }),
         }
     }
@@ -480,7 +481,7 @@ impl Control {
         self.live.notify();
     }
 
-    pub fn with_models(mut self, store: Option<Arc<crate::models::Store>>, error: Option<String>) -> Arc<Self> {
+    pub fn with_models(mut self, store: Option<Arc<Store>>, error: Option<String>) -> Arc<Self> {
         self.store = store;
         self.model.get_mut().unwrap().error = error;
         Arc::new(self)
@@ -491,8 +492,8 @@ impl Control {
         self.live.notify();
     }
 
-    pub fn model_verified(&self, reference: ModelRef, path: Option<PathBuf>, error: Option<String>, needs_repair: bool) {
-        *self.model.lock().unwrap() = ModelState { reference, path, error, verifying: false, needs_repair };
+    pub fn model_verified(&self, reference: ModelRef, paths: Option<ModelPaths>, error: Option<String>, needs_repair: bool) {
+        *self.model.lock().unwrap() = ModelState { reference, paths, error, verifying: false, needs_repair };
         self.live.notify();
     }
 
@@ -526,7 +527,7 @@ impl Control {
         let loaded = self.model_loaded(&active, engine, !self.gpu.unavailable());
         let mut models = Vec::new();
         if !model.model_id.is_empty() {
-            let bytes = active.path.as_ref().and_then(|p| std::fs::symlink_metadata(p).ok()).filter(|m| m.is_file()).map(|m| m.len()).unwrap_or(0);
+            let bytes = active.paths.as_ref().map_or(0, ModelPaths::size_bytes);
             let state = if loaded {
                 "ready"
             } else if self.stage_only && active.weights_ready() {
@@ -539,9 +540,12 @@ impl Control {
         }
         if self.store.is_some() {
             models.extend(crate::models::MANIFEST.iter()
-                .filter(|m| m.id != selected.id || m.quant != selected.quant || Some(m.sha256.as_str()) != selected.weights_sha256.as_deref())
-                .map(|m| LocalModel { id: m.id.clone(), quant: m.quant.clone(), weights_sha256: Some(m.sha256.clone()),
-                    state: "available", loaded: false, bytes: m.bytes }));
+                .filter_map(|m| {
+                    let weights_sha256 = Some(m.weights_sha256());
+                    (m.id != selected.id || m.quant != selected.quant || weights_sha256 != selected.weights_sha256)
+                        .then(|| LocalModel { id: m.id.clone(), quant: m.quant.clone(), weights_sha256,
+                            state: "available", loaded: false, bytes: m.total_bytes() })
+                }));
         }
         models
     }
@@ -613,10 +617,8 @@ impl Control {
                     (ModelSelection::from(&active.reference), active.needs_repair)
                 };
                 let requested = crate::models::select(&id, quant.as_deref(), weights_sha256.as_deref());
-                let sha = weights_sha256.as_deref().or_else(|| {
-                    self.store.as_ref().and(requested).map(|m| m.sha256.as_str())
-                });
-                let same_sha = sha.is_none_or(|h| active.weights_sha256.as_deref().is_some_and(|a| h.eq_ignore_ascii_case(a)));
+                let sha = weights_sha256.or_else(|| self.store.as_ref().and(requested).map(|m| m.weights_sha256()));
+                let same_sha = sha.as_deref().is_none_or(|h| active.weights_sha256.as_deref().is_some_and(|a| h.eq_ignore_ascii_case(a)));
                 if needs_repair || id != active.id || quant.as_ref().is_some_and(|q| *q != active.quant) || !same_sha {
                     let Some((store, model)) = self.store.as_ref().zip(requested) else {
                         return Err(Refusal("not_installed", format!("model {id} is not installed on this machine")));
@@ -680,7 +682,7 @@ impl ModelState {
     }
 
     fn weights_ready(&self) -> bool {
-        self.path.is_some() && self.verified()
+        self.paths.is_some() && self.verified()
     }
 
     fn engine_name(&self, engine: EngineState) -> &'static str {
@@ -954,7 +956,7 @@ mod tests {
         let contribution = Contribution::open(dir, pref).unwrap();
         let (engine_tx, engine_rx) = watch::channel(EngineState::Ready);
         let model = ModelRef { model_id: "qwen".into(), quantization: "Q4_K_M".into(), weights_sha256: vec![] };
-        let control = Arc::new(Control::new(contribution, Arc::new(Telemetria::default()), Live::new(), engine_rx, model, Some(dir.join("model.gguf"))));
+        let control = Arc::new(Control::new(contribution, Arc::new(Telemetria::default()), Live::new(), engine_rx, model, Some(ModelPaths::single(dir.join("model.gguf")))));
         (control, engine_tx)
     }
 
@@ -1192,8 +1194,8 @@ mod tests {
     #[tokio::test]
     async fn pause_and_farm_cancel_a_pending_download() {
         let store = crate::models::tests::fixture_store("control-model-cancel");
-        let model = crate::models::find("qwen3.6-35b-a3b", None).unwrap();
-        fs::File::create(store.partial(model)).unwrap().set_len(model.bytes - 1).unwrap();
+        let model = crate::models::find("qwen4-35b-a3b", None).unwrap();
+        crate::models::tests::partial_weights(&store, model, 1);
         let dir = super::pause_tests::data_dir("control-model-cancel");
         let (test, _) = test_control(&dir);
         let control = Control::new(test.contribution.clone(), test.gpu.clone(), test.live.clone(),
@@ -1204,7 +1206,7 @@ mod tests {
         ] {
             let (sent, ready) = tokio::sync::oneshot::channel();
             let response = control.handle(Request::Preference {
-                mode: "use".into(), model: Some("qwen3.6-35b-a3b".into()), quant: None, weights_sha256: None,
+                mode: "use".into(), model: Some("qwen4-35b-a3b".into()), quant: None, weights_sha256: None,
             }, Some(ready)).await;
             assert_eq!(response["state"], "downloading");
             assert_eq!(control.live.changes.inventory().unwrap().status(), publicompute_proto::node::ModelStatus::Downloading);
@@ -1293,15 +1295,14 @@ mod pause_tests {
         let dir = data_dir("paused-download");
         let store = Arc::new(crate::models::Store::new(&dir));
         store.prepare().unwrap();
-        let base = crate::models::find("qwen3.6-35b-a3b", None).unwrap();
-        let model = crate::models::MANIFEST.iter().find(|m| m.id == base.id && m.sha256 != base.sha256).unwrap();
+        let model = crate::models::find("qwen4-35b-a3b", None).unwrap();
         let preference = Preference {
             modo: PreferenceMode::Usage,
             model: Some(model.into()),
             revision: 0,
         };
         let saved = Contribution::open(&dir, preference).unwrap().preference();
-        fs::File::create(store.partial(model)).unwrap().set_len(model.bytes - 1).unwrap();
+        crate::models::tests::partial_weights(&store, model, 1);
         let live = Live::open(&dir).unwrap();
         assert_eq!(live.save_pause(true, || {}).await["ok"], true);
         drop(live);
@@ -1323,7 +1324,7 @@ mod pause_tests {
         let download = live.changes.inventory().unwrap();
         assert_eq!(download.status(), publicompute_proto::node::ModelStatus::Downloading);
         assert_eq!(download.model, Some(model.reference()));
-        assert_eq!(download.downloaded_bytes, model.bytes - 1);
+        assert_eq!(download.downloaded_bytes, model.total_bytes() - 1);
         assert_eq!(contribution.preference(), saved);
         assert_eq!(control.handle(Request::Pause { active: true }, None).await["ok"], true);
         fs::remove_dir_all(dir).unwrap();
@@ -1331,28 +1332,29 @@ mod pause_tests {
 
     #[tokio::test]
     async fn use_switches_weights_when_only_the_sha256_changes() {
-        let dir = data_dir("switch-variant");
+        let dir = data_dir("switch-weights");
         let store = Arc::new(crate::models::Store::new(&dir));
         store.prepare().unwrap();
-        let base = crate::models::find("qwen3.6-35b-a3b", None).unwrap();
-        let draft = crate::models::MANIFEST.iter().find(|m| m.id == base.id && m.sha256 != base.sha256).unwrap();
+        let model = crate::models::find("qwen4-35b-a3b", None).unwrap();
+        let mut active = model.reference();
+        active.weights_sha256 = vec![0xaa; 32];
         let contribution = Contribution::open(&dir, Preference {
-            modo: PreferenceMode::Usage, model: Some(base.into()), revision: 0,
+            modo: PreferenceMode::Usage, model: Some((&active).into()), revision: 0,
         }).unwrap();
-        fs::File::create(store.partial(draft)).unwrap().set_len(draft.bytes - 1).unwrap();
+        crate::models::tests::partial_weights(&store, model, 1);
         let live = Live::open(&dir).unwrap();
         let (_engine, engine_rx) = watch::channel(EngineState::Parked);
         let control = Control::new(contribution, Arc::new(Telemetria::default()), live.clone(), engine_rx,
-            base.reference(), Some(store.path(base))).with_models(Some(store.clone()), None);
+            active, Some(ModelPaths::single(dir.join("active.gguf")))).with_models(Some(store.clone()), None);
         let _worker = store.worker.lock().await;
         let response = control.handle(Request::Preference {
-            mode: "use".into(), model: Some(draft.id.clone()), quant: Some(draft.quant.clone()),
-            weights_sha256: Some(draft.sha256.clone()),
+            mode: "use".into(), model: Some(model.id.clone()), quant: Some(model.quant.clone()),
+            weights_sha256: Some(model.weights_sha256()),
         }, None).await;
         assert_eq!(response["state"], "downloading");
         let download = live.changes.inventory().unwrap();
-        assert_eq!(download.model, Some(draft.reference()));
-        assert_eq!(download.downloaded_bytes, draft.bytes - 1);
+        assert_eq!(download.model, Some(model.reference()));
+        assert_eq!(download.downloaded_bytes, model.total_bytes() - 1);
         assert_eq!(control.handle(Request::Pause { active: true }, None).await["ok"], true);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1397,8 +1399,8 @@ mod pause_tests {
         }).unwrap();
         let (_engine, engine_rx) = watch::channel(EngineState::Ready);
         let store = crate::models::tests::fixture_store("model-cancel-write-failure");
-        let model = crate::models::find("qwen3.6-35b-a3b", None).unwrap();
-        fs::File::create(store.partial(model)).unwrap().set_len(model.bytes - 1).unwrap();
+        let model = crate::models::find("qwen4-35b-a3b", None).unwrap();
+        crate::models::tests::partial_weights(&store, model, 1);
         let control = Control::new(contribution.clone(), Arc::new(Telemetria::default()), live.clone(), engine_rx, ModelRef::default(), None)
             .with_models(Some(store), None);
         let (sent, ready) = tokio::sync::oneshot::channel();

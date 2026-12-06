@@ -220,10 +220,14 @@ pub fn status_line(s: &Status) -> (String, Tone) {
         "WAITING_PEERS" => (detail_or(&c.detail, format!("Waiting for other cards to form a chain of {chosen}")), Plain),
         "CHAIN_FULL" => (detail_or(&c.detail, format!("The chains of {chosen} are full — waiting for a seat")), Plain),
         "NETWORK_BELOW_STANDARD" => (
-            detail_or(&c.detail, "Network below the chain standard (100 Mbit/s each way, 25 ms)".into()),
+            detail_or(&c.detail, "Network below the chain standard (100 Mbit/s each way, 60 ms)".into()),
             Warn,
         ),
         "VRAM_TOO_SMALL" => (detail_or(&c.detail, format!("This card cannot hold a stage of {chosen}")), Warn),
+        "INSUFFICIENT_RAM" => (
+            detail_or(&c.detail, format!("Not enough RAM on this PC to run the first stage of {chosen}")),
+            Warn,
+        ),
         "NAT_BLOCKED" => (
             detail_or(&c.detail, "The router blocks incoming connections — the card cannot join a chain".into()),
             Warn,

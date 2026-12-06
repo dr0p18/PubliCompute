@@ -32,6 +32,7 @@ use std::{io::Read, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use anyhow::{bail, Context, Result};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use contribution::{Contribution, ModelSelection, Preference, PreferenceMode};
+use models::ModelPaths;
 use publicompute_proto::common::{EngineKind, ModelRef, Money};
 use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
@@ -338,9 +339,8 @@ fn run_command(args: Args) -> Result<i32> {
 fn install_preference(data_dir: &std::path::Path, choice: &str, weights_sha256: Option<&str>) -> Result<()> {
     let id = match choice {
         "free" => None,
-        "medio" => Some("qwen3.6-35b-a3b"),
-        "deepseek" => Some("deepseek-v4-flash"),
-        _ => bail!("expected medio, deepseek or free"),
+        "qwen4" => Some("qwen4-35b-a3b"),
+        _ => bail!("expected qwen4 or free"),
     };
     if id.is_none() && weights_sha256.is_some() {
         bail!("--weights-sha256 requires a model choice");
@@ -352,7 +352,7 @@ fn install_preference(data_dir: &std::path::Path, choice: &str, weights_sha256: 
         let entry = models::select(id, None, weights_sha256).context("installer model variant is absent from the manifest")?;
         let store = models::Store::new(data_dir);
         store.prepare()?;
-        println!("{id} needs {:.1} GiB of disk space for its weights.", models::gib(entry.bytes));
+        println!("{id} needs {:.1} GiB of disk space for its weights.", models::gib(entry.total_bytes()));
         let space = store.download_size(entry).and_then(|missing| match missing {
             Some(bytes) => store.space(bytes),
             None => Ok(()),
@@ -507,7 +507,7 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
         live.clone(),
         engine_rx,
         initial,
-        args.model_path.clone(),
+        args.model_path.clone().map(ModelPaths::single),
     ).stage_only(stage_only).with_models(store.clone(), model_error.clone());
     control.verifying_weights(store.is_some() || args.model_path.is_some());
     listener.serve(control.clone())?;
@@ -538,14 +538,14 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
             _ = uscita_rx.wait_for(|stop| *stop) => Ok(None),
         }
     };
-    let StartupWeights { model, path, restored, error, needs_repair } =
+    let StartupWeights { model, paths, restored, error, needs_repair } =
         match while_offline(&live, store.as_ref(), &contribution, verify).await {
             None => return Ok(MODEL_SWITCH_EXIT_CODE),
             Some(Ok(None)) => return Ok(0),
             Some(Ok(Some(verified))) => verified,
             Some(Err(err)) => return Err(err),
         };
-    args.model_path = path;
+    args.model_path = paths.as_ref().map(|p| p.model.clone());
     if let Some(error) = error {
         model_error = Some(model_error.map_or_else(|| error.clone(), |prior| format!("{prior}; {error}")));
     }
@@ -556,7 +556,6 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
             if model.model_id.is_empty() && preference.modo == PreferenceMode::Usage {
                 let requested = preference.model.as_ref().and_then(ModelSelection::manifest_entry);
                 if requested.is_none() {
-                    // A preference from an older release may name weights we no longer serve.
                     contribution.imposta(PreferenceMode::Free, None)?;
                 }
             } else if !model.model_id.is_empty() {
@@ -569,7 +568,7 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
                 }
             }
         }
-        control.model_verified(model.clone(), args.model_path.clone(), model_error, needs_repair);
+        control.model_verified(model.clone(), paths.clone(), model_error, needs_repair);
         control.resume_saved_model();
     }
     if needs_repair {
@@ -679,7 +678,7 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
         Some(bin) if stage_only || managed_gpu => {
             Some(stages::Stages::new(stages::StagesConfig {
                 stage_bin: bin.clone(),
-                model_path: args.model_path.clone().context("--stage-bin requires --model-path pointing to the full GGUF")?,
+                model: paths.clone().or_else(|| args.model_path.clone().map(ModelPaths::single)).context("--stage-bin requires --model-path pointing to the full GGUF")?,
                 weights_sha256: model.weights_sha256.clone(),
                 log_dir: args.stage_log_dir.clone().unwrap_or_else(|| args.data_dir.join("stadi")),
                 threads: args.stage_threads,
@@ -835,7 +834,7 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
         slots: args.slots as usize,
         contribution,
         gpu: telemetria_gpu,
-        model_path: args.model_path.clone(),
+        model_paths: paths,
         output: uscita_rx.clone(),
         live,
         model_store: store,
@@ -1071,7 +1070,7 @@ async fn sleep_or_stop(stop: &tokio::sync::watch::Receiver<bool>, output: &tokio
 
 struct StartupWeights {
     model: ModelRef,
-    path: Option<PathBuf>,
+    paths: Option<ModelPaths>,
     restored: Option<models::ActiveModel>,
     error: Option<String>,
     needs_repair: bool,
@@ -1091,7 +1090,7 @@ fn verify_startup_weights(
                 || pref.model.as_ref().is_none_or(|m| m.manifest_entry().is_some_and(|selected| std::ptr::eq(selected, model)))
         })) {
             Ok(Some((model, active))) => return Ok(StartupWeights {
-                model: model.reference(), path: Some(store.path(model)), restored: Some(active), error: None, needs_repair: false,
+                model: model.reference(), paths: Some(store.paths(model)), restored: Some(active), error: None, needs_repair: false,
             }),
             Ok(None) => {}
             Err(err) => {
@@ -1103,7 +1102,9 @@ fn verify_startup_weights(
     }
     let mut model = configured?;
     let mut needs_repair = false;
-    if let Some(path) = &path {
+    let mut paths = path.map(ModelPaths::single);
+    if let Some(weights) = &mut paths {
+        let path = &weights.model;
         if let Some(known) = store.model_at(path) {
             model = known.reference();
             if let Err(err) = store.verify(known, || true) {
@@ -1112,12 +1113,14 @@ fn verify_startup_weights(
                 error = Some(error.map_or_else(|| text.clone(), |prior| format!("{prior}; {text}")));
                 needs_repair = true;
             }
+            *weights = store.paths(known);
         } else {
             info!(path = %path.display(), "hashing model weights");
-            model.weights_sha256 = sha256_file(path)?;
+            let sha256 = sha256_file(path)?;
+            model.weights_sha256 = models::weights_sha256([("", models::FileRole::Trunk, sha256.as_str())]).to_vec();
         }
     }
-    Ok(StartupWeights { model, path, restored: None, error, needs_repair })
+    Ok(StartupWeights { model, paths, restored: None, error, needs_repair })
 }
 
 fn model_metadata(args: &Args) -> Result<ModelRef> {
@@ -1139,7 +1142,7 @@ fn model_metadata(args: &Args) -> Result<ModelRef> {
     Ok(ModelRef { model_id: id, quantization: args.quantization.clone(), weights_sha256: hash })
 }
 
-fn sha256_file(p: &PathBuf) -> Result<Vec<u8>> {
+fn sha256_file(p: &Path) -> Result<String> {
     let mut f = std::fs::File::open(p).with_context(|| format!("open {}", p.display()))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -1150,7 +1153,7 @@ fn sha256_file(p: &PathBuf) -> Result<Vec<u8>> {
         }
         h.update(&buf[..n]);
     }
-    Ok(h.finalize().to_vec())
+    Ok(hex::encode(h.finalize()))
 }
 
 fn parse_gpu(s: &str) -> Result<hardware::ManualGpu> {
@@ -1197,76 +1200,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn manifest_selects_variant_by_sha256() {
-        let dir = stages::tests::tempdir("install-variant");
+    fn installer_selects_manifest_weights_by_sha256() {
+        let dir = stages::tests::tempdir("install-weights");
         let store = models::Store::new(&dir);
         store.prepare().unwrap();
-        let base = models::find("qwen3.6-35b-a3b", None).unwrap();
-        let sha = "55983c5a75a1ab969824077b3bb3de4146e82a9234072b48ad4e8f92ad3fe9f1";
-        let draft = models::find_by_sha256(&base.id, Some(&base.quant), sha).unwrap();
-        assert_eq!(draft.bytes, 22_853_663_008);
-        assert_eq!(draft.file, "qwen3.6-35b-a3b-mtp-UD-Q4_K_XL.gguf");
-        assert_ne!(store.path(base), store.path(draft));
-        assert_ne!(store.partial(base), store.partial(draft));
-        for (model, partial) in [(base, 1), (draft, 3)] {
-            std::fs::File::create(store.partial(model)).unwrap().set_len(partial).unwrap();
-            assert_eq!(store.download_size(model).unwrap(), Some(model.bytes - partial));
-            models::tests::cached_weights(&store, model);
-        }
-        let uppercase = sha.to_ascii_uppercase();
+        let model = models::find("qwen4-35b-a3b", None).unwrap();
+        let file = model.primary_file();
+        assert!(models::select(&model.id, Some(&model.quant), Some(&file.sha256)).is_none());
+        std::fs::File::create(store.file_partial(file)).unwrap().set_len(3).unwrap();
+        assert_eq!(store.download_size(model).unwrap(), Some(model.total_bytes() - 3));
+        models::tests::cached_weights(&store, model);
+
+        let fingerprint = model.weights_sha256();
+        let uppercase = fingerprint.to_ascii_uppercase();
         let args = Args::try_parse_from([
-            "publicompute-agent", "--data-dir", dir.to_str().unwrap(), "install-preference", "medio",
+            "publicompute-agent", "--data-dir", dir.to_str().unwrap(), "install-preference", "qwen4",
             "--weights-sha256", &uppercase,
         ]).unwrap();
         assert_eq!(run_command(args).unwrap(), 0);
         let initial = Preference { modo: PreferenceMode::Free, model: None, revision: 0 };
-        let saved = Contribution::open(&dir, initial.clone()).unwrap().preference();
-        assert_eq!(saved.model.as_ref().unwrap().weights_sha256.as_deref(), Some(sha));
+        let saved = Contribution::open(&dir, initial).unwrap();
+        let preference = saved.preference();
+        assert_eq!(preference.model.as_ref().unwrap().weights_sha256.as_deref(), Some(fingerprint.as_str()));
 
-        store.save_active(base, None).unwrap();
+        store.save_active(model, None).unwrap();
         let restarted = models::Store::new(&dir);
-        let configured = || Ok(ModelRef::default());
-        let stale = verify_startup_weights(&restarted, true, configured(), None, Some(&saved)).unwrap();
-        assert!(stale.path.is_none());
-        store.save_active(draft, None).unwrap();
-        let saved = Contribution::open(&dir, initial).unwrap();
-        let weights = verify_startup_weights(&restarted, true, configured(), None, Some(&saved.preference())).unwrap();
-        assert_eq!(weights.path, Some(store.path(draft)));
-        assert_eq!(weights.model, draft.reference());
-        assert_eq!(saved.to_proto(&[base.reference(), weights.model]).model, Some(draft.reference()));
-        for model in [base, draft] {
-            // A cancelled verification only succeeds if both fingerprints survived in the cache.
-            restarted.verify(model, || false).unwrap();
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn old_preference_without_sha256_selects_base_weights() {
-        let dir = stages::tests::tempdir("install-legacy-preference");
-        let store = models::Store::new(&dir);
-        store.prepare().unwrap();
-        let base = models::find("qwen3.6-35b-a3b", None).unwrap();
-        let draft = models::MANIFEST.iter().find(|m| m.id == base.id && m.sha256 != base.sha256).unwrap();
-        for model in [base, draft] {
-            models::tests::cached_weights(&store, model);
-        }
-        std::fs::write(dir.join("contributo.json"), br#"{
-            "modo":"uso","modello":{"id":"qwen3.6-35b-a3b","quant":"UD-Q4_K_XL"},"revisione":123
-        }"#).unwrap();
-        let initial = Preference { modo: PreferenceMode::Free, model: None, revision: 0 };
-        let saved = Contribution::open(&dir, initial).unwrap();
-        assert_eq!(saved.to_proto(&[draft.reference(), base.reference()]).model, Some(base.reference()));
-        assert!(saved.to_proto(&[draft.reference()]).model.unwrap().weights_sha256.is_empty());
-        let configured = || Ok(ModelRef::default());
-        store.save_active(draft, None).unwrap();
-        assert!(verify_startup_weights(&store, true, configured(), None, Some(&saved.preference())).unwrap().path.is_none());
-
-        std::fs::write(dir.join("active-model.json"), br#"{"id":"qwen3.6-35b-a3b","quant":"UD-Q4_K_XL"}"#).unwrap();
-        let weights = verify_startup_weights(&store, true, configured(), None, Some(&saved.preference())).unwrap();
-        assert_eq!(weights.path, Some(store.path(base)));
-        assert_eq!(weights.model, base.reference());
+        let weights = verify_startup_weights(&restarted, true, Ok(ModelRef::default()), None, Some(&preference)).unwrap();
+        assert_eq!(weights.paths, Some(store.paths(model)));
+        assert_eq!(weights.model, model.reference());
+        assert_eq!(saved.to_proto(&[weights.model]).model, Some(model.reference()));
+        restarted.verify(model, || false).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1276,38 +1239,28 @@ mod tests {
         let dir = stages::tests::tempdir("install-preference");
         let store = models::Store::new(&dir);
         store.prepare().unwrap();
-        let medium = models::find("qwen3.6-35b-a3b", None).unwrap();
-        let deepseek = models::find("deepseek-v4-flash", None).unwrap();
-        for model in [medium, deepseek] {
-            models::tests::cached_weights(&store, model);
-        }
+        let model = models::find("qwen4-35b-a3b", None).unwrap();
+        models::tests::cached_weights(&store, model);
         let args = |choice| Args::try_parse_from([
             "publicompute-agent", "--data-dir", dir.to_str().unwrap(), "install-preference", choice,
         ]).unwrap();
         let initial = Preference { modo: PreferenceMode::Free, model: None, revision: 0 };
-        assert_eq!(run_command(args("medio")).unwrap(), 0);
+        assert_eq!(run_command(args("qwen4")).unwrap(), 0);
         let preference = Contribution::open(&dir, initial.clone()).unwrap().preference();
         assert_eq!(preference.modo, PreferenceMode::Usage);
-        assert_eq!(preference.model.as_ref().unwrap().id, medium.id);
+        assert_eq!(preference.model.as_ref().unwrap().id, model.id);
 
-        // A completed use request survives a restart under the same preference.
-        store.save_active(deepseek, Some(preference.revision)).unwrap();
-        let configured = || model_metadata(&Args::try_parse_from(["publicompute-agent"]).unwrap());
-        let weights = verify_startup_weights(&store, true, configured(), None, Some(&preference)).unwrap();
-        assert_eq!(weights.model.model_id, deepseek.id);
-        assert_eq!(weights.path, Some(store.path(deepseek)));
-
-        assert_eq!(run_command(args("medio")).unwrap(), 0);
-        let preference = Contribution::open(&dir, initial.clone()).unwrap().preference();
-        let weights = verify_startup_weights(&store, true, configured(), None, Some(&preference)).unwrap();
-        assert!(weights.model.model_id.is_empty());
-        assert!(weights.path.is_none());
-
+        store.save_active(model, Some(preference.revision)).unwrap();
         assert_eq!(run_command(args("free")).unwrap(), 0);
-        let preference = Contribution::open(&dir, initial).unwrap().preference();
-        assert_eq!(preference.modo, PreferenceMode::Free);
-        assert!(preference.model.is_none());
-        assert!(store.installed(deepseek).unwrap());
+        let updated = Contribution::open(&dir, initial).unwrap().preference();
+        let weights = verify_startup_weights(&store, true, Ok(ModelRef::default()), None, Some(&updated)).unwrap();
+        assert_eq!(weights.paths, Some(store.paths(model)));
+        assert_eq!(weights.model, model.reference());
+        assert_eq!(weights.restored.unwrap().use_revision, Some(preference.revision));
+        assert_ne!(updated.revision, preference.revision);
+        assert_eq!(updated.modo, PreferenceMode::Free);
+        assert!(updated.model.is_none());
+        assert!(store.installed(model).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

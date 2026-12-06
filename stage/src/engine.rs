@@ -18,6 +18,7 @@ pub fn slot(gruppo: u32, locale: u32) -> u32 {
 
 pub struct EngineOptions {
     pub model: String,
+    pub shards: Vec<String>,
     pub layer_start: i32,
     /// -1 = through the last layer.
     pub layer_end: i32,
@@ -39,6 +40,7 @@ pub struct EngineOptions {
     /// Load the tail's draft block and allocate a separate draft context for
     /// each group. The main context exposes hidden states for feeding it.
     pub mtp: bool,
+    pub mtp_model: Option<String>,
     /// Cache types and FlashAttention mode requested for every main context and draft context.
     pub cache: CacheConfig,
 }
@@ -175,6 +177,7 @@ pub struct Engine {
     pub per_ctx: Vec<u32>,
     /// One draft context per group when the tail loads the draft block.
     ctxs_mtp: Vec<*mut sys::llama_context>,
+    sidecar: *mut sys::llama_model,
     /// MTP context of the last MTP batch (for `mtp_logits`).
     ultimo_mtp: usize,
     /// Width of the hidden state the MTP block takes with each token (`llama_model_n_embd_out`); 0 without MTP.
@@ -237,11 +240,64 @@ unsafe extern "C" fn log_silenzioso(livello: u32, text: *const c_char, _: *mut s
     }
 }
 
+unsafe fn model_architecture(model: *const sys::llama_model) -> String {
+    let mut buf = [0u8; 128];
+    let n = sys::llama_model_meta_val_str(model, c"general.architecture".as_ptr(), buf.as_mut_ptr().cast(), buf.len());
+    if n <= 0 || n as usize >= buf.len() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+}
+
+unsafe fn check_mtp_sidecar(trunk: *const sys::llama_model, draft: *const sys::llama_model) -> Result<(), String> {
+    let trunk_arch = model_architecture(trunk);
+    let draft_arch = model_architecture(draft);
+    if draft_arch != trunk_arch || draft_arch.is_empty() {
+        return Err(format!("architecture {draft_arch:?} does not match trunk architecture {trunk_arch:?}"));
+    }
+    let trunk_width = sys::llama_model_n_embd(trunk);
+    let draft_width = sys::llama_model_n_embd(draft);
+    if draft_width != trunk_width {
+        return Err(format!("n_embd {draft_width} does not match trunk n_embd {trunk_width}"));
+    }
+    if sys::llama_model_n_embd_out(draft) != sys::llama_model_n_embd_out(trunk) {
+        return Err("MTP hidden state width does not match the trunk".into());
+    }
+    if sys::llama_model_n_layer_nextn(draft) <= 0 {
+        return Err("GGUF has no MTP block".into());
+    }
+    if sys::llama_model_has_trunk_layers(draft) {
+        return Err("GGUF also contains trunk layers; use an MTP-only GGUF with --mtp-model".into());
+    }
+
+    // Both contexts exchange token IDs, so the vocabulary must agree at each ID.
+    let trunk_vocab = sys::llama_model_get_vocab(trunk);
+    let draft_vocab = sys::llama_model_get_vocab(draft);
+    let n_vocab = sys::llama_vocab_n_tokens(trunk_vocab);
+    if sys::llama_vocab_n_tokens(draft_vocab) != n_vocab || sys::llama_vocab_type(draft_vocab) != sys::llama_vocab_type(trunk_vocab) {
+        return Err("vocabulary type or size does not match the trunk".into());
+    }
+    for token in 0..n_vocab {
+        let draft_text = CStr::from_ptr(sys::llama_vocab_get_text(draft_vocab, token));
+        let trunk_text = CStr::from_ptr(sys::llama_vocab_get_text(trunk_vocab, token));
+        if draft_text != trunk_text
+            || sys::llama_vocab_get_attr(draft_vocab, token) != sys::llama_vocab_get_attr(trunk_vocab, token)
+            || sys::llama_vocab_is_eog(draft_vocab, token) != sys::llama_vocab_is_eog(trunk_vocab, token)
+        {
+            return Err(format!("vocabulary token {token} does not match the trunk"));
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Load the requested layer range and allocate a context for each group.
     /// Return an error if loading fails, a requested draft block is unavailable,
     /// or a context cannot honor the requested attention cache settings.
     pub fn load(o: &EngineOptions) -> Result<Engine, String> {
+        if o.mtp && o.mtp_model.is_some() {
+            return Err("--mtp and --mtp-model are mutually exclusive".into());
+        }
         // Validate the requested FlashAttention mode before loading the model.
         let flash_attn_requested = o.cache.requested_flash_attn()?;
         init_backend();
@@ -252,7 +308,14 @@ impl Engine {
             mp.layer_start = o.layer_start;
             mp.layer_end = o.layer_end;
             mp.load_mtp = o.mtp;
-            let model = sys::llama_model_load_from_file(path.as_ptr(), mp);
+            let model = if o.shards.is_empty() {
+                sys::llama_model_load_from_file(path.as_ptr(), mp)
+            } else {
+                let shards = o.shards.iter().map(|p| CString::new(p.as_str()).map_err(|_| "shard path contains a NUL byte"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut paths: Vec<_> = std::iter::once(&path).chain(&shards).map(|p| p.as_ptr()).collect();
+                sys::llama_model_load_from_splits(paths.as_mut_ptr(), paths.len(), mp)
+            };
             if model.is_null() {
                 return Err(format!(
                     "cannot load {} (layer [{}, {})){}",
@@ -281,6 +344,7 @@ impl Engine {
                 n_batch: o.n_batch as usize,
                 per_ctx: Vec::new(),
                 ctxs_mtp: Vec::new(),
+                sidecar: std::ptr::null_mut(),
                 ultimo_mtp: 0,
                 mtp_state_width: 0,
                 mtp_stato_uscita: false,
@@ -288,11 +352,29 @@ impl Engine {
                 esperti_persi: 0,
                 esperti_ult: Vec::new(),
             };
-            if o.mtp {
-                // Only create draft contexts if the native loader could load the block.
+            let draft_model = if let Some(path) = &o.mtp_model {
+                if !m.tail {
+                    return Err("--mtp-model requires the tail".into());
+                }
+                let c_path = CString::new(path.as_str()).map_err(|_| "MTP model path contains a NUL byte")?;
+                let mut params = sys::llama_model_default_params();
+                params.n_gpu_layers = o.ngl;
+                params.load_mtp = true;
+                m.sidecar = sys::llama_model_load_from_file(c_path.as_ptr(), params);
+                if m.sidecar.is_null() {
+                    return Err(format!("cannot load MTP sidecar {path}"));
+                }
+                check_mtp_sidecar(model, m.sidecar).map_err(|e| format!("MTP sidecar {path}: {e}"))?;
+                m.sidecar
+            } else if o.mtp {
                 if sys::llama_model_n_layer_nextn(model) <= 0 || !m.tail {
                     return Err(format!("{}: --mtp requires the tail of a model with MTP weights", o.model));
                 }
+                model
+            } else {
+                std::ptr::null_mut()
+            };
+            if !draft_model.is_null() {
                 m.mtp_state_width = sys::llama_model_n_embd_out(model) as usize;
             }
             // Allocate context memory for exactly the configured slots, not groups x ceil(slots / groups).
@@ -320,10 +402,10 @@ impl Engine {
                 }
                 m.ctxs.push(ctx);
                 check_context_cache(ctx, o.cache, group, "main", per_ctx)?;
-                if o.mtp {
+                if !draft_model.is_null() {
                     // Prompt rows also feed the draft cache, so keep their hidden states even
                     // when they do not request logits.
-                    sys::llama_stage_set_embeddings_nextn(ctx, true, false);
+                    sys::llama_set_embeddings_nextn(ctx, true, false);
                     let mut cm = sys::llama_context_default_params();
                     cm.n_ctx = o.ctx_per_slot * per_ctx;
                     // The last prefill batch may feed the first sampled token as one extra row.
@@ -337,7 +419,7 @@ impl Engine {
                     cm.type_k = ggml_type(o.cache.k);
                     cm.type_v = ggml_type(o.cache.v);
                     cm.flash_attn_type = flash_attn_type(flash_attn_requested);
-                    let c = sys::llama_init_from_model(model, cm);
+                    let c = sys::llama_init_from_model(draft_model, cm);
                     if c.is_null() {
                         return Err(format!("group {group} MTP context: llama_init_from_model failed ({})", o.cache.describe_requested()));
                     }
@@ -345,7 +427,7 @@ impl Engine {
                     check_context_cache(c, o.cache, group, "MTP", per_ctx)?;
                     if o.max_draft_tokens > 1 {
                         // Expose hidden state for requested rows using the logits index.
-                        sys::llama_stage_set_embeddings_nextn(c, true, true);
+                        sys::llama_set_embeddings_nextn(c, true, true);
                         m.mtp_stato_uscita = true;
                     }
                 }
@@ -367,9 +449,8 @@ impl Engine {
         }
     }
 
-    /// Only this hybrid memory layout has a verified partial restore contract.
     pub fn supports_parking(&self) -> bool {
-        self.architettura() == "qwen35moe"
+        matches!(self.architettura().as_str(), "qwen35moe" | "qwen4exp")
     }
 
     pub fn save_checkpoint(&self, slot: u32) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
@@ -428,7 +509,7 @@ impl Engine {
             return Err("MTP block is not loaded".into());
         }
         unsafe {
-            let h = sys::llama_stage_get_embeddings_nextn_ith(self.ctxs[self.last], i as i32);
+            let h = sys::llama_get_embeddings_nextn_ith(self.ctxs[self.last], i as i32);
             if h.is_null() {
                 return Err(format!("missing MTP state for row {i}"));
             }
@@ -516,7 +597,7 @@ impl Engine {
             return Err("MTP output state requires --draft-max-tokens > 1 on the tail".into());
         }
         unsafe {
-            let h = sys::llama_stage_get_embeddings_nextn_ith(self.ctxs_mtp[self.ultimo_mtp], i as i32);
+            let h = sys::llama_get_embeddings_nextn_ith(self.ctxs_mtp[self.ultimo_mtp], i as i32);
             if h.is_null() {
                 return Err(format!("missing MTP output state for row {i}"));
             }
@@ -676,12 +757,7 @@ impl Engine {
 
     /// `general.architecture` of the loaded model ("" if unreadable).
     pub fn architettura(&self) -> String {
-        let mut buf = vec![0u8; 128];
-        let n = unsafe { sys::llama_model_meta_val_str(self.model, c"general.architecture".as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len()) };
-        if n <= 0 || n as usize >= buf.len() {
-            return String::new();
-        }
-        String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+        unsafe { model_architecture(self.model) }
     }
 
     pub fn e_eog(&self, token: i32) -> bool {
@@ -705,7 +781,7 @@ impl Engine {
             return None;
         }
         let (question, _, native) = self.render_chat(msgs, false).ok()?;
-        (native && !question.is_empty() && question.len() < prompt.len() && prompt.starts_with(&question))
+        ((native || self.chat_is_qwen4()) && !question.is_empty() && question.len() < prompt.len() && prompt.starts_with(&question))
             .then_some(question.len() as u32)
     }
 
@@ -728,6 +804,10 @@ impl Engine {
         crate::service::template_uses_think_tags(effective)
     }
 
+    pub fn chat_is_qwen4(&self) -> bool {
+        self.chat_template().is_some_and(|template| crate::service::is_qwen4_template(&template.to_string_lossy()))
+    }
+
     fn render_chat(&self, msgs: &[&Message], add_assistant: bool) -> Result<(Vec<i32>, String, bool), String> {
         if msgs.is_empty() {
             return Err("empty conversation".into());
@@ -740,7 +820,9 @@ impl Engine {
             let template = self.chat_template();
             let tmpl = template.map_or(std::ptr::null(), CStr::as_ptr);
             let tmpl_testo = template.map(CStr::to_string_lossy).unwrap_or_default();
-            if self.uses_deepseek_chat_fallback(&tmpl_testo) {
+            if crate::service::is_qwen4_template(&tmpl_testo) {
+                (crate::service::qwen4_conversation(msgs.iter().copied(), add_assistant)?, false)
+            } else if self.uses_deepseek_chat_fallback(&tmpl_testo) {
                 // The local formatter supplies the chat markers for this architecture when
                 // the weight file does not provide a template.
                 (crate::service::deepseek4_conversation(msgs.iter().copied())?, false)
@@ -816,10 +898,16 @@ impl Engine {
         Ok(t)
     }
 
-    /// Token bytes. Control tokens, including EOG, produce no text.
+    /// Token bytes. Keep Qwen4's reasoning delimiters even when marked as control tokens.
     pub fn pezzo(&self, token: i32) -> Vec<u8> {
         let mut buf = vec![0u8; 64];
         unsafe {
+            if sys::llama_vocab_is_control(self.vocab, token) && self.chat_is_qwen4() {
+                let text = CStr::from_ptr(sys::llama_vocab_get_text(self.vocab, token)).to_bytes();
+                if matches!(text, b"<think>" | b"</think>") {
+                    return text.to_vec();
+                }
+            }
             let mut n = sys::llama_token_to_piece(self.vocab, token, buf.as_mut_ptr() as *mut c_char, buf.len() as i32, 0, false);
             if n < 0 {
                 buf.resize((-n) as usize, 0);
@@ -866,6 +954,9 @@ impl Drop for Engine {
         unsafe {
             for &c in self.ctxs_mtp.iter().chain(&self.ctxs) {
                 sys::llama_free(c);
+            }
+            if !self.sidecar.is_null() {
+                sys::llama_model_free(self.sidecar);
             }
             if !self.model.is_null() {
                 sys::llama_model_free(self.model);

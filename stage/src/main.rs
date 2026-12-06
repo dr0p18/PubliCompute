@@ -28,6 +28,7 @@ Commands:
 
 Common options:
   --model FILE                  Full GGUF file.
+  --shard FILE                  Additional GGUF file(s), in split order after --model (repeatable).
   --layer-start N               First layer in this stage (default 0).
   --layer-end N                 Exclusive end layer (default -1, through the final layer).
   --ngl N                       GPU layers (default 0, use 999 for all layers).
@@ -98,6 +99,7 @@ Speculative decoding:
   --draft-max-rows N            Head: stop adding draft rows once a batch reaches N rows (default 64).
   --test-mtp-depth N            Test only: request this draft depth for each step.
   --log-mtp FILE                Tail: write a binary trace of draft logits.
+  --mtp-model FILE              Tail: load the draft block from a separate GGUF.
   --mtp                         Tail: load an MTP block from the GGUF. The tail can propose up
                                 to --draft-max-tokens tokens using the recurrent draft context.
 
@@ -136,11 +138,13 @@ Middle and tail stages:
 struct Args {
     m: HashMap<String, String>,
     pos: Vec<String>,
+    shards: Vec<String>,
 }
 
 fn parse(v: &[String]) -> Result<Args, String> {
     let mut m = HashMap::new();
     let mut pos = Vec::new();
+    let mut shards = Vec::new();
     let mut i = 0;
     while i < v.len() {
         if let Some(k) = v[i].strip_prefix("--") {
@@ -151,7 +155,7 @@ fn parse(v: &[String]) -> Result<Args, String> {
             }
             if !matches!(
                 k,
-                "model" | "layer-start" | "layer-end" | "ngl" | "threads" | "slots" | "ctx-per-slot" | "groups" | "n-batch"
+                "model" | "shard" | "mtp-model" | "layer-start" | "layer-end" | "ngl" | "threads" | "slots" | "ctx-per-slot" | "groups" | "n-batch"
                     | "cache-type-k" | "cache-type-v" | "flash-attn"
                     | "log-experts" | "log-top" | "sampling-threads" | "timeout-s" | "tokens" | "seed-tolerance"
                     | "prompt" | "n-prompt" | "skip" | "max-tokens" | "block" | "temperature" | "seed"
@@ -170,14 +174,21 @@ fn parse(v: &[String]) -> Result<Args, String> {
             }
             // A following option means the value was forgotten, not that it is the value.
             let val = v.get(i + 1).filter(|x| !x.starts_with("--")).ok_or_else(|| format!("missing value for --{k}"))?;
-            m.insert(k.to_string(), val.clone());
+            if k == "shard" {
+                shards.extend(val.split(',').filter(|s| !s.is_empty()).map(String::from));
+            } else {
+                m.insert(k.to_string(), val.clone());
+            }
             i += 2;
         } else {
             pos.push(v[i].clone());
             i += 1;
         }
     }
-    let args = Args { m, pos };
+    let args = Args { m, pos, shards };
+    if args.m.contains_key("mtp") && args.m.contains_key("mtp-model") {
+        return Err("--mtp and --mtp-model are mutually exclusive".into());
+    }
     if args.num("slots", 1_u32)? == 0 {
         return Err("--slots must be positive".into());
     }
@@ -188,6 +199,14 @@ fn parse(v: &[String]) -> Result<Args, String> {
 
 #[cfg_attr(not(feature = "llama"), allow(dead_code))]
 impl Args {
+    fn mtp_flag(&self) -> Option<&'static str> {
+        if self.m.contains_key("mtp-model") {
+            Some("--mtp-model")
+        } else {
+            self.m.contains_key("mtp").then_some("--mtp")
+        }
+    }
+
     fn text(&self, k: &str) -> Option<&str> {
         self.m.get(k).map(|s| s.as_str())
     }
@@ -296,10 +315,11 @@ mod execution {
         Ok(())
     }
 
-    fn engine(a: &Args, slots: u32, mtp: bool) -> Result<Engine, String> {
+    fn engine(a: &Args, slots: u32) -> Result<Engine, String> {
         publicompute_stage::engine::set_llama_logging(a.m.contains_key("log-llama"));
         Engine::load(&EngineOptions {
             model: a.richiesto("model")?,
+            shards: a.shards.clone(),
             layer_start: a.num("layer-start", 0)?,
             layer_end: a.num("layer-end", -1)?,
             ngl: a.num("ngl", 0)?,
@@ -310,7 +330,8 @@ mod execution {
             n_batch: a.num("n-batch", 512)?,
             experts: a.m.contains_key("log-experts"),
             max_draft_tokens: a.num("draft-max-tokens", 0)?,
-            mtp,
+            mtp: a.m.contains_key("mtp"),
+            mtp_model: a.text("mtp-model").map(String::from),
             cache: a.cache()?,
         })
     }
@@ -405,15 +426,15 @@ mod execution {
             draft_source: publicompute_stage::draft::DraftSource::da_testo(a.text("draft-source").unwrap_or("ngram"))?,
             mtp_k_prova: a.num("test-mtp-depth", 0)?,
         };
-        if a.m.contains_key("mtp") {
-            return Err("--mtp requires the tail; use --draft-source mtp on the head".into());
+        if let Some(flag) = a.mtp_flag() {
+            return Err(format!("{flag} requires the tail; use --draft-source mtp on the head"));
         }
         let network = if reference {
             None
         } else {
             Some(HeadLinks { next: a.richiesto("next")?, ascolta_token: a.richiesto("listen-token")? })
         };
-        let m = engine(a, slots, false)?;
+        let m = engine(a, slots)?;
         head::run(m, o, network.as_ref(), slots)
     }
 
@@ -460,14 +481,13 @@ mod execution {
                 }
             },
         };
-        let mtp = a.m.contains_key("mtp");
-        if mtp && role != Role::Tail {
-            return Err("--mtp requires the tail".into());
+        if let Some(flag) = a.mtp_flag().filter(|_| role != Role::Tail) {
+            return Err(format!("{flag} requires the tail"));
         }
         if a.text("draft-source").is_some() {
-            return Err("--draft-source requires the head; use --mtp on the tail".into());
+            return Err("--draft-source requires the head; use --mtp or --mtp-model on the tail".into());
         }
-        let m = engine(a, slots, mtp)?;
+        let m = engine(a, slots)?;
         stage::run(m, &o)
     }
 }
@@ -533,6 +553,25 @@ mod tests {
         let a = args(&["--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on"]).unwrap();
         let c = a.cache().unwrap();
         assert_eq!((c.k.to_string(), c.v.to_string(), c.flash_attn.to_string()), ("q8_0".into(), "q8_0".into(), "on".into()));
+    }
+
+    #[test]
+    fn parse_keeps_shard_order_and_reads_the_draft_path() {
+        let a = args(&["--shard", "first.gguf,,second.gguf,", "--model", "trunk.gguf",
+            "--shard", "third.gguf", "--mtp-model", "draft file.gguf"]).unwrap();
+        assert_eq!(a.shards, ["first.gguf", "second.gguf", "third.gguf"]);
+        assert_eq!(a.text("model"), Some("trunk.gguf"));
+        assert_eq!(a.text("mtp-model"), Some("draft file.gguf"));
+        assert_eq!(a.mtp_flag(), Some("--mtp-model"));
+    }
+
+    #[test]
+    fn parse_rejects_missing_model_option_values_and_conflicting_drafts() {
+        for flag in ["--shard", "--mtp-model"] {
+            assert_eq!(args(&[flag, "--log-llama"]).err().unwrap(), format!("missing value for {flag}"));
+        }
+        assert!(args(&["--mtp", "--mtp-model", "draft.gguf"]).err().unwrap().contains("mutually exclusive"));
+        assert_eq!(args(&["--mtp"]).unwrap().mtp_flag(), Some("--mtp"));
     }
 
     #[test]

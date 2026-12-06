@@ -1,0 +1,337 @@
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 30467bf71..1efcda88a 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cerrno>
+ #include <cinttypes>
+ #include <cstdint>
+ #include <cstring>
+@@ -546,7 +547,8 @@ llama_model_loader::llama_model_loader(
+         bool no_alloc,
+         bool load_mtp,
+         const llama_model_kv_override * param_overrides_p,
+-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
++        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
++        int32_t layer_start)
+         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
+     int trace = 0;
+     if (getenv("LLAMA_TRACE")) {
+@@ -600,10 +602,15 @@ llama_model_loader::llama_model_loader(
+         auto paths = splits;
+         uint16_t n_split = 0;
+         size_t n_backbone = 1;
++        size_t n_missing = 0;
++        uint32_t n_ple = 0;
+         const std::string kv_split_no = llm_kv(LLM_KV_SPLIT_NO);
+         get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);
+ 
+         if (n_split > 1) {
++            if (get_arch() == LLM_ARCH_QWEN4EXP) {
++                get_arr_n(LLM_KV_PLE_LAYERS, n_ple, false);
++            }
+             uint16_t idx = 0;
+             get_key(kv_split_no, idx);
+             if (idx != 0) {
+@@ -611,7 +618,11 @@ llama_model_loader::llama_model_loader(
+             }
+ 
+             std::vector<char> prefix(fname.size() + 1, 0);
+-            if (paths.empty() || llama_split_prefix(prefix.data(), prefix.size(), fname.c_str(), idx, n_split)) {
++            const bool numbered = llama_split_prefix(prefix.data(), prefix.size(), fname.c_str(), idx, n_split) != 0;
++            if (!numbered && paths.size() <= 1 && n_ple > 0) {
++                paths = {fname};
++                n_missing = n_split - 1;
++            } else if (paths.empty() || numbered) {
+                 auto backbone = llama_get_list_splits(fname, idx, n_split);
+                 auto file_name = [](const std::string & path) {
+                     return path.substr(path.find_last_of("/\\") + 1);
+@@ -644,8 +655,9 @@ llama_model_loader::llama_model_loader(
+ 
+         // special case for PLE-only GGUFs: no need to follow the exact split numbering (allow flexibility)
+         // ref: https://github.com/ggml-org/llama.cpp/pull/31185
+-        auto is_ple_only = [](const gguf_context * ctx) {
+-            return gguf_get_n_tensors(ctx) == 1 && std::strcmp(gguf_get_tensor_name(ctx, 0), "per_layer_token_embd.weight") == 0;
++        constexpr const char * ple_name = "per_layer_token_embd.weight";
++        auto is_ple_only = [ple_name](const gguf_context * ctx) {
++            return gguf_get_n_tensors(ctx) == 1 && std::strcmp(gguf_get_tensor_name(ctx, 0), ple_name) == 0;
+         };
+         bool skip_shard_order_validation = false;
+         for (size_t idx = n_backbone; idx < paths.size(); idx++) {
+@@ -660,16 +672,21 @@ llama_model_loader::llama_model_loader(
+         size_t n_skipped = 0;
+         size_t n_backbone_files = 1;
+         int n_backbone_tensors = gguf_get_n_tensors(metadata);
++        bool backbone_has_ple = n_ple > 0 && weights_map.count(ple_name) != 0;
+         for (size_t idx = 1; idx < paths.size(); idx++) {
+             const char * fname_split = paths[idx].c_str();
+-            if (skip_shard_order_validation && idx < n_backbone) {
++            if (idx < n_backbone && (n_ple > 0 || skip_shard_order_validation)) {
+                 FILE * f = ggml_fopen(fname_split, "rb");
+-                if (f == nullptr) {
++                if (f != nullptr) {
++                    fclose(f);
++                } else if (n_ple > 0 && errno == ENOENT) {
++                    n_missing++;
++                    continue;
++                } else if (n_ple == 0) {
+                     LLAMA_LOG_INFO("%s: GGUF split %s not found, assuming it only holds the per-layer embedding table\n", __func__, fname_split);
+                     n_skipped++;
+                     continue;
+                 }
+-                fclose(f);
+             }
+             ctx = nullptr; // still owned by contexts, not set by gguf on failure
+             struct gguf_init_params split_params = {
+@@ -701,6 +718,7 @@ llama_model_loader::llama_model_loader(
+                     continue;
+                 }
+                 n_backbone_tensors += gguf_get_n_tensors(ctx_gguf.get());
++                backbone_has_ple = backbone_has_ple || (n_ple > 0 && gguf_find_tensor(ctx_gguf.get(), ple_name) >= 0);
+             } else {
+                 // an external PLE table replaces the one in the model, if any
+                 allow_override_tensor = is_ple_only(ctx_gguf.get());
+@@ -738,6 +756,24 @@ llama_model_loader::llama_model_loader(
+             }
+         }
+ 
++        bool omitted_ple = false;
++        if (n_missing > 0) {
++            int32_t declared_tensors = 0;
++            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors);
++            // The required table identifies the missing tensor only if it accounts for the entire deficit.
++            if (n_missing != 1 || n_skipped != 0 || (int64_t) n_backbone_tensors + 1 != declared_tensors || backbone_has_ple) {
++                throw std::runtime_error(format("incomplete GGUF model %s: %zu missing split(s), %d of %d tensors found; cannot account for the missing tensors with %s alone",
++                    fname.c_str(), n_missing, n_backbone_tensors, declared_tensors, ple_name));
++            }
++            omitted_ple = weights_map.count(ple_name) == 0;
++            if (omitted_ple && layer_start <= 0) {
++                throw std::runtime_error(format("missing GGUF split for %s: the head requires %s", fname.c_str(), ple_name));
++            }
++            if (omitted_ple) {
++                LLAMA_LOG_INFO("%s: allowing one missing GGUF split containing %s for layers starting at %d\n",
++                    __func__, ple_name, layer_start);
++            }
++        }
+         if (n_skipped > 0) {
+             // the external table can only replace one tensor of the numbered set
+             int declared_tensors = 0;
+@@ -749,7 +785,7 @@ llama_model_loader::llama_model_loader(
+         if (n_split > 1 || has_extras) {
+             int declared_tensors = gguf_get_n_tensors(metadata);
+             get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors, n_split > 1 && !has_extras);
+-            if (declared_tensors != (int) weights_map.size()) {
++            if (declared_tensors != (int) weights_map.size() + omitted_ple) {
+                 if (n_split > 1 && !has_extras) {
+                     throw std::runtime_error(format("corrupted model: %d tensors expected but %zu found", declared_tensors, weights_map.size()));
+                 }
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index e2db7395b..34af43597 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -185,7 +185,8 @@ struct llama_model_loader {
+         bool no_alloc,
+         bool load_mtp,
+         const llama_model_kv_override * param_overrides_p,
+-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
++        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
++        int32_t layer_start = 0);
+ 
+     template<typename T>
+     typename std::enable_if<std::is_integral<T>::value, bool>::type
+diff --git a/src/llama.cpp b/src/llama.cpp
+index fc727fc2d..5659a892b 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -317,7 +317,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+     try {
+         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
+-            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
++            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides, params.layer_start);
+ 
+         ml.lazy.mode = params.lazy_mode;
+ 
+diff --git a/tools/publicompute-stage-test/stage-test.cpp b/tools/publicompute-stage-test/stage-test.cpp
+index e8ffbf582..1b42960f3 100644
+--- a/tools/publicompute-stage-test/stage-test.cpp
++++ b/tools/publicompute-stage-test/stage-test.cpp
+@@ -18,10 +18,10 @@ static bool g_verbose = false;
+ 
+ static void log_cb(enum ggml_log_level level, const char * text, void *) {
+     std::string s(text);
+-    if (s.find("- layer") == std::string::npos &&
++    if (level >= GGML_LOG_LEVEL_ERROR || (s.find("- layer") == std::string::npos &&
+         (s.find("model buffer size") != std::string::npos || s.find("KV buffer size") != std::string::npos ||
+          s.find("stage:") != std::string::npos || s.find("kv_cache: size") != std::string::npos ||
+-         s.find("tensors used") != std::string::npos || s.find("partial load") != std::string::npos)) {
++         s.find("tensors used") != std::string::npos || s.find("partial load") != std::string::npos))) {
+         while (!s.empty() && s.back() == '\n') s.pop_back();
+         g_log.push_back(s);
+     }
+@@ -50,24 +50,25 @@ static int g_ngl = 0;                // GPU layer count for the full range.
+ static int g_ngl_st[2] = {-2, -2};   // GPU layers for each stage. Use the full-range setting by default.
+ static std::vector<std::string> g_shards;
+ 
+-static llama_model * load_model(const char * path, llama_model_params params) {
+-    if (g_shards.empty()) {
++static llama_model * load_model(const char * path, llama_model_params params, const std::vector<std::string> & shards = g_shards) {
++    if (shards.empty()) {
+         return llama_model_load_from_file(path, params);
+     }
+ 
+     std::vector<const char *> paths = {path};
+-    for (const auto & shard : g_shards) {
++    for (const auto & shard : shards) {
+         paths.push_back(shard.c_str());
+     }
+     return llama_model_load_from_splits(paths.data(), paths.size(), params);
+ }
+ 
+-static bool load_stage(Stage & s, const char * path, int a, int b, int n_seq_max, bool set_range, int ngl = -2) {
++static bool load_stage(Stage & s, const char * path, int a, int b, int n_seq_max, bool set_range, int ngl = -2,
++        const std::vector<std::string> & shards = g_shards) {
+     llama_model_params mp = llama_model_default_params();
+     mp.n_gpu_layers = ngl == -2 ? g_ngl : ngl;
+     if (set_range) { mp.layer_start = a; mp.layer_end = b; }
+     g_log.clear();
+-    s.model = load_model(path, mp);
++    s.model = load_model(path, mp, shards);
+     if (!s.model) return false;
+     llama_context_params cp = llama_context_default_params();
+     cp.n_ctx = g_pad > 0 ? 2048 : 1024; cp.n_batch = g_pad > 0 ? 1024 : 512; cp.n_ubatch = cp.n_batch; cp.n_seq_max = n_seq_max; // The padded prompt path needs larger context and batch budgets.
+@@ -729,6 +730,87 @@ static int invalid_ranges_suite(const char * path, int n_layer, int n_nextn, int
+     return fails;
+ }
+ 
++static int missing_ple_suite(const char * path, const char * solo, const char * incomplete,
++        Chain & ref, int n_layer, int first_cut, int n_steps) {
++    const PleBytes expected_ple = ple_bytes(ref.st[0].model);
++    const int second_cut = std::max(first_cut + 1, n_layer / 2);
++    if (expected_ple[0] == 0 || second_cut >= n_layer) {
++        fprintf(stderr, "missing-ple requires a PLE table and two valid layer cuts\n");
++        return 1;
++    }
++
++    auto check_rejection = [&](const char * file, int a, int b, const char * what, const char * diagnostic) {
++        llama_model_params mp = llama_model_default_params();
++        mp.n_gpu_layers = 0;
++        mp.layer_start = a;
++        mp.layer_end = b;
++        g_log.clear();
++        llama_model * model = load_model(file, mp, {});
++        const bool ok = model == nullptr && std::any_of(g_log.begin(), g_log.end(), [&](const std::string & line) {
++            return line.find(diagnostic) != std::string::npos;
++        });
++        llama_model_free(model);
++        printf("  %s: %s\n", what, ok ? "OK" : "FAIL");
++        return !ok;
++    };
++
++    int fails = check_rejection(solo, 0, first_cut, "head without the PLE table", "the head requires per_layer_token_embd.weight");
++    fails += check_rejection(incomplete, first_cut, second_cut, "middle with a missing trunk split", "cannot account for the missing tensors");
++    fails += check_rejection(incomplete, second_cut, n_layer, "tail with a missing trunk split", "cannot account for the missing tensors");
++
++    std::vector<std::vector<llama_token>> prompts;
++    for (const char * prompt : PROMPTS) {
++        prompts.push_back(tok(ref.st[0].model, prompt));
++    }
++    free_chain(ref);
++
++    const std::vector<std::string> no_shards;
++    const std::vector<std::vector<int>> layouts = {{0, second_cut, n_layer}, {0, first_cut, second_cut, n_layer}};
++    for (const auto & bounds : layouts) {
++        const size_t stages = bounds.size() - 1;
++        printf("  %zu stages, with all files and without the downstream PLE split:\n", stages);
++        std::vector<Run> baseline(prompts.size());
++        for (bool omit_ple : {false, true}) {
++            Chain chain;
++            chain.st.resize(stages);
++            chain.n_vocab = ref.n_vocab;
++            for (size_t i = 0; i < stages; ++i) {
++                const bool trunk_only = omit_ple && i > 0;
++                Stage & stage = chain.st[i];
++                if (!load_stage(stage, trunk_only ? solo : path, bounds[i], bounds[i + 1], 2, true, 0,
++                                trunk_only ? no_shards : g_shards)) {
++                    fprintf(stderr, "could not load stage %zu [%d,%d) (%s)\n", i, bounds[i], bounds[i + 1],
++                            trunk_only ? "trunk only" : "all files");
++                    free_chain(chain);
++                    return 1;
++                }
++                stage.tail = i + 1 == stages;
++            }
++            if (omit_ple) {
++                fails += check_ple_bytes(chain, expected_ple);
++            }
++            for (size_t i = 0; i < prompts.size(); ++i) {
++                Run actual;
++                if (!generate(chain, prompts[i], n_steps, nullptr, omit_ple ? actual : baseline[i])) {
++                    fprintf(stderr, "decode failed for prompt %zu\n", i);
++                    free_chain(chain);
++                    return 1;
++                }
++                if (omit_ple) {
++                    const std::string label = "prompt " + std::to_string(i + 1);
++                    fails += compare_logits(label.c_str(), baseline[i].logits, actual.logits) != 0;
++                    if (actual.toks != baseline[i].toks) {
++                        printf("    %s: FAIL: different token IDs\n", label.c_str());
++                        fails++;
++                    }
++                }
++            }
++            free_chain(chain);
++        }
++    }
++    return fails;
++}
++
+ static std::vector<int> parse_ints(const char * s) {
+     std::vector<int> v;
+     while (*s) { v.push_back(atoi(s)); while (*s && *s != ',') ++s; if (*s == ',') ++s; }
+@@ -751,13 +833,14 @@ static std::vector<std::vector<int>> stage_configurations(const std::vector<int>
+ 
+ int main(int argc, char ** argv) {
+     if (argc < 3) {
+-        fprintf(stderr, "Usage: %s MODEL.gguf {full-range|split|memory|batch|batch-diagnostics|all|recurrent|rollback|invalid-ranges|dump FILE|compare FILE} [-t THREAD] [-n TOKEN] [-ngl N] [-ngl0 N] [-ngl1 N] "
++        fprintf(stderr, "Usage: %s MODEL.gguf {full-range|split|memory|batch|batch-diagnostics|all|recurrent|rollback|invalid-ranges|missing-ple TRUNK_ONLY INCOMPLETE|dump FILE|compare FILE} [-t THREAD] [-n TOKEN] [-ngl N] [-ngl0 N] [-ngl1 N] "
+                         "[-cuts a,b,...] [-three a,b|all] [-ubatch N] [-pad N] [--shard FILE[,FILE...] | --ple FILE[,FILE...]] [-v]\n", argv[0]);
+         return 2;
+     }
+     const char * path = argv[1];
+     std::string cmd = argv[2];
+     const char * file = nullptr;
++    const char * incomplete = nullptr;
+     int n_tok_t2 = 64;
+     std::vector<int> cuts, three_stage_cuts;
+     bool all_three = false;
+@@ -768,6 +851,13 @@ int main(int argc, char ** argv) {
+             return 2;
+         }
+         file = argv[ai++];
++    } else if (cmd == "missing-ple") {
++        if (ai + 1 >= argc || argv[ai][0] == '-' || argv[ai + 1][0] == '-') {
++            fprintf(stderr, "missing-ple requires a trunk-only path and an incomplete model path\n");
++            return 2;
++        }
++        file = argv[ai++];
++        incomplete = argv[ai++];
+     } else if (cmd != "full-range" && cmd != "split" && cmd != "memory" && cmd != "batch" &&
+             cmd != "all" && cmd != "recurrent" && cmd != "rollback" && cmd != "invalid-ranges" &&
+             cmd != "batch-diagnostics") {
+@@ -902,6 +992,13 @@ int main(int argc, char ** argv) {
+         printf("%s\n", fails ? "FAIL" : "PASS");
+         return fails ? 1 : 0;
+     }
++    if (cmd == "missing-ple") {
++        fails = missing_ple_suite(path, file, incomplete, ref, n_layer, first_cut, std::min(n_tok_t2, 32));
++        free_chain(ref);
++        llama_backend_free();
++        printf("%s\n", fails ? "FAIL" : "PASS");
++        return fails ? 1 : 0;
++    }
+     const bool all = cmd == "all";
+     // Free the reference before loading the split model so both copies
+     // do not compete for GPU memory.

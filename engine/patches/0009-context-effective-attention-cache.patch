@@ -1,8 +1,8 @@
 diff --git a/include/llama.h b/include/llama.h
-index f3e595da64bbaf0fc567d737eb848fa4395faf43..564a77720404473ee98c417918575105c32bc054 100644
+index 3bfd687ff7364d20d3e8f95c139826a297449c93..36f6f2abf389bc836e154435d3cdf188dc92fc9b 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -605,6 +605,19 @@ extern "C" {
+@@ -600,6 +600,19 @@ extern "C" {
      LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
      LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
  
@@ -23,10 +23,10 @@ index f3e595da64bbaf0fc567d737eb848fa4395faf43..564a77720404473ee98c417918575105
      LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 34abf9ca75a8c615cdc8e5e7de095b88b0d57abe..bd4073fd324743a442ccf97d2eba832344957348 100644
+index 5a680d8d8ff5d8a17118f48ece5b17fff2df4934..5563d981ec31a3d2fc42d718e8a4e1be6f8ebadb 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -6,7 +6,12 @@
+@@ -6,7 +6,13 @@
  #include "llama-impl.h"
  #include "llama-batch.h"
  #include "llama-io.h"
@@ -34,12 +34,13 @@ index 34abf9ca75a8c615cdc8e5e7de095b88b0d57abe..bd4073fd324743a442ccf97d2eba8323
 +#include "llama-kv-cache-dsv4.h"
 +#include "llama-kv-cache-msa.h"
  #include "llama-memory.h"
++#include "llama-memory-hybrid-idx.h"
 +#include "llama-memory-hybrid.h"
 +#include "llama-memory-hybrid-iswa.h"
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -4552,6 +4557,40 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
+@@ -4814,6 +4820,45 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
      return ctx->get_memory();
  }
  
@@ -49,6 +50,11 @@ index 34abf9ca75a8c615cdc8e5e7de095b88b0d57abe..bd4073fd324743a442ccf97d2eba8323
 +    } else if (const auto * cache = dynamic_cast<const llama_kv_cache_iswa *>(memory)) {
 +        llama_read_attention_cache_types(cache->get_base(), info);
 +        llama_read_attention_cache_types(cache->get_swa(), info);
++    } else if (const auto * cache = dynamic_cast<const llama_memory_hybrid_idx *>(memory)) {
++        llama_read_attention_cache_types(cache->get_mem_attn(), info);
++        if (const auto * indexer = cache->get_mem_idx()) {
++            indexer->add_attention_cache_types(info, false);
++        }
 +    } else if (const auto * cache = dynamic_cast<const llama_memory_hybrid *>(memory)) {
 +        llama_read_attention_cache_types(cache->get_mem_attn(), info);
 +    } else if (const auto * cache = dynamic_cast<const llama_memory_hybrid_iswa *>(memory)) {
@@ -81,25 +87,22 @@ index 34abf9ca75a8c615cdc8e5e7de095b88b0d57abe..bd4073fd324743a442ccf97d2eba8323
      ctx->synchronize();
  
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 9ed36c562a45c6cb623956a7be3bb199ca3545e4..71d5bb05521e232a5c829e6d71f91415baf3dbf1 100644
+index acff46e19c5931eeb47120b44ea2cefb01b12282..3f0e16fd6082adcf9e1ac99713b006a2a93418dd 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -164,6 +164,21 @@ public:
+@@ -166,6 +166,18 @@ public:
      ggml_type type_k() const;
      ggml_type type_v() const;
  
-+    void add_attention_cache_types(llama_attention_cache_info & info) const {
++    void add_attention_cache_types(llama_attention_cache_info & info, bool include_values = true) const {
 +        for (const auto & layer : layers) {
 +            const ggml_type k = layer.k->type;
-+            const ggml_type v = layer.v ? layer.v->type : k;
-+            if (info.has_attention_cache) {
-+                info.type_k = info.type_k == k ? k : GGML_TYPE_COUNT;
-+                info.type_v = info.type_v == v ? v : GGML_TYPE_COUNT;
-+            } else {
-+                info.type_k = k;
-+                info.type_v = v;
-+                info.has_attention_cache = true;
++            info.type_k = !info.has_attention_cache || info.type_k == k ? k : GGML_TYPE_COUNT;
++            if (include_values) {
++                const ggml_type v = layer.v ? layer.v->type : k;
++                info.type_v = !info.has_attention_cache || info.type_v == v ? v : GGML_TYPE_COUNT;
 +            }
++            info.has_attention_cache = true;
 +        }
 +    }
 +

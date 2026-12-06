@@ -69,7 +69,7 @@ async fn avvia_catena(name: &str, d: &Path, bin: &Path, model: &Path, sha: &[u8]
     let mk = |role: &str| {
         Stages::new(StagesConfig {
             stage_bin: bin.to_path_buf(),
-            model_path: model.to_path_buf(),
+            model: crate::models::ModelPaths::single(model.to_path_buf()),
             weights_sha256: sha.to_vec(),
             log_dir: d.join(format!("{name}-{role}")),
             threads: 2,

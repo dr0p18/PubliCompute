@@ -277,12 +277,16 @@ fn line_new_reasons_prefer_coordinator_detail() {
     assert_eq!(line_of(&with_reason("CHAIN_FULL", false)), "The chains of qwen3.5-9b are full — waiting for a seat");
     assert_eq!(
         line_of(&with_reason("NETWORK_BELOW_STANDARD", false)),
-        "Network below the chain standard (100 Mbit/s each way, 25 ms)"
+        "Network below the chain standard (100 Mbit/s each way, 60 ms)"
     );
     assert_eq!(line_of(&with_reason("VRAM_TOO_SMALL", false)), "This card cannot hold a stage of qwen3.5-9b");
     assert_eq!(
         line_of(&with_reason("NAT_BLOCKED", false)),
         "The router blocks incoming connections — the card cannot join a chain"
+    );
+    assert_eq!(
+        line_of(&with_reason("INSUFFICIENT_RAM", false)),
+        "Not enough RAM on this PC to run the first stage of qwen3.5-9b"
     );
 }
 
@@ -533,8 +537,8 @@ fn blocked_agent_displays_update_reason_in_status_and_dashboard() {
     status["connected"] = json!(false);
     status["engine"] = json!("blocked");
     status["gpu_lost"] = json!(true);
-    status["update_required"] = json!("the coordinator requires agent version 0.1.7");
-    let expected = "Update required: the coordinator requires agent version 0.1.7 — run the installer again";
+    status["update_required"] = json!("the coordinator requires agent version 0.2.0");
+    let expected = "Update required: the coordinator requires agent version 0.2.0 — run the installer again";
     for (name, args) in [("blocked-default", vec![]), ("blocked-status", vec!["status".into()])] {
         let p = temp_socket(name);
         let rx = fake_agent(&p, json!({"ok": true, "status": status}));

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -16,25 +16,96 @@ pub const GIB: u64 = 1 << 30;
 const RESERVE: u64 = 512 << 20;
 const MAX_STATE_BYTES: u64 = 16 << 10;
 
-#[derive(Debug, Deserialize)]
-pub struct Model {
-    pub id: String,
-    pub quant: String,
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileRole {
+    Trunk,
+    HeadShard,
+    TailMtp,
+}
+
+impl FileRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Trunk => "trunk",
+            Self::HeadShard => "head_shard",
+            Self::TailMtp => "tail_mtp",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelFile {
+    pub role: FileRole,
+    pub file: String,
     pub url: String,
     pub bytes: u64,
     pub sha256: String,
-    pub file: String,
 }
 
-pub static MANIFEST: LazyLock<Vec<Model>> =
-    LazyLock::new(|| serde_json::from_str(include_str!("../models.json")).expect("invalid embedded model manifest"));
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    pub id: String,
+    pub quant: String,
+    pub files: Vec<ModelFile>,
+}
+
+pub static MANIFEST: LazyLock<Vec<Model>> = LazyLock::new(|| {
+    parse_manifest(include_str!("../models.json"))
+        .unwrap_or_else(|err| panic!("invalid embedded model manifest: {err:#}"))
+});
+
+fn parse_manifest(json: &str) -> Result<Vec<Model>> {
+    let models: Vec<Model> = serde_json::from_str(json)?;
+    let mut names = HashSet::new();
+    for model in &models {
+        ensure!(model.files.iter().any(|f| f.role == FileRole::Trunk), "model {} needs at least one trunk file", model.id);
+        ensure!(model.files.iter().filter(|f| f.role == FileRole::TailMtp).count() <= 1, "model {} has multiple tail_mtp files", model.id);
+        let mut total = 0u64;
+        for file in &model.files {
+            let name = file.file.as_str();
+            ensure!(
+                !matches!(name, "" | "." | ".." | "verified.json")
+                    && !name.contains(['/', '\\', ':', '\0'])
+                    && !name.ends_with(".agent.part"),
+                "model {} has invalid file name {name:?}",
+                model.id
+            );
+            ensure!(names.insert(name), "model {} has duplicate file name {name:?}", model.id);
+            ensure!(
+                file.sha256.len() == 64 && file.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "model {} file {name:?} needs a 64-digit hexadecimal SHA-256",
+                model.id
+            );
+            total = total.checked_add(file.bytes).with_context(|| format!("model {} total file size overflows", model.id))?;
+        }
+    }
+    Ok(models)
+}
+
+/// Fingerprint of a weight set: SHA-256 of the lines "<role> <lowercase sha256>\n" with the files sorted by name
+/// (byte order), so the manifest order does not matter.
+pub fn weights_sha256<'a>(files: impl IntoIterator<Item = (&'a str, FileRole, &'a str)>) -> [u8; 32] {
+    let mut files: Vec<_> = files.into_iter().collect();
+    files.sort_by_key(|(name, ..)| *name);
+    let mut hash = Sha256::new();
+    for (_, role, sha256) in files {
+        hash.update(role.as_str());
+        hash.update(b" ");
+        hash.update(sha256.to_ascii_lowercase());
+        hash.update(b"\n");
+    }
+    hash.finalize().into()
+}
 
 pub fn find(id: &str, quant: Option<&str>) -> Option<&'static Model> {
     MANIFEST.iter().find(|m| m.id == id && quant.is_none_or(|q| q == m.quant))
 }
 
 pub fn find_by_sha256(id: &str, quant: Option<&str>, sha256: &str) -> Option<&'static Model> {
-    MANIFEST.iter().find(|m| m.id == id && quant.is_none_or(|q| q == m.quant) && m.sha256.eq_ignore_ascii_case(sha256))
+    MANIFEST.iter().find(|m| m.id == id && quant.is_none_or(|q| q == m.quant) && m.weights_sha256().eq_ignore_ascii_case(sha256))
 }
 
 pub fn select(id: &str, quant: Option<&str>, sha256: Option<&str>) -> Option<&'static Model> {
@@ -45,12 +116,51 @@ pub fn select(id: &str, quant: Option<&str>, sha256: Option<&str>) -> Option<&'s
 }
 
 impl Model {
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.bytes).sum()
+    }
+
+    pub fn primary_file(&self) -> &ModelFile {
+        self.files.iter().find(|f| f.role == FileRole::Trunk).expect("model needs a trunk file")
+    }
+
+    pub fn weights_sha256(&self) -> String {
+        hex::encode(self.weights_sha256_bytes())
+    }
+
+    fn weights_sha256_bytes(&self) -> [u8; 32] {
+        weights_sha256(self.files.iter().map(|f| (f.file.as_str(), f.role, f.sha256.as_str())))
+    }
+
     pub fn reference(&self) -> ModelRef {
         ModelRef {
             model_id: self.id.clone(),
             quantization: self.quant.clone(),
-            weights_sha256: hex::decode(&self.sha256).expect("invalid embedded weights hash"),
+            weights_sha256: self.weights_sha256_bytes().to_vec(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelPaths {
+    pub model: PathBuf,
+    pub trunk_shards: Vec<PathBuf>,
+    pub head_shards: Vec<PathBuf>,
+    pub tail_mtp: Option<PathBuf>,
+}
+
+impl ModelPaths {
+    pub fn single(model: PathBuf) -> Self {
+        Self { model, trunk_shards: Vec::new(), head_shards: Vec::new(), tail_mtp: None }
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        std::iter::once(&self.model)
+            .chain(&self.trunk_shards)
+            .chain(&self.head_shards)
+            .chain(&self.tail_mtp)
+            .filter_map(|path| file_size(path).ok().flatten())
+            .sum()
     }
 }
 
@@ -99,8 +209,7 @@ impl FileStamp {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Verified {
-    id: String,
-    quant: String,
+    file: String,
     stamp: FileStamp,
     sha256: String,
 }
@@ -110,6 +219,8 @@ pub struct Store {
     pub worker: tokio::sync::Mutex<()>,
     cache: Mutex<()>,
     rejected: Mutex<HashMap<String, FileStamp>>,
+    // Partials whose hash matched, keyed by file name: they are renamed only while their stamp is unchanged.
+    checked: Mutex<HashMap<String, FileStamp>>,
 }
 
 impl Store {
@@ -119,6 +230,7 @@ impl Store {
             worker: Default::default(),
             cache: Default::default(),
             rejected: Default::default(),
+            checked: Default::default(),
         }
     }
 
@@ -126,21 +238,35 @@ impl Store {
         self.data_dir.join("models")
     }
 
-    pub fn path(&self, model: &Model) -> PathBuf {
-        self.dir().join(&model.file)
+    pub fn file_path(&self, file: &ModelFile) -> PathBuf {
+        self.dir().join(&file.file)
+    }
+
+    pub fn paths(&self, model: &Model) -> ModelPaths {
+        let primary = model.primary_file();
+        let mut paths = ModelPaths::single(self.file_path(primary));
+        for file in &model.files {
+            match file.role {
+                FileRole::Trunk if std::ptr::eq(file, primary) => {}
+                FileRole::Trunk => paths.trunk_shards.push(self.file_path(file)),
+                FileRole::HeadShard => paths.head_shards.push(self.file_path(file)),
+                FileRole::TailMtp => paths.tail_mtp = Some(self.file_path(file)),
+            }
+        }
+        paths
     }
 
     pub fn model_at(&self, path: &Path) -> Option<&'static Model> {
-        let model = MANIFEST.iter().find(|m| path.file_name().is_some_and(|name| name == m.file.as_str()))?;
-        if self.path(model) == path {
+        let model = MANIFEST.iter().find(|m| path.file_name().is_some_and(|name| name == m.primary_file().file.as_str()))?;
+        if self.file_path(model.primary_file()) == path {
             return Some(model);
         }
         let parent = path.parent()?.canonicalize().ok()?;
         (parent == self.dir().canonicalize().ok()?).then_some(model)
     }
 
-    pub fn partial(&self, model: &Model) -> PathBuf {
-        self.dir().join(format!("{}.agent.part", model.file))
+    pub fn file_partial(&self, file: &ModelFile) -> PathBuf {
+        self.dir().join(format!("{}.agent.part", file.file))
     }
 
     fn check_dir(&self) -> Result<()> {
@@ -159,35 +285,44 @@ impl Store {
     }
 
     pub fn installed(&self, model: &Model) -> Result<bool> {
-        self.check_dir()?;
-        Ok(file_size(&self.path(model))? == Some(model.bytes))
+        if let Err(err) = self.check_dir() {
+            if err.downcast_ref::<io::Error>().is_some_and(|err| err.kind() == io::ErrorKind::NotFound) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        Ok(model.files.iter().all(|file| self.verify_file(file, &|| true).is_ok()))
     }
 
     pub fn download_size(&self, model: &Model) -> Result<Option<u64>> {
         self.check_dir()?;
-        // Read the partial first. If promotion removes it, the final file is
-        // already visible by the time we inspect the destination.
-        let partial = file_size(&self.partial(model));
-        self.download_size_after_partial(model, partial)
+        let mut total = None;
+        for file in &model.files {
+            // Read the partial first so a concurrent promotion is visible at the destination.
+            let partial = file_size(&self.file_partial(file));
+            if let Some(bytes) = self.download_size_after_partial(file, partial)? {
+                *total.get_or_insert(0) += bytes;
+            }
+        }
+        Ok(total)
     }
 
-    fn download_size_after_partial(&self, model: &Model, partial: Result<Option<u64>>) -> Result<Option<u64>> {
-        if self.download_candidate(model)? {
+    fn download_size_after_partial(&self, file: &ModelFile, partial: Result<Option<u64>>) -> Result<Option<u64>> {
+        if self.file_download_candidate(file)? {
             return Ok(None);
         }
-        Ok(Some(model.bytes - partial?.filter(|n| *n <= model.bytes).unwrap_or(0)))
+        Ok(Some(file.bytes - partial?.filter(|n| *n <= file.bytes).unwrap_or(0)))
     }
 
-    pub fn download_candidate(&self, model: &Model) -> Result<bool> {
-        self.check_dir()?;
-        let Some(meta) = download_destination(&self.path(model))? else {
+    fn file_download_candidate(&self, file: &ModelFile) -> Result<bool> {
+        let Some(meta) = download_destination(&self.file_path(file))? else {
             return Ok(false);
         };
-        if meta.len() != model.bytes {
+        if meta.len() != file.bytes {
             return Ok(false);
         }
         let stamp = FileStamp::read(&meta)?;
-        Ok(self.rejected.lock().unwrap().get(&model.file) != Some(&stamp))
+        Ok(self.rejected.lock().unwrap().get(&file.file) != Some(&stamp))
     }
 
     pub fn space(&self, missing: u64) -> Result<()> {
@@ -209,7 +344,6 @@ impl Store {
             return Ok(None);
         };
         let Some(model) = active.model.manifest_entry() else {
-            // Older releases can leave a selection for weights we no longer serve.
             return Ok(None);
         };
         if !accept(model, &active) {
@@ -220,7 +354,7 @@ impl Store {
     }
 
     pub fn save_active(&self, model: &Model, use_revision: Option<u64>) -> Result<()> {
-        ensure!(self.installed(model)?, "the verified model file is no longer present");
+        ensure!(self.installed(model)?, "the verified model files are no longer available");
         write_json(
             &self.data_dir.join("active-model.json"),
             &ActiveModel {
@@ -237,15 +371,14 @@ impl Store {
             .unwrap_or_default()
     }
 
-    fn remember(&self, model: &Model, stamp: FileStamp) {
+    fn remember(&self, file: &ModelFile, stamp: FileStamp) {
         let _cache = self.cache.lock().unwrap();
         let mut entries = self.verified();
-        entries.retain(|v| v.id != model.id || v.quant != model.quant || v.sha256 != model.sha256);
+        entries.retain(|v| v.file != file.file);
         entries.push(Verified {
-            id: model.id.clone(),
-            quant: model.quant.clone(),
+            file: file.file.clone(),
             stamp,
-            sha256: model.sha256.clone(),
+            sha256: file.sha256.to_ascii_lowercase(),
         });
         if let Err(e) = write_json(&self.dir().join("verified.json"), &entries) {
             tracing::warn!(error = %e, "could not save the verified model cache");
@@ -254,51 +387,88 @@ impl Store {
 
     pub fn verify(&self, model: &Model, current: impl Fn() -> bool) -> Result<()> {
         self.check_dir()?;
-        let mut file = open_file(&self.path(model), false)?;
+        for file in &model.files {
+            self.verify_file(file, &current)?;
+        }
+        Ok(())
+    }
+
+    pub fn verify_file(&self, entry: &ModelFile, current: &impl Fn() -> bool) -> Result<()> {
+        let mut file = open_file(&self.file_path(entry), false)?;
         let stamp = FileStamp::read(&file.metadata()?)?;
-        ensure!(stamp.bytes == model.bytes, "incorrect model size for {}", model.id);
+        ensure!(stamp.bytes == entry.bytes, "incorrect model size for {}", entry.file);
         ensure!(
-            self.rejected.lock().unwrap().get(&model.file) != Some(&stamp),
+            self.rejected.lock().unwrap().get(&entry.file) != Some(&stamp),
             "SHA-256 mismatch for {}",
-            model.id
+            entry.file
         );
         #[cfg(unix)]
         if self
             .verified()
             .iter()
-            .any(|v| v.id == model.id && v.quant == model.quant && v.sha256 == model.sha256 && v.stamp == stamp)
+            .any(|v| v.file == entry.file && v.sha256.eq_ignore_ascii_case(&entry.sha256) && v.stamp == stamp)
         {
             return Ok(());
         }
-        if !verify_hash(&mut file, model, &stamp, current)? {
-            self.rejected.lock().unwrap().insert(model.file.clone(), stamp);
-            anyhow::bail!("SHA-256 mismatch for {}", model.id);
+        if !verify_hash(&mut file, entry, &stamp, current)? {
+            self.rejected.lock().unwrap().insert(entry.file.clone(), stamp);
+            anyhow::bail!("SHA-256 mismatch for {}", entry.file);
         }
-        self.remember(model, stamp);
+        self.remember(entry, stamp);
         Ok(())
     }
 
-    pub fn promote(&self, model: &Model, current: impl Fn() -> bool) -> Result<()> {
+    // Bytes still to download for a file: its size minus the usable part of its partial.
+    pub fn missing_bytes(&self, file: &ModelFile) -> Result<u64> {
+        let partial = file_size(&self.file_partial(file))?.filter(|n| *n <= file.bytes).unwrap_or(0);
+        Ok(file.bytes - partial)
+    }
+
+    // Verify the size and hash of a complete partial without installing it. A corrupt partial is removed.
+    pub fn check_partial(&self, entry: &ModelFile, current: impl Fn() -> bool) -> Result<()> {
         self.check_dir()?;
-        let partial = self.partial(model);
+        let partial = self.file_partial(entry);
         let mut file = open_file(&partial, false)?;
         let stamp = FileStamp::read(&file.metadata()?)?;
-        ensure!(stamp.bytes == model.bytes, "incomplete model download");
-        let valid = verify_hash(&mut file, model, &stamp, &current)?;
+        ensure!(stamp.bytes == entry.bytes, "incomplete model download");
+        if self.checked.lock().unwrap().get(&entry.file) == Some(&stamp) {
+            return Ok(());
+        }
+        let valid = verify_hash(&mut file, entry, &stamp, &current)?;
         ensure!(
             stamp == FileStamp::read(&fs::symlink_metadata(&partial)?)?,
             "partial model file was replaced during verification"
         );
         if !valid {
             fs::remove_file(&partial)?;
-            anyhow::bail!("SHA-256 mismatch for {}", model.id);
+            anyhow::bail!("SHA-256 mismatch for {}", entry.file);
+        }
+        self.checked.lock().unwrap().insert(entry.file.clone(), stamp);
+        Ok(())
+    }
+
+    // Rename partials that passed `check_partial` into place. Nothing is renamed unless all of them are
+    // still unchanged, so a cancelled or failed download never installs part of a set. A rename that fails
+    // halfway leaves an incomplete installation, which `installed()` refuses, so the missing files are
+    // downloaded again.
+    pub fn promote_checked(&self, entries: &[&ModelFile], current: impl Fn() -> bool) -> Result<()> {
+        self.check_dir()?;
+        for entry in entries {
+            let stamp = FileStamp::read(&fs::symlink_metadata(self.file_partial(entry))?)?;
+            ensure!(
+                self.checked.lock().unwrap().get(&entry.file) == Some(&stamp),
+                "partial model file changed after verification"
+            );
+            download_destination(&self.file_path(entry))?;
         }
         ensure!(current(), "model request replaced");
-        let dest = self.path(model);
-        download_destination(&dest)?;
-        fs::rename(&partial, &dest).context("install verified weights")?;
+        for entry in entries {
+            let dest = self.file_path(entry);
+            fs::rename(self.file_partial(entry), &dest).context("install verified weights")?;
+            self.checked.lock().unwrap().remove(&entry.file);
+            self.remember(entry, FileStamp::read(&fs::symlink_metadata(&dest)?)?);
+        }
         File::open(self.dir())?.sync_all()?;
-        self.remember(model, FileStamp::read(&file.metadata()?)?);
         Ok(())
     }
 }
@@ -314,7 +484,7 @@ fn download_destination(path: &Path) -> Result<Option<Metadata>> {
     }
 }
 
-fn verify_hash(file: &mut File, model: &Model, stamp: &FileStamp, current: impl Fn() -> bool) -> Result<bool> {
+fn verify_hash(file: &mut File, entry: &ModelFile, stamp: &FileStamp, current: impl Fn() -> bool) -> Result<bool> {
     let mut hash = Sha256::new();
     let mut buf = vec![0; 1024 * 1024];
     loop {
@@ -329,7 +499,7 @@ fn verify_hash(file: &mut File, model: &Model, stamp: &FileStamp, current: impl 
         *stamp == FileStamp::read(&file.metadata()?)?,
         "model file changed during verification"
     );
-    Ok(hex::encode(hash.finalize()) == model.sha256)
+    Ok(hex::encode(hash.finalize()).eq_ignore_ascii_case(&entry.sha256))
 }
 
 #[cfg(unix)]
@@ -473,10 +643,13 @@ pub mod tests {
         Model {
             id: id.into(),
             quant: "Q4".into(),
-            url: String::new(),
-            bytes: bytes.len() as u64,
-            sha256: hex::encode(Sha256::digest(bytes)),
-            file: format!("{id}-Q4.gguf"),
+            files: vec![ModelFile {
+                role: FileRole::Trunk,
+                url: String::new(),
+                bytes: bytes.len() as u64,
+                sha256: hex::encode(Sha256::digest(bytes)),
+                file: format!("{id}-Q4.gguf"),
+            }],
         }
     }
 
@@ -488,40 +661,176 @@ pub mod tests {
     }
 
     pub fn cached_weights(store: &Store, model: &Model) {
-        File::create(store.path(model)).unwrap().set_len(model.bytes).unwrap();
-        store.remember(
-            model,
-            FileStamp::read(&fs::metadata(store.path(model)).unwrap()).unwrap(),
-        );
+        for file in &model.files {
+            let path = store.file_path(file);
+            let weights = File::create(path).unwrap();
+            weights.set_len(file.bytes).unwrap();
+            store.remember(file, FileStamp::read(&weights.metadata().unwrap()).unwrap());
+        }
+    }
+
+    pub fn partial_weights(store: &Store, model: &Model, missing: u64) {
+        let primary = model.primary_file();
+        for file in &model.files {
+            let present = if std::ptr::eq(file, primary) { file.bytes - missing } else { file.bytes };
+            File::create(store.file_partial(file)).unwrap().set_len(present).unwrap();
+        }
+    }
+
+    fn two_file_model() -> Model {
+        let mut model = fixture_model("weights", b"trunk");
+        let mut head = fixture_model("head", b"table").files.remove(0);
+        head.role = FileRole::HeadShard;
+        model.files.push(head);
+        model
     }
 
     #[test]
-    fn manifest_matches_catalog_and_downloads() {
-        let catalog: Value = serde_json::from_str(include_str!("../../infra/hetzner/models.json")).unwrap();
-        let catalog = catalog["models"].as_array().unwrap();
-        assert_eq!(MANIFEST.len(), 3);
-        for row in catalog {
-            let model = find(row["id"].as_str().unwrap(), None).unwrap();
-            assert_eq!(row["quantization"], model.quant);
-            assert_eq!(row["weights_sha256"], model.sha256);
+    fn manifest_matches_catalog() {
+        for json in [
+            include_str!("../../infra/hetzner/models.json"),
+            include_str!("../../coordinator/models.example.json"),
+        ] {
+            let catalog: Value = serde_json::from_str(json).unwrap();
+            let catalog = catalog["models"].as_array().unwrap();
+            assert_eq!(MANIFEST.len(), catalog.len());
+            for row in catalog {
+                let model = find(row["id"].as_str().unwrap(), row["quantization"].as_str()).unwrap();
+                assert_eq!(row["quantization"], model.quant);
+                assert_eq!(row["weights_sha256"], model.weights_sha256());
+                let files: Vec<ModelFile> = serde_json::from_value(row["files"].clone()).unwrap();
+                assert_eq!(files, model.files);
+            }
         }
-        let mut files = std::collections::HashSet::new();
-        for model in MANIFEST.iter() {
-            assert_eq!(model.reference().weights_sha256.len(), 32);
-            assert!(files.insert(&model.file));
-            assert!(model.file.starts_with(&format!("{}-", model.id)));
-            assert!(model.file.ends_with(&format!("-{}.gguf", model.quant)));
-            let url = reqwest::Url::parse(&model.url).unwrap();
+    }
+
+    #[test]
+    fn manifest_downloads_are_valid() {
+        assert_eq!(MANIFEST.len(), 1);
+        let model = find("qwen4-35b-a3b", Some("Q4_K")).unwrap();
+        assert_eq!(model.reference().weights_sha256.len(), 32);
+        assert_eq!(model.total_bytes(), 33_985_027_136);
+        assert_eq!(model.files.iter().map(|f| f.role).collect::<Vec<_>>(), [FileRole::Trunk, FileRole::Trunk, FileRole::Trunk, FileRole::TailMtp]);
+        for file in &model.files {
+            let url = reqwest::Url::parse(&file.url).unwrap();
             assert!(allowed_url(&url));
             let (_, path) = url.path().split_once("/resolve/").unwrap();
-            let (commit, file) = path.split_once('/').unwrap();
+            let (commit, name) = path.split_once('/').unwrap();
             assert_eq!(hex::decode(commit).unwrap().len(), 20);
-            assert!(file.to_ascii_lowercase().starts_with(&format!("{}-", model.id)));
-            assert!(file.ends_with(".gguf"));
+            assert_eq!(name.rsplit('/').next().unwrap(), file.file);
         }
         assert_eq!(include_str!("../../site/install.sh"), include_str!("../../install.sh"));
-        assert_eq!(find("qwen3.6-35b-a3b", None).unwrap().bytes, 22_360_456_160);
-        assert_eq!(find("deepseek-v4-flash", None).unwrap().bytes, 86_720_111_488);
+    }
+
+    #[test]
+    fn weights_sha256_golden() {
+        let mut model = fixture_model("golden", b"");
+        model.files[0].sha256 = "A".repeat(64);
+        model.files[0].file = "a.gguf".into();
+        assert_eq!(model.weights_sha256(), "4a46150dafe7e145607d7ff11ce5a936579ab6ee8ccd8562ecf224ad09a2062d");
+
+        for (role, name, digit) in [
+            (FileRole::HeadShard, "b.gguf", "b"),
+            (FileRole::Trunk, "c.gguf", "C"),
+            (FileRole::TailMtp, "d.gguf", "d"),
+        ] {
+            let mut file = fixture_model(name, b"").files.remove(0);
+            file.file = name.into();
+            file.role = role;
+            file.sha256 = digit.repeat(64);
+            model.files.push(file);
+        }
+        model.files.swap(0, 1);
+        // The manifest order does not change the fingerprint.
+        assert_eq!(hex::encode(model.reference().weights_sha256), "c691250eca9ca97beaf4ac27ffcc9d1519a2a4b60336ce38caee28bb82a63e72");
+    }
+
+    #[test]
+    fn parse_manifest_rejects_bad_file_sets() {
+        use serde_json::json;
+        let model = two_file_model();
+        let row = json!({"id": model.id, "quant": model.quant, "files": model.files});
+        let parse = |rows: Vec<Value>| parse_manifest(&json!(rows).to_string());
+        assert_eq!(parse(vec![row.clone()]).unwrap()[0].files, model.files);
+
+        let mut no_trunk = row.clone();
+        no_trunk["files"][0]["role"] = json!("head_shard");
+        let mut two_tails = row.clone();
+        two_tails["files"][1]["role"] = json!("tail_mtp");
+        two_tails["files"].as_array_mut().unwrap().push(json!({
+            "role": "tail_mtp", "file": "other.gguf", "url": "", "bytes": 1, "sha256": "a".repeat(64)
+        }));
+        let mut duplicate = row.clone();
+        duplicate["files"][1]["file"] = row["files"][0]["file"].clone();
+        let mut role = row.clone();
+        role["files"][0]["role"] = json!("unknown");
+        for (bad, expected) in [
+            (no_trunk, "needs at least one trunk"),
+            (json!({"id":"empty","quant":"Q4","files":[]}), "needs at least one trunk"),
+            (json!({"id":"old","quant":"Q4","file":"weights.gguf"}), "unknown field"),
+            (two_tails, "multiple tail_mtp files"),
+            (duplicate, "duplicate file name"),
+            (role, "unknown variant"),
+        ] {
+            assert!(parse(vec![bad]).unwrap_err().to_string().contains(expected));
+        }
+        let mut other_model = row.clone();
+        other_model["id"] = json!("other");
+        assert!(parse(vec![row.clone(), other_model]).unwrap_err().to_string().contains("duplicate file name"));
+        for name in ["", ".", "..", "../weights.gguf", "/weights.gguf", r"dir\weights.gguf", "verified.json", "weights.gguf.agent.part"] {
+            let mut bad = row.clone();
+            bad["files"][0]["file"] = json!(name);
+            assert!(parse(vec![bad]).unwrap_err().to_string().contains("invalid file name"), "{name:?}");
+        }
+        for sha in ["a".repeat(63), "a".repeat(65), "g".repeat(64)] {
+            let mut bad = row.clone();
+            bad["files"][0]["sha256"] = json!(sha);
+            assert!(parse(vec![bad]).unwrap_err().to_string().contains("64-digit hexadecimal SHA-256"));
+        }
+    }
+
+    #[test]
+    fn installed_requires_all_files_and_valid_hashes() {
+        let store = fixture_store("installed-file-set");
+        let model = two_file_model();
+        let paths = store.paths(&model);
+        let head = &paths.head_shards[0];
+        fs::write(&paths.model, b"trunk").unwrap();
+        assert!(!store.installed(&model).unwrap());
+        fs::write(head, b"wrong").unwrap();
+        assert!(!store.installed(&model).unwrap());
+        fs::write(head, b"table").unwrap();
+        assert!(store.installed(&model).unwrap());
+        assert_eq!(paths.size_bytes(), model.total_bytes());
+        fs::remove_dir_all(&store.data_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verification_cache_reuses_unchanged_files_after_restart() {
+        use std::cell::Cell;
+        let store = fixture_store("verified-file-set");
+        let model = two_file_model();
+        let paths = store.paths(&model);
+        let head = &paths.head_shards[0];
+        fs::write(&paths.model, b"trunk").unwrap();
+        fs::write(head, b"table").unwrap();
+        store.verify(&model, || true).unwrap();
+        assert_eq!(store.verified().iter().map(|v| v.file.as_str()).collect::<Vec<_>>(),
+            model.files.iter().map(|f| f.file.as_str()).collect::<Vec<_>>());
+
+        let reopened = Store::new(&store.data_dir);
+        reopened.verify(&model, || false).unwrap();
+        let changed = fs::metadata(head).unwrap().modified().unwrap() - Duration::from_secs(2);
+        File::open(head).unwrap().set_modified(changed).unwrap();
+        let calls = Cell::new(0);
+        reopened.verify(&model, || {
+            calls.set(calls.get() + 1);
+            true
+        }).unwrap();
+        assert_eq!(calls.get(), 2);
+        reopened.verify(&model, || false).unwrap();
+        fs::remove_dir_all(&store.data_dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -530,7 +839,7 @@ pub mod tests {
         use std::os::unix::fs::PermissionsExt;
         let store = fixture_store("verified-cache");
         let model = fixture_model("weights", b"abcdef");
-        let path = store.path(&model);
+        let path = store.file_path(model.primary_file());
         fs::write(&path, b"abcdef").unwrap();
         store.verify(&model, || true).unwrap();
         assert!(store.verify(&model, || false).is_ok());
@@ -564,7 +873,7 @@ pub mod tests {
     #[test]
     fn active_model_requires_manifest_and_verified_weights() {
         let store = fixture_store("active-model");
-        let model = find("qwen3.6-35b-a3b", None).unwrap();
+        let model = find("qwen4-35b-a3b", None).unwrap();
         let active = store.data_dir.join("active-model.json");
         assert!(store.active(|_, _| true).unwrap().is_none());
 
@@ -580,7 +889,7 @@ pub mod tests {
         assert_eq!(selection.use_revision, Some(42));
         File::options()
             .write(true)
-            .open(store.path(model))
+            .open(store.file_path(model.primary_file()))
             .unwrap()
             .set_len(40)
             .unwrap();
@@ -594,14 +903,16 @@ pub mod tests {
     fn weight_paths_refuse_symlinks_and_partial_hard_links() {
         use std::os::unix::fs::symlink;
         let store = fixture_store("model-links");
-        let model = fixture_model("weights", b"weights");
+        let model = two_file_model();
+        fs::write(store.file_path(model.primary_file()), b"trunk").unwrap();
+        let head = &model.files[1];
         let target = store.data_dir.join("target");
-        fs::write(&target, b"weights").unwrap();
-        symlink(&target, store.path(&model)).unwrap();
-        assert!(store.installed(&model).is_err());
+        fs::write(&target, b"table").unwrap();
+        symlink(&target, store.file_path(head)).unwrap();
+        assert!(!store.installed(&model).unwrap());
         assert!(store.verify(&model, || true).is_err());
-        fs::hard_link(&target, store.partial(&model)).unwrap();
-        assert!(open_file(&store.partial(&model), true).is_err());
+        fs::hard_link(&target, store.file_partial(model.primary_file())).unwrap();
+        assert!(open_file(&store.file_partial(model.primary_file()), true).is_err());
         fs::remove_dir_all(&store.data_dir).unwrap();
     }
 
@@ -610,13 +921,45 @@ pub mod tests {
     fn second_use_observes_a_final_file_when_promotion_removed_the_partial() {
         let store = fixture_store("model-promotion-race");
         let model = fixture_model("weights", b"weights");
-        assert!(!store.download_candidate(&model).unwrap());
-        fs::write(store.partial(&model), b"weights").unwrap();
-        store.promote(&model, || true).unwrap();
-        let partial = file_size(&store.partial(&model));
+        assert!(!store.file_download_candidate(model.primary_file()).unwrap());
+        fs::write(store.file_partial(model.primary_file()), b"weights").unwrap();
+        store.check_partial(model.primary_file(), || true).unwrap();
+        store.promote_checked(&[model.primary_file()], || true).unwrap();
+        let partial = file_size(&store.file_partial(model.primary_file()));
         assert_eq!(partial.as_ref().unwrap(), &None);
-        assert_eq!(store.download_size_after_partial(&model, partial).unwrap(), None);
+        assert_eq!(store.download_size_after_partial(model.primary_file(), partial).unwrap(), None);
         assert_eq!(store.download_size(&model).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promotion_installs_only_a_fully_checked_set() {
+        let store = fixture_store("model-promote-set");
+        let model = two_file_model();
+        let [trunk, head] = [&model.files[0], &model.files[1]];
+        fs::write(store.file_partial(trunk), b"trunk").unwrap();
+        fs::write(store.file_partial(head), b"table").unwrap();
+        store.check_partial(trunk, || true).unwrap();
+        // The second partial was never checked, so nothing is renamed.
+        assert!(store.promote_checked(&[trunk, head], || true).is_err());
+        assert!(store.file_partial(trunk).exists() && !store.file_path(trunk).exists());
+        // A cancelled request renames nothing either.
+        store.check_partial(head, || true).unwrap();
+        assert!(store.promote_checked(&[trunk, head], || false).is_err());
+        assert!(!store.file_path(trunk).exists());
+        // A partial modified after its check is refused.
+        fs::write(store.file_partial(head), b"other").unwrap();
+        assert!(store.promote_checked(&[trunk, head], || true).is_err());
+        assert!(!store.file_path(trunk).exists());
+        fs::write(store.file_partial(head), b"table").unwrap();
+        store.check_partial(head, || true).unwrap();
+        store.promote_checked(&[trunk, head], || true).unwrap();
+        assert!(store.installed(&model).unwrap());
+        assert!(!store.file_partial(trunk).exists() && !store.file_partial(head).exists());
+        // A corrupt partial is removed and reported.
+        fs::write(store.file_partial(trunk), b"wrong").unwrap();
+        assert!(store.check_partial(trunk, || true).unwrap_err().to_string().contains("SHA-256 mismatch"));
+        assert!(!store.file_partial(trunk).exists());
     }
 
     #[cfg(unix)]

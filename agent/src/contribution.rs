@@ -63,7 +63,7 @@ impl ModelSelection {
 
 impl From<&crate::models::Model> for ModelSelection {
     fn from(model: &crate::models::Model) -> Self {
-        Self { id: model.id.clone(), quant: model.quant.clone(), weights_sha256: Some(model.sha256.clone()) }
+        Self { id: model.id.clone(), quant: model.quant.clone(), weights_sha256: Some(model.weights_sha256()) }
     }
 }
 
@@ -180,9 +180,8 @@ impl Contribution {
 pub fn preference_to_proto(p: &Preference, inventory: &[ModelRef]) -> ContributionPreference {
     let model = match (p.modo, &p.model) {
         (PreferenceMode::Usage, Some(m)) => {
-            // A preference saved before variants refers to the default manifest entry.
-            let sha = m.weights_sha256.as_deref().or_else(|| m.manifest_entry().map(|model| model.sha256.as_str()));
-            let expected = sha.map(hex::decode);
+            let expected = m.weights_sha256.as_deref().map(hex::decode)
+                .or_else(|| m.manifest_entry().map(|model| Ok(model.reference().weights_sha256)));
             Some(inventory
                 .iter()
                 .find(|r| {

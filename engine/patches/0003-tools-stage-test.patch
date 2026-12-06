@@ -1,0 +1,983 @@
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 57d53df256591f9fffd0a8f43fdc3579fafa0689..e53e34f9b765cc184ee28e1601d4dc891096172f 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -28,6 +28,7 @@ else()
+         add_subdirectory(server)
+     endif()
+     add_subdirectory(tokenize)
++    add_subdirectory(publicompute-stage-test)
+     add_subdirectory(tts)
+     add_subdirectory(mtmd)
+     if (GGML_RPC)
+diff --git a/tools/publicompute-stage-test/CMakeLists.txt b/tools/publicompute-stage-test/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..c94b496a6c992587535c814f0649113411f85a67
+--- /dev/null
++++ b/tools/publicompute-stage-test/CMakeLists.txt
+@@ -0,0 +1,4 @@
++set(TARGET llama-publicompute-stage-test)
++add_executable(${TARGET} stage-test.cpp)
++target_link_libraries(${TARGET} PRIVATE llama ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/tools/publicompute-stage-test/stage-test.cpp b/tools/publicompute-stage-test/stage-test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..09cbf24b5f2b94ecf7f799dd50a0535fdac31cb8
+--- /dev/null
++++ b/tools/publicompute-stage-test/stage-test.cpp
+@@ -0,0 +1,955 @@
++// Compare full-range and staged execution, memory use, and cache behavior.
++#include "llama.h"
++#include "ggml.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++static std::vector<std::string> g_log;      // Capture startup messages used to estimate layer and cache allocation.
++static bool g_verbose = false;
++
++static void log_cb(enum ggml_log_level level, const char * text, void *) {
++    std::string s(text);
++    if (s.find("- layer") == std::string::npos &&
++        (s.find("model buffer size") != std::string::npos || s.find("KV buffer size") != std::string::npos ||
++         s.find("stage:") != std::string::npos || s.find("kv_cache: size") != std::string::npos ||
++         s.find("tensors used") != std::string::npos || s.find("partial load") != std::string::npos)) {
++        while (!s.empty() && s.back() == '\n') s.pop_back();
++        g_log.push_back(s);
++    }
++    if (g_verbose || level >= GGML_LOG_LEVEL_ERROR) fputs(text, stderr);
++}
++
++struct Stage {
++    llama_model * model = nullptr;
++    llama_context * ctx = nullptr;
++    int n_embd = 0;
++    bool tail = true;
++    std::vector<std::string> log;
++};
++
++struct Chain {
++    std::vector<Stage> st;
++    bool fp16 = false; // Round boundary activations through FP16 to exercise the reduced-precision wire representation.
++    int n_vocab = 0;
++};
++
++static int g_threads = 6;
++static int g_pad = 0;                // Optional minimum prompt length in tokens. Zero uses each prompt as supplied.
++static int g_rs_seq = 0;             // Recurrent snapshots per sequence for rollback.
++static int g_ngl = 0;                // GPU layer count for the full range.
++static int g_ngl_st[2] = {-2, -2};   // GPU layers for each stage. Use the full-range setting by default.
++
++static bool load_stage(Stage & s, const char * path, int a, int b, int n_seq_max, bool set_range, int ngl = -2) {
++    llama_model_params mp = llama_model_default_params();
++    mp.n_gpu_layers = ngl == -2 ? g_ngl : ngl;
++    if (set_range) { mp.layer_start = a; mp.layer_end = b; }
++    g_log.clear();
++    s.model = llama_model_load_from_file(path, mp);
++    if (!s.model) return false;
++    llama_context_params cp = llama_context_default_params();
++    cp.n_ctx = g_pad > 0 ? 2048 : 1024; cp.n_batch = g_pad > 0 ? 1024 : 512; cp.n_ubatch = cp.n_batch; cp.n_seq_max = n_seq_max; // The padded prompt path needs larger context and batch budgets.
++    cp.n_threads = g_threads; cp.n_threads_batch = g_threads;
++    cp.n_rs_seq = g_rs_seq;
++    s.ctx = llama_init_from_model(s.model, cp);
++    if (!s.ctx) {
++        llama_model_free(s.model);
++        s.model = nullptr;
++        return false;
++    }
++    s.n_embd = llama_model_n_embd_stage(s.model);
++    s.log = g_log;
++    return true;
++}
++
++static void free_chain(Chain & c) {
++    for (auto & s : c.st) { if (s.ctx) llama_free(s.ctx); if (s.model) llama_model_free(s.model); }
++    c.st.clear();
++}
++
++static void reset_chain(Chain & c) {
++    for (auto & s : c.st) llama_memory_clear(llama_get_memory(s.ctx), true);
++}
++
++// Decode the batch through each stage and return vocabulary logits for the requested rows.
++struct Row { llama_token tok; llama_pos pos; llama_seq_id seq; bool want; };
++
++static bool chain_decode(Chain & c, const std::vector<Row> & rows, std::vector<std::vector<float>> & out) {
++    const int n = (int) rows.size();
++    std::vector<float> hidden;
++    for (size_t k = 0; k < c.st.size(); ++k) {
++        Stage & s = c.st[k];
++        const bool first = k == 0;
++        llama_batch b = llama_batch_init(n, first ? 0 : s.n_embd, 1);
++        b.n_tokens = n;
++        for (int i = 0; i < n; ++i) {
++            if (first) b.token[i] = rows[i].tok;
++            else memcpy(b.embd + (size_t) i * s.n_embd, hidden.data() + (size_t) i * s.n_embd, s.n_embd * sizeof(float));
++            b.pos[i] = rows[i].pos; b.n_seq_id[i] = 1; b.seq_id[i][0] = rows[i].seq;
++            b.logits[i] = s.tail ? rows[i].want : 1; // A downstream stage needs the boundary state of every row, regardless of the logits mask.
++        }
++        const int rc = llama_decode(s.ctx, b);
++        llama_batch_free(b);
++        if (rc != 0) { fprintf(stderr, "llama_decode returned %d at stage %zu\n", rc, k); return false; }
++        if (s.tail) {
++            out.clear();
++            for (int i = 0; i < n; ++i) {
++                if (!rows[i].want) continue;
++                const float * l = llama_get_logits_ith(s.ctx, i);
++                if (!l) { fprintf(stderr, "missing logits at row %d\n", i); return false; }
++                out.emplace_back(l, l + c.n_vocab);
++            }
++        } else {
++            hidden.resize((size_t) n * s.n_embd);
++            for (int i = 0; i < n; ++i) {
++                const float * e = llama_get_embeddings_ith(s.ctx, i);
++                if (!e) { fprintf(stderr, "missing state at row %d\n", i); return false; }
++                memcpy(hidden.data() + (size_t) i * s.n_embd, e, s.n_embd * sizeof(float));
++            }
++            if (c.fp16) { // Round through FP16 at the stage boundary.
++                std::vector<ggml_fp16_t> h16(hidden.size());
++                ggml_fp32_to_fp16_row(hidden.data(), h16.data(), (int64_t) hidden.size());
++                ggml_fp16_to_fp32_row(h16.data(), hidden.data(), (int64_t) hidden.size());
++            }
++        }
++    }
++    return true;
++}
++
++static int argmax(const std::vector<float> & l) { return (int) (std::max_element(l.begin(), l.end()) - l.begin()); }
++
++struct Run { std::vector<int> toks; std::vector<std::vector<float>> logits; };
++
++// Prefill and decode greedily, or supply reference tokens to hold both paths to the same prefix.
++static bool generate(Chain & c, const std::vector<llama_token> & prompt, int n_steps, const std::vector<int> * force, Run & r) {
++    reset_chain(c);
++    r.toks.clear(); r.logits.clear();
++    std::vector<Row> rows;
++    for (size_t i = 0; i < prompt.size(); ++i) rows.push_back({prompt[i], (llama_pos) i, 0, i + 1 == prompt.size()});
++    std::vector<std::vector<float>> out;
++    if (!chain_decode(c, rows, out)) return false;
++    llama_pos pos = (llama_pos) prompt.size();
++    for (int s = 0; s < n_steps; ++s) {
++        r.logits.push_back(out[0]);
++        const int t = force ? (*force)[s] : argmax(out[0]);
++        r.toks.push_back(argmax(out[0]));
++        if (s + 1 == n_steps) break;
++        rows = {{t, pos++, 0, true}};
++        if (!chain_decode(c, rows, out)) return false;
++    }
++    return true;
++}
++
++static std::vector<llama_token> tok(const llama_model * m, const char * text) {
++    const llama_vocab * v = llama_model_get_vocab(m);
++    std::vector<llama_token> t(256);
++    int n = llama_tokenize(v, text, (int) strlen(text), t.data(), (int) t.size(), true, false);
++    if (n < 0) { t.resize(-n); n = llama_tokenize(v, text, (int) strlen(text), t.data(), (int) t.size(), true, false); }
++    t.resize(n);
++    if (g_pad > 0 && n < g_pad) {
++        // Repeat the same prompt to reach the requested length without changing the test input source.
++        std::string full = text;
++        while (n < g_pad) {
++            full += " ";
++            full += text;
++            t.assign(full.size() + 8, 0);
++            n = llama_tokenize(v, full.c_str(), (int) full.size(), t.data(), (int) t.size(), true, false);
++            if (n < 0) { t.resize(-n); n = llama_tokenize(v, full.c_str(), (int) full.size(), t.data(), (int) t.size(), true, false); }
++        }
++        t.resize(n);
++    }
++    return t;
++}
++
++static const char * PROMPTS[5] = {
++    "The capital of France is",
++    "Write a short sentence about the sea and the mountains, then explain why the sky is blue.",
++    "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
++    "Rome is the capital of Italy. List three famous monuments in the city and describe them:",
++    "1, 1, 2, 3, 5, 8, 13, 21,",
++};
++
++static double max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
++    double m = 0;
++    for (size_t i = 0; i < a.size(); ++i) m = std::max(m, (double) std::fabs(a[i] - b[i]));
++    return m;
++}
++
++static bool bit_equal(const std::vector<float> & a, const std::vector<float> & b) {
++    return a.size() == b.size() && memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
++}
++
++// Sum logged weight and KV allocation sizes in MiB and print the source records.
++static void print_log(const char * title, const std::vector<std::string> & l, bool lines = false) {
++    double w = 0, kv = 0;
++    for (auto & s : l) {
++        const size_t p = s.find("buffer size =");
++        if (p == std::string::npos) continue;
++        const double v = atof(s.c_str() + p + 13);
++        if (s.find("model buffer size") != std::string::npos) w += v;
++        if (s.find("KV buffer size") != std::string::npos) kv += v;
++    }
++    printf("  [%s] weight buffers = %.1f MiB, KV cache = %.1f MiB\n", title, w, kv);
++    if (lines) for (auto & s : l) if (s.find("stage:") != std::string::npos || s.find("kv_cache: size") != std::string::npos) printf("    %s\n", s.c_str());
++}
++
++// Sum the weight allocations reported in MiB by the startup log.
++static double log_weights_mib(const std::vector<std::string> & l) {
++    double w = 0;
++    for (auto & s : l) {
++        const size_t p = s.find("buffer size =");
++        if (p != std::string::npos && s.find("model buffer size") != std::string::npos) w += atof(s.c_str() + p + 13);
++    }
++    return w;
++}
++
++struct B2 { std::vector<std::vector<float>> l0, l1; bool ok = false; };
++
++// Compare the per-step logits of two sequences that share a batch.
++// Use tokens from the single-sequence runs to keep each compared prefix fixed.
++static void batch2(Chain & ch, const std::vector<llama_token> & t0, const std::vector<llama_token> & t1,
++                   const Run & r0, const Run & r1, int n4, B2 & r, bool all_out = false, bool sep_prefill = false) {
++    reset_chain(ch);
++    r.l0.clear(); r.l1.clear();
++    std::vector<Row> rows; std::vector<std::vector<float>> out;
++    for (size_t i = 0; i < t0.size(); ++i) rows.push_back({t0[i], (llama_pos) i, 0, all_out || i + 1 == t0.size()});
++    for (size_t i = 0; i < t1.size(); ++i) rows.push_back({t1[i], (llama_pos) i, 1, all_out || i + 1 == t1.size()});
++    bool ok = true;
++    std::vector<float> first0, first1; // Retain the last logits of each sequence when their prefill calls are separate.
++    if (sep_prefill) {
++        std::vector<Row> ra(rows.begin(), rows.begin() + t0.size()), rb(rows.begin() + t0.size(), rows.end());
++        ok = chain_decode(ch, ra, out); if (ok) first0 = out[all_out ? t0.size() - 1 : 0];
++        ok = ok && chain_decode(ch, rb, out); if (ok) first1 = out[all_out ? t1.size() - 1 : 0];
++        out.clear(); out.push_back(first0); out.push_back(first1);
++        all_out = false;
++    } else ok = chain_decode(ch, rows, out);
++    size_t i0 = 0, i1 = 1; // Track the positions of the two comparison rows when additional outputs are enabled.
++    if (all_out) { i0 = t0.size() - 1; i1 = t0.size() + t1.size() - 1; }
++    llama_pos p0 = (llama_pos) t0.size(), p1 = (llama_pos) t1.size();
++    for (int s = 0; ok && s < n4; ++s) {
++        r.l0.push_back(out[i0]); r.l1.push_back(out[i1]); i0 = 0; i1 = 1;
++        if (s + 1 == n4) break;
++        rows = {{r0.toks[s], p0++, 0, true}, {r1.toks[s], p1++, 1, true}};
++        ok = chain_decode(ch, rows, out);
++    }
++    r.ok = ok;
++}
++
++// Run the same sequence operations in a full context and a split chain.
++// Compare the resulting logits bit for bit.
++typedef std::vector<std::vector<float>> Logs;
++
++static bool seq_rm_chain(Chain & c, llama_seq_id seq) {
++    bool ok = true;
++    for (auto & s : c.st) ok = llama_memory_seq_rm(llama_get_memory(s.ctx), seq, -1, -1) && ok;
++    return ok;
++}
++
++// Prefill the selected sequence without clearing other state, then append logits from greedy steps.
++static bool gen_seq(Chain & c, const std::vector<llama_token> & prompt, llama_seq_id seq, int n, Logs & l, std::vector<int> * toks = nullptr) {
++    std::vector<Row> rows; Logs out;
++    for (size_t i = 0; i < prompt.size(); ++i) rows.push_back({prompt[i], (llama_pos) i, seq, i + 1 == prompt.size()});
++    if (!chain_decode(c, rows, out)) return false;
++    llama_pos pos = (llama_pos) prompt.size();
++    for (int s = 0; s < n; ++s) {
++        l.push_back(out[0]);
++        const int t = argmax(out[0]);
++        if (toks) toks->push_back(t);
++        if (s + 1 == n) break;
++        rows = {{t, pos++, seq, true}};
++        if (!chain_decode(c, rows, out)) return false;
++    }
++    return true;
++}
++
++// Establish parity for one sequence before testing shared batches.
++static bool p_gen(Chain & c, const std::vector<llama_token> & p, int n, Logs & l, std::vector<int> * toks = nullptr) {
++    reset_chain(c);
++    return gen_seq(c, p, 0, n, l, toks);
++}
++
++// Advance two sequences independently inside the same batch.
++static bool run_batched(Chain & c, const std::vector<llama_token> & t0, const std::vector<llama_token> & t1, int n, Logs & l) {
++    reset_chain(c);
++    std::vector<Row> rows; Logs out;
++    for (size_t i = 0; i < t0.size(); ++i) rows.push_back({t0[i], (llama_pos) i, 0, i + 1 == t0.size()});
++    for (size_t i = 0; i < t1.size(); ++i) rows.push_back({t1[i], (llama_pos) i, 1, i + 1 == t1.size()});
++    if (!chain_decode(c, rows, out)) return false;
++    llama_pos p0 = (llama_pos) t0.size(), p1 = (llama_pos) t1.size();
++    for (int s = 0; s < n; ++s) {
++        l.push_back(out[0]); l.push_back(out[1]);
++        if (s + 1 == n) break;
++        rows = {{argmax(out[0]), p0++, 0, true}, {argmax(out[1]), p1++, 1, true}};
++        if (!chain_decode(c, rows, out)) return false;
++    }
++    return true;
++}
++
++// Reuse a sequence ID after removing its state. The replacement prompt
++// must match a run started with empty memory.
++static bool run_reuse(Chain & c, const std::vector<llama_token> & A, const std::vector<llama_token> & B, int n, Logs & l, size_t & i_b) {
++    reset_chain(c);
++    if (!gen_seq(c, A, 0, n, l)) return false;
++    if (!seq_rm_chain(c, 0)) { fprintf(stderr, "seq_rm was rejected\n"); return false; }
++    i_b = l.size();
++    return gen_seq(c, B, 0, n, l);
++}
++
++// Recycle one sequence ID while keeping another sequence live. Batch the
++// new prompt with the surviving sequence to exercise isolation.
++static bool run_batched_reuse(Chain & c, const std::vector<llama_token> & A, const std::vector<llama_token> & B,
++                          const std::vector<llama_token> & C, int n, Logs & l) {
++    reset_chain(c);
++    std::vector<Row> rows; Logs out;
++    for (size_t i = 0; i < A.size(); ++i) rows.push_back({A[i], (llama_pos) i, 0, i + 1 == A.size()});
++    for (size_t i = 0; i < C.size(); ++i) rows.push_back({C[i], (llama_pos) i, 1, i + 1 == C.size()});
++    if (!chain_decode(c, rows, out)) return false;
++    llama_pos p0 = (llama_pos) A.size(), p1 = (llama_pos) C.size();
++    for (int s = 0; s < n; ++s) {
++        l.push_back(out[0]); l.push_back(out[1]);
++        rows = {{argmax(out[0]), p0++, 0, true}, {argmax(out[1]), p1++, 1, true}};
++        if (s + 1 == n) break;
++        if (!chain_decode(c, rows, out)) return false;
++    }
++    const llama_token next_c = rows[1].tok;
++    const llama_pos   pos_c  = rows[1].pos; // The loop does not decode its final prepared row, so that row gives the next position.
++    if (!seq_rm_chain(c, 0)) { fprintf(stderr, "seq_rm was rejected\n"); return false; }
++    rows.clear();
++    for (size_t i = 0; i < B.size(); ++i) rows.push_back({B[i], (llama_pos) i, 0, i + 1 == B.size()});
++    rows.push_back({next_c, pos_c, 1, true});
++    p1 = pos_c + 1;
++    if (!chain_decode(c, rows, out)) return false;
++    p0 = (llama_pos) B.size();
++    for (int s = 0; s < n; ++s) {
++        l.push_back(out[0]); l.push_back(out[1]);
++        if (s + 1 == n) break;
++        rows = {{argmax(out[0]), p0++, 0, true}, {argmax(out[1]), p1++, 1, true}};
++        if (!chain_decode(c, rows, out)) return false;
++    }
++    return true;
++}
++
++// Prefill in chunks and request logits only at the final prompt row before decoding.
++static bool run_chunked(Chain & c, const std::vector<llama_token> & p, int blk, int n, Logs & l) {
++    reset_chain(c);
++    Logs out;
++    for (size_t a = 0; a < p.size(); a += blk) {
++        const size_t b = std::min(p.size(), a + (size_t) blk);
++        std::vector<Row> rows;
++        for (size_t i = a; i < b; ++i) rows.push_back({p[i], (llama_pos) i, 0, i + 1 == p.size()});
++        if (!chain_decode(c, rows, out)) return false;
++    }
++    llama_pos pos = (llama_pos) p.size();
++    for (int s = 0; s < n; ++s) {
++        l.push_back(out[0]);
++        if (s + 1 == n) break;
++        std::vector<Row> rows = {{argmax(out[0]), pos++, 0, true}};
++        if (!chain_decode(c, rows, out)) return false;
++    }
++    return true;
++}
++
++struct RecurrentReference {
++    std::vector<Logs> gen; std::vector<std::vector<int>> toks;
++    Logs batch, reuse, batched_reuse, fresh_b;
++    size_t i_b = 0;
++    std::vector<Logs> chunks; Logs full_prefill;
++};
++
++static const int PREFILL_CHUNKS[3] = {7, 16, 64};
++
++static bool recurrent_run(Chain & c, const std::vector<std::vector<llama_token>> & TT, const std::vector<llama_token> & long_prompt, int n, RecurrentReference & r) {
++    bool ok = true;
++    r.gen.resize(5); r.toks.resize(5);
++    for (int p = 0; p < 5; ++p) ok = ok && p_gen(c, TT[p], n, r.gen[p], &r.toks[p]);
++    ok = ok && run_batched(c, TT[1], TT[3], n, r.batch);
++    ok = ok && run_reuse(c, TT[1], TT[3], n, r.reuse, r.i_b);
++    ok = ok && p_gen(c, TT[3], n, r.fresh_b);
++    ok = ok && run_batched_reuse(c, TT[1], TT[3], TT[2], n, r.batched_reuse);
++    r.chunks.resize(3);
++    for (int i = 0; i < 3; ++i) ok = ok && run_chunked(c, long_prompt, PREFILL_CHUNKS[i], n, r.chunks[i]);
++    ok = ok && p_gen(c, long_prompt, n, r.full_prefill);
++    return ok;
++}
++
++// Return the number of steps whose logit vectors differ bit for bit.
++static int compare_logits(const char * what, const Logs & a, const Logs & b, size_t from = 0, size_t from_b = 0, bool info = false) {
++    int nd = 0; double md = 0; size_t n = 0;
++    const size_t na = a.size() - from, nb = b.size() - from_b;
++    if (na != nb) { printf("    %-58s FAIL: different lengths (%zu, %zu)\n", what, na, nb); return info ? 0 : 1; }
++    for (size_t i = 0; i < na; ++i, ++n) {
++        if (!bit_equal(a[from + i], b[from_b + i])) { nd++; md = std::max(md, max_abs_diff(a[from + i], b[from_b + i])); }
++    }
++    for (const auto & v : b) for (float x : v) if (!std::isfinite(x)) { printf("    %-58s FAIL: non-finite logits\n", what); return 1; }
++    if (info) printf("    %-58s (diagnostic): %d/%zu differ, maximum difference %.3g, first step %.3g\n", what, nd, n, md,
++                     na ? max_abs_diff(a[from], b[from_b]) : 0.0);
++    else      printf("    %-58s %s: %zu logit rows compared, %d differ, maximum difference %.3g\n", what, nd ? "FAIL" : "OK", n, nd, md);
++    return info ? 0 : nd;
++}
++
++static int recurrent_suite(const char * path, Chain & ref, int n_layer, const std::vector<int> & cuts, const std::vector<int> & three_stage_cuts, int n) {
++    int fails = 0;
++    std::vector<std::vector<llama_token>> TT(5);
++    for (int p = 0; p < 5; ++p) TT[p] = tok(ref.st[0].model, PROMPTS[p]);
++    std::vector<llama_token> long_prompt = TT[1];
++    const llama_token eos = llama_vocab_eos(llama_model_get_vocab(ref.st[0].model));
++    if (eos >= 0) long_prompt.push_back(eos);
++    long_prompt.insert(long_prompt.end(), TT[3].begin() + 1, TT[3].end());
++    long_prompt.insert(long_prompt.end(), TT[2].begin() + 1, TT[2].end());
++    printf("recurrent: %d steps per case, prompts of %zu, %zu, %zu, %zu, %zu tokens, long prompt of %zu tokens\n", n,
++           TT[0].size(), TT[1].size(), TT[2].size(), TT[3].size(), TT[4].size(), long_prompt.size());
++
++    // Generate the reference with the full layer range.
++    RecurrentReference R;
++    if (!recurrent_run(ref, TT, long_prompt, n, R)) { printf("recurrent: reference decode failed\n"); return 1; }
++    printf("  Reference tokens for prompt 0:");
++    for (int t : R.toks[0]) printf(" %d", t);
++    printf("\n");
++    {   int distinct = 0; std::vector<int> v;
++        for (auto & t : R.toks) v.insert(v.end(), t.begin(), t.end());
++        std::sort(v.begin(), v.end()); distinct = (int) (std::unique(v.begin(), v.end()) - v.begin());
++        printf("  Reference generated %d distinct tokens out of %zu\n", distinct, v.size()); }
++    const double ref_mib = log_weights_mib(ref.st[0].log);
++    printf("  Reference checks:\n");
++    fails += compare_logits("reused sequence B vs. B with an empty cache", R.fresh_b, R.reuse, 0, R.i_b) != 0;
++    for (int i = 0; i < 3; ++i) {
++        char w[96]; snprintf(w, sizeof w, "prefill in chunks of %d vs. a single batch", PREFILL_CHUNKS[i]);
++        compare_logits(w, R.full_prefill, R.chunks[i], 0, 0, true);
++    }
++    free_chain(ref);
++
++    // Run each split against the same reference.
++    std::vector<std::vector<int>> cfg;
++    for (int k : cuts) cfg.push_back({k});
++    if (three_stage_cuts.size() == 2) cfg.push_back(three_stage_cuts);
++    for (const auto & cuts : cfg) {
++        std::vector<int> b = {0}; b.insert(b.end(), cuts.begin(), cuts.end()); b.push_back(n_layer);
++        std::string name;
++        for (size_t i = 0; i + 1 < b.size(); ++i) { char t[32]; snprintf(t, sizeof t, "%s[%d,%d)", i ? "+" : "", b[i], b[i + 1]); name += t; }
++        printf("  Chain %s:\n", name.c_str());
++        Chain ch; ch.st.resize(b.size() - 1); ch.n_vocab = ref.n_vocab;
++        bool ok = true;
++        for (size_t i = 0; ok && i + 1 < b.size(); ++i) {
++            ok = load_stage(ch.st[i], path, b[i], b[i + 1], 2, true);
++            ch.st[i].tail = i + 2 == b.size();
++        }
++        if (!ok) { printf("    FAIL: could not load stage\n"); fails++; free_chain(ch); continue; }
++        {   // Weight ownership should account for every tensor exactly once across the stages.
++            double total_mib = 0;
++            for (auto & s : ch.st) total_mib += log_weights_mib(s.log);
++            const bool matches = std::fabs(total_mib - ref_mib) <= 0.03 * (double) ch.st.size() + 1e-9; // Allow for rounding of each logged buffer size to two decimal places.
++            printf("    %-58s %s: all stages %.2f MiB, reference %.2f MiB\n", "weight memory: each tensor is loaded by one stage",
++                   matches ? "OK" : "FAIL", total_mib, ref_mib);
++            fails += !matches;
++        }
++        RecurrentReference C;
++        if (!recurrent_run(ch, TT, long_prompt, n, C)) { printf("    FAIL: decode failed\n"); fails++; free_chain(ch); continue; }
++        int tok_div = 0, nd = 0;
++        for (int p = 0; p < 5; ++p) tok_div += R.toks[p] != C.toks[p];
++        Logs ga, gb;
++        for (int p = 0; p < 5; ++p) { ga.insert(ga.end(), R.gen[p].begin(), R.gen[p].end()); gb.insert(gb.end(), C.gen[p].begin(), C.gen[p].end()); }
++        nd += compare_logits("5 prompts, greedy sampling", ga, gb);
++        printf("    %-58s %s: %d/5 sequences differ in token IDs\n", "greedy token IDs", tok_div ? "FAIL" : "OK", tok_div);
++        nd += compare_logits("two sequences in one batch", R.batch, C.batch);
++        nd += compare_logits("remove and reuse a sequence", R.reuse, C.reuse);
++        nd += compare_logits("reused sequence B vs. B with an empty cache", C.fresh_b, C.reuse, 0, C.i_b);
++        nd += compare_logits("reuse one sequence alongside another in a batch", R.batched_reuse, C.batched_reuse);
++        for (int i = 0; i < 3; ++i) {
++            char w[96]; snprintf(w, sizeof w, "prefill in chunks of %d tokens", PREFILL_CHUNKS[i]);
++            nd += compare_logits(w, R.chunks[i], C.chunks[i]);
++        }
++        nd += compare_logits("long-prompt prefill in one batch", R.full_prefill, C.full_prefill);
++        fails += (nd != 0) + (tok_div != 0);
++        for (size_t i = 0; i < ch.st.size(); ++i) { char t[64]; snprintf(t, sizeof t, "stage %zu [%d,%d)", i, b[i], b[i + 1]); print_log(t, ch.st[i].log); }
++        free_chain(ch);
++    }
++    return fails;
++}
++
++
++// Verify a draft in one batch, then keep only its first proposed token.
++// Roll back the remaining rows on every stage in one operation, since
++// the recurrent snapshot can be consumed only once. Continue greedy
++// decoding from the retained prefix.
++static bool p_rollback(Chain & c, const std::vector<llama_token> & prompt, int K, int n_after, Logs & l, bool & rm_ok,
++                       std::vector<llama_token> & acc) {
++    reset_chain(c);
++    acc.clear();
++    Logs out;
++    std::vector<Row> rows;
++    for (size_t i = 0; i < prompt.size(); ++i) rows.push_back({prompt[i], (llama_pos) i, 0, i + 1 == prompt.size()});
++    if (!chain_decode(c, rows, out)) return false;
++    l.push_back(out[0]);
++    const llama_pos L = (llama_pos) prompt.size();
++    const llama_token t0 = argmax(out[0]);
++    rows = {{t0, L, 0, true}};
++    for (int i = 1; i <= K; ++i) rows.push_back({(llama_token) ((t0 + 97 * i) % c.n_vocab), L + i, 0, true}); // Generate deterministic draft tokens to give both paths the same batch input.
++    if (!chain_decode(c, rows, out)) return false;
++    for (const auto & v : out) l.push_back(v);
++    acc = {rows[0].tok, rows[1].tok};                        // Keep the verified prefix and the first accepted proposal.
++    for (auto & s : c.st) rm_ok = llama_memory_seq_rm(llama_get_memory(s.ctx), 0, L + 2, -1) && rm_ok; // Remove rejected positions from every stage before resuming decode.
++    const llama_token x = argmax(out[1]);                    // Resume from the distribution at the last accepted row.
++    acc.push_back(x);
++    llama_pos pos = L + 2;
++    rows = {{x, pos++, 0, true}};
++    for (int s = 0; s < n_after; ++s) {
++        if (!chain_decode(c, rows, out)) return false;
++        l.push_back(out[0]);
++        if (s + 1 < n_after) { acc.push_back(argmax(out[0])); rows = {{acc.back(), pos++, 0, true}}; }
++    }
++    return true;
++}
++
++// Replay the retained tokens step by step to get a reference without rollback.
++static bool run_without_draft(Chain & c, const std::vector<llama_token> & prompt, const std::vector<llama_token> & acc, Logs & l) {
++    reset_chain(c);
++    Logs out;
++    std::vector<Row> rows;
++    for (size_t i = 0; i < prompt.size(); ++i) rows.push_back({prompt[i], (llama_pos) i, 0, i + 1 == prompt.size()});
++    if (!chain_decode(c, rows, out)) return false;
++    llama_pos pos = (llama_pos) prompt.size();
++    for (size_t i = 0; i < acc.size(); ++i) {
++        rows = {{acc[i], pos++, 0, true}};
++        if (!chain_decode(c, rows, out)) return false;
++        if (i >= 2) l.push_back(out[0]);                    // Compare only the logits after the retained prefix.
++    }
++    return true;
++}
++
++struct RollRef { std::vector<Logs> l, plain; std::vector<std::vector<llama_token>> acc; bool rm_ok = true; };
++
++static bool roll_run(Chain & c, const std::vector<std::vector<llama_token>> & TT, int K, int n_after, RollRef & r) {
++    r.l.assign(3, {}); r.plain.assign(3, {}); r.acc.assign(3, {});
++    for (int p = 0; p < 3; ++p) {
++        if (!p_rollback(c, TT[p], K, n_after, r.l[p], r.rm_ok, r.acc[p])) return false;
++        if (!run_without_draft(c, TT[p], r.acc[p], r.plain[p])) return false;
++    }
++    return true;
++}
++
++// Report numerical differences from the stepwise reference, whose batch shape differs.
++static void roll_vs_plain(const RollRef & R, int & ad, int & n, double & md) {
++    ad = 0; n = 0; md = 0;
++    for (int p = 0; p < 3; ++p) for (size_t i = 0; i < R.plain[p].size(); ++i, ++n) {
++        const auto & a = R.l[p][R.l[p].size() - R.plain[p].size() + i];
++        const auto & b = R.plain[p][i];
++        ad += argmax(a) != argmax(b); md = std::max(md, max_abs_diff(a, b));
++    }
++}
++
++static int rollback_suite(const char * path, Chain & ref, int n_layer, const std::vector<int> & cuts, const std::vector<int> & three_stage_cuts, int K) {
++    int fails = 0;
++    const int n_after = 8;
++    std::vector<std::vector<llama_token>> TT(3);
++    for (int p = 0; p < 3; ++p) TT[p] = tok(ref.st[0].model, PROMPTS[p]);
++    printf("rollback: %d draft tokens (1 kept, %d removed with seq_rm), n_rs_seq = %d, %d steps after rollback\n", K, K - 1, g_rs_seq, n_after);
++    RollRef R;
++    if (!roll_run(ref, TT, K, n_after, R)) { printf("rollback: reference decode failed\n"); return 1; }
++    printf("  Reference: seq_rm %s\n", R.rm_ok ? "accepted" : "rejected");
++    if (!R.rm_ok) fails++;
++    {   int ad, n; double md;
++        roll_vs_plain(R, ad, n, md);
++        printf("  Reference with and without rollback (diagnostic): %d logit rows, %d argmax differences, maximum difference %.3g\n", n, ad, md); }
++    free_chain(ref);
++
++    std::vector<std::vector<int>> cfg;
++    for (int k : cuts) cfg.push_back({k});
++    if (three_stage_cuts.size() == 2) cfg.push_back(three_stage_cuts);
++    for (const auto & cuts : cfg) {
++        std::vector<int> b = {0}; b.insert(b.end(), cuts.begin(), cuts.end()); b.push_back(n_layer);
++        std::string name;
++        for (size_t i = 0; i + 1 < b.size(); ++i) { char t[32]; snprintf(t, sizeof t, "%s[%d,%d)", i ? "+" : "", b[i], b[i + 1]); name += t; }
++        printf("  Chain %s:\n", name.c_str());
++        Chain ch; ch.st.resize(b.size() - 1); ch.n_vocab = ref.n_vocab;
++        bool ok = true;
++        for (size_t i = 0; ok && i + 1 < b.size(); ++i) {
++            ok = load_stage(ch.st[i], path, b[i], b[i + 1], 2, true);
++            ch.st[i].tail = i + 2 == b.size();
++        }
++        if (!ok) { printf("    FAIL: could not load stage\n"); fails++; free_chain(ch); continue; }
++        RollRef C;
++        if (!roll_run(ch, TT, K, n_after, C)) { printf("    FAIL: decode failed\n"); fails++; free_chain(ch); continue; }
++        int nd = 0, n = 0; double md = 0;
++        for (int p = 0; p < 3; ++p) {
++            if (R.l[p].size() != C.l[p].size()) { nd++; continue; }
++            for (size_t i = 0; i < R.l[p].size(); ++i, ++n) {
++                nd += !bit_equal(R.l[p][i], C.l[p][i]); md = std::max(md, max_abs_diff(R.l[p][i], C.l[p][i]));
++            }
++        }
++        printf("    %-58s %s: %d logit rows compared, %d differ, maximum difference %.3g\n", "draft, rollback and subsequent steps against reference", nd ? "FAIL" : "OK", n, nd, md);
++        printf("    %-58s %s\n", "all stages accepted seq_rm", C.rm_ok ? "OK" : "FAIL");
++        int ad, nn; double mp;
++        roll_vs_plain(C, ad, nn, mp);
++        printf("    %-58s (diagnostic): %d logit rows, %d argmax differences, maximum difference %.3g\n", "chain with and without rollback", nn, ad, mp);
++        fails += (nd != 0) + (!C.rm_ok);
++        free_chain(ch);
++    }
++    return fails;
++}
++
++// Check the loader rejects invalid layer ranges and unsupported draft layouts.
++static int invalid_ranges_suite(const char * path, int n_layer, int n_nextn, int n_hash) {
++    int fails = 0;
++    auto check_load = [&](const char * what, int a, int b, bool mtp, bool expected_ok) {
++        llama_model_params mp = llama_model_default_params();
++        mp.n_gpu_layers = 0; mp.layer_start = a; mp.layer_end = b; mp.load_mtp = mtp;
++        llama_model * m = llama_model_load_from_file(path, mp);
++        const bool ok = m != nullptr;
++        if (m) llama_model_free(m);
++        printf("  %-62s %s: %s\n", what, ok == expected_ok ? "OK" : "FAIL", ok ? "loaded" : "rejected");
++        return ok == expected_ok ? 0 : 1;
++    };
++    printf("invalid-ranges: n_layer = %d, auxiliary blocks = %d\n", n_layer, n_nextn);
++    fails += check_load("empty range [3,3)", 3, 3, false, false);
++    fails += check_load("reversed range [5,2)", 5, 2, false, false);
++    fails += check_load("negative start [-1,4)", -1, 4, false, false);
++    fails += check_load("invalid end [0,-2)", 0, -2, false, false);
++    fails += check_load("end beyond the model [0,n+1)", 0, n_layer + 1, false, false);
++    fails += check_load("valid head range [0,n-1)", 0, n_layer - 1, false, true);
++    fails += check_load("valid tail range [n-1,n)", n_layer - 1, -1, false, true);
++    fails += check_load("MTP with head range [0,n-1)", 0, n_layer - 1, true, false);
++    fails += check_load("MTP with tail range [n-1,n)", n_layer - 1, -1, true, false);
++    if (n_nextn > 0) {
++        fails += check_load("MTP with the full model", 0, -1, true, true);
++    }
++    if (n_hash > 0) {
++        // Keep all token-routed experts in the head because expert selection reads token IDs.
++        printf("  Hash layers 0-%d must all be in the head\n", n_hash - 1);
++        fails += check_load("head range ending before the last hash layer [0,hash-1)", 0, n_hash - 1, false, false);
++        fails += check_load("head range containing exactly the hash layers [0,hash)", 0, n_hash, false, true);
++        fails += check_load("non-head stage containing hash layers [1,n)", 1, n_layer, false, false);
++        fails += check_load("non-head stage after all hash layers [hash,n)", n_hash, n_layer, false, true);
++        fails += check_load("MTP with head range [0,hash) regardless of draft weights", 0, n_hash, true, false);
++        fails += check_load("MTP with tail range [hash,n) regardless of draft weights", n_hash, n_layer, true, false);
++    }
++    return fails;
++}
++
++static std::vector<int> parse_ints(const char * s) {
++    std::vector<int> v;
++    while (*s) { v.push_back(atoi(s)); while (*s && *s != ',') ++s; if (*s == ',') ++s; }
++    return v;
++}
++
++int main(int argc, char ** argv) {
++    if (argc < 3) {
++        fprintf(stderr, "Usage: %s MODEL.gguf {full-range|split|memory|batch|batch-diagnostics|all|recurrent|rollback|invalid-ranges|dump FILE|compare FILE} [-t THREAD] [-n TOKEN] [-ngl N] [-ngl0 N] [-ngl1 N] "
++                        "[-cuts a,b,...] [-three a,b] [-pad N] [-v]\n", argv[0]);
++        return 2;
++    }
++    const char * path = argv[1];
++    std::string cmd = argv[2];
++    const char * file = nullptr;
++    int n_tok_t2 = 64;
++    std::vector<int> cuts, three_stage_cuts;
++    int ai = 3;
++    if (cmd == "dump" || cmd == "compare") {
++        if (ai == argc || argv[ai][0] == '-') {
++            fprintf(stderr, "%s requires a file path\n", cmd.c_str());
++            return 2;
++        }
++        file = argv[ai++];
++    } else if (cmd != "full-range" && cmd != "split" && cmd != "memory" && cmd != "batch" &&
++            cmd != "all" && cmd != "recurrent" && cmd != "rollback" && cmd != "invalid-ranges" &&
++            cmd != "batch-diagnostics") {
++        fprintf(stderr, "unknown command: %s\n", cmd.c_str());
++        return 2;
++    }
++    for (; ai < argc; ++ai) {
++        if (!strcmp(argv[ai], "-t") && ai + 1 < argc) g_threads = atoi(argv[++ai]);
++        else if (!strcmp(argv[ai], "-n") && ai + 1 < argc) n_tok_t2 = atoi(argv[++ai]);
++        else if (!strcmp(argv[ai], "-ngl") && ai + 1 < argc) g_ngl = atoi(argv[++ai]);
++        else if (!strcmp(argv[ai], "-ngl0") && ai + 1 < argc) g_ngl_st[0] = atoi(argv[++ai]);
++        else if (!strcmp(argv[ai], "-ngl1") && ai + 1 < argc) g_ngl_st[1] = atoi(argv[++ai]);
++        else if (!strcmp(argv[ai], "-cuts") && ai + 1 < argc) cuts = parse_ints(argv[++ai]);
++        else if (!strcmp(argv[ai], "-three") && ai + 1 < argc) three_stage_cuts = parse_ints(argv[++ai]);
++        else if (!strcmp(argv[ai], "-pad") && ai + 1 < argc) g_pad = atoi(argv[++ai]);
++        else if (!strcmp(argv[ai], "-v")) g_verbose = true;
++        else {
++            fprintf(stderr, "invalid option: %s\n", argv[ai]);
++            return 2;
++        }
++    }
++    if (n_tok_t2 <= 0 || g_threads <= 0 || g_pad < 0 ||
++            (!three_stage_cuts.empty() && three_stage_cuts.size() != 2)) {
++        fprintf(stderr, "invalid value for -n, -t, -pad or -three\n");
++        return 2;
++    }
++    if (cmd == "rollback") g_rs_seq = 3;
++    llama_log_set(log_cb, nullptr);
++    llama_backend_init();
++    int fails = 0;
++    const int N1 = 33; // Capture the first output after prefill and the next 32 decode steps.
++
++    // Establish the reference with a full layer range.
++    Chain ref; ref.st.resize(1);
++    if (!load_stage(ref.st[0], path, 0, -1, 2, false)) { fprintf(stderr, "could not load the model\n"); return 1; }
++    ref.n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(ref.st[0].model));
++    const int n_layer = llama_model_n_layer(ref.st[0].model);
++    printf("model: %s\n  n_layer = %d, n_embd = %d, n_vocab = %d, threads = %d\n", path, n_layer, ref.st[0].n_embd, ref.n_vocab, g_threads);
++
++    if (cmd == "dump" || cmd == "compare") {
++        FILE * f = fopen(file, cmd == "dump" ? "wb" : "rb");
++        if (!f) { perror("file"); return 1; }
++        for (int p = 0; p < 3; ++p) {
++            Run r;
++            if (!generate(ref, tok(ref.st[0].model, PROMPTS[p]), N1, nullptr, r)) return 1;
++            for (int s = 0; s < N1; ++s) {
++                if (cmd == "dump") {
++                    if (fwrite(r.logits[s].data(), sizeof(float), ref.n_vocab, f) != (size_t) ref.n_vocab) {
++                        perror(file);
++                        fclose(f);
++                        return 1;
++                    }
++                } else {
++                    std::vector<float> o(ref.n_vocab);
++                    if (fread(o.data(), sizeof(float), ref.n_vocab, f) != (size_t) ref.n_vocab) { fprintf(stderr, "unexpected end of file\n"); return 1; }
++                    if (!bit_equal(o, r.logits[s])) { printf("DIFF prompt %d step %d (max difference %.3g)\n", p, s, max_abs_diff(o, r.logits[s])); fails++; }
++                }
++            }
++        }
++        if (fclose(f) != 0) {
++            perror(file);
++            return 1;
++        }
++        free_chain(ref);
++        llama_backend_free();
++        printf("%s %s: %s\n", cmd.c_str(), file, fails ? "FAIL" : "OK");
++        return fails ? 1 : 0;
++    }
++
++    if (cmd == "recurrent") {
++        if (cuts.empty()) cuts = {n_layer / 2, 1, n_layer - 1};
++        fails = recurrent_suite(path, ref, n_layer, cuts, three_stage_cuts, std::min(n_tok_t2, 32));
++        llama_backend_free();
++        printf("%s\n", fails ? "FAIL" : "PASS");
++        return fails ? 1 : 0;
++    }
++    if (cmd == "rollback") {
++        if (cuts.empty()) cuts = {n_layer / 2, 1, n_layer - 1};
++        fails = rollback_suite(path, ref, n_layer, cuts, three_stage_cuts, 3);
++        llama_backend_free();
++        printf("%s\n", fails ? "FAIL" : "PASS");
++        return fails ? 1 : 0;
++    }
++    if (cmd == "invalid-ranges") {
++        const int n_nextn = llama_model_n_layer_nextn(ref.st[0].model);
++        int n_hash = 0;
++        {   // Read the count of layers that require token IDs to select experts.
++            char b[32] = {0};
++            if (llama_model_meta_val_str(ref.st[0].model, "deepseek4.hash_layer_count", b, sizeof b) > 0) n_hash = atoi(b);
++        }
++        free_chain(ref);
++        fails = invalid_ranges_suite(path, n_layer, n_nextn, n_hash);
++        llama_backend_free();
++        printf("%s\n", fails ? "FAIL" : "PASS");
++        return fails ? 1 : 0;
++    }
++    const bool all = cmd == "all";
++    // Free the reference before loading the split model so both copies
++    // do not compete for GPU memory.
++    const bool diag = cmd == "batch-diagnostics";
++    const bool want_t1 = all || cmd == "full-range", want_t2 = all || cmd == "split", want_t4 = all || cmd == "batch" || diag;
++    const int n4 = std::min(n_tok_t2, 32);
++    std::vector<std::vector<llama_token>> TT(5);
++    std::vector<Run> A1(3), A(5);   // Independent full-range reference runs for the single-prompt comparisons.
++    Run r0, r1; B2 bref, bref2, bref_all, bref_sep;            // Keep distinct references for isolated and batched sequences.
++    const std::vector<std::string> ref_log = ref.st[0].log;
++    for (int p = 0; p < 5; ++p) TT[p] = tok(ref.st[0].model, PROMPTS[p]);
++    if (want_t1) {
++        for (int p = 0; p < 3; ++p) {
++            if (!generate(ref, TT[p], N1, nullptr, A1[p])) return 1;
++        }
++    }
++    if (want_t2) {
++        for (int p = 0; p < 5; ++p) {
++            if (!generate(ref, TT[p], n_tok_t2, nullptr, A[p])) return 1;
++        }
++    }
++    if (want_t4) {
++        if (!generate(ref, TT[1], n4, nullptr, r0) || !generate(ref, TT[3], n4, nullptr, r1)) return 1;
++        batch2(ref, TT[1], TT[3], r0, r1, n4, bref);
++        batch2(ref, TT[1], TT[3], r0, r1, n4, bref2); // Repeat the same batch to check determinism before comparing stage layouts.
++        if (!bref.ok || !bref2.ok) return 1;
++        if (diag) {
++            batch2(ref, TT[1], TT[3], r0, r1, n4, bref_all, true);
++            batch2(ref, TT[1], TT[3], r0, r1, n4, bref_sep, false, true);
++            if (!bref_all.ok || !bref_sep.ok) return 1;
++        }
++    }
++    free_chain(ref);
++
++    // Explicit full-range bounds should take the same path as the defaults.
++    if (want_t1) {
++        printf("Full range [0,%d) against default, 3 prompts, %d steps (first + 32 tokens)\n", n_layer, N1);
++        Chain full; full.st.resize(1);
++        if (!load_stage(full.st[0], path, 0, n_layer, 2, true)) return 1;
++        full.n_vocab = ref.n_vocab;
++        int diffs = 0, steps = 0;
++        for (int p = 0; p < 3; ++p) {
++            Run b;
++            if (!generate(full, TT[p], N1, nullptr, b)) return 1;
++            const Run & a = A1[p];
++            for (int s = 0; s < N1; ++s, ++steps) if (!bit_equal(a.logits[s], b.logits[s])) { diffs++; printf("  Logits differ at prompt %d step %d\n", p, s); }
++            if (a.toks != b.toks) { diffs++; printf("  Tokens differ for prompt %d\n", p); }
++        }
++        printf("  Full range %s: %d steps compared byte for byte, %d differ\n", diffs ? "FAIL" : "OK", steps, diffs);
++        fails += diffs != 0;
++        free_chain(full);
++    }
++
++    // Compare the layouts using the last row of each prompt and then all rows.
++    // Holding the requested outputs fixed makes batch effects easier to identify.
++    if (diag) {
++        const int k = n_layer / 2;
++        Chain full; full.st.resize(1);
++        if (!load_stage(full.st[0], path, 0, n_layer, 2, true)) return 1;
++        full.n_vocab = ref.n_vocab;
++        B2 d, d_all, c, c_all;
++        batch2(full, TT[1], TT[3], r0, r1, n4, d); batch2(full, TT[1], TT[3], r0, r1, n4, d_all, true);
++        free_chain(full);
++        Chain two; two.st.resize(2);
++        if (!load_stage(two.st[0], path, 0, k, 2, true, g_ngl_st[0])) return 1;
++        two.st[0].tail = false;
++        if (!load_stage(two.st[1], path, k, n_layer, 2, true, g_ngl_st[1])) return 1;
++        two.n_vocab = ref.n_vocab;
++        batch2(two, TT[1], TT[3], r0, r1, n4, c); batch2(two, TT[1], TT[3], r0, r1, n4, c_all, true);
++        free_chain(two);
++        const char * nm[6] = {"b  single context, 2 sequences (last rows)", "b' single context, 2 sequences (all rows)", "d  full range in a separate context (last rows)",
++                              "d' full range in a separate context (all rows)", "c  two stages (last rows)", "c' two stages (all rows)"};
++        if (!d.ok || !d_all.ok || !c.ok || !c_all.ok) return 1;
++        const B2 * v[6] = {&bref, &bref_all, &d, &d_all, &c, &c_all};
++        printf("Maximum difference per step and sequence between [0] and [4] (zero means bit-identical)\n");
++        for (int st = 0; st < n4; ++st)
++            printf("  step %2d: seq0 %.3g seq1 %.3g\n", st, max_abs_diff(bref.l0[st], c.l0[st]), max_abs_diff(bref.l1[st], c.l1[st]));
++        {   auto cmp = [&](const char * what, const B2 & x, const B2 & y) {
++                int nd = 0; double md = 0;
++                for (int st = 0; st < n4; ++st) {
++                    nd += !bit_equal(x.l0[st], y.l0[st]) + !bit_equal(x.l1[st], y.l1[st]);
++                    md = std::max({md, max_abs_diff(x.l0[st], y.l0[st]), max_abs_diff(x.l1[st], y.l1[st])});
++                }
++                printf("  %s: %d/%d differ, maximum difference %.3g, step 0: seq0 %.3g seq1 %.3g\n", what, nd, 2 * n4, md,
++                       max_abs_diff(x.l0[0], y.l0[0]), max_abs_diff(x.l1[0], y.l1[0]));
++            };
++            B2 cs;
++            printf("Batch layouts:\n");
++            // Compare layouts when the two sequences are prefilled in separate calls.
++            {   Chain t2c; t2c.st.resize(2);
++                if (!load_stage(t2c.st[0], path, 0, k, 2, true, g_ngl_st[0])) return 1;
++                t2c.st[0].tail = false;
++                if (!load_stage(t2c.st[1], path, k, n_layer, 2, true, g_ngl_st[1])) return 1;
++                t2c.n_vocab = ref.n_vocab;
++                batch2(t2c, TT[1], TT[3], r0, r1, n4, cs, false, true);
++                if (!cs.ok) return 1;
++                cmp("separate prefill (single context vs. two stages)", bref_sep, cs);
++                cmp("shared batch vs. separate prefill (single context)", bref, bref_sep);
++                free_chain(t2c); }
++            for (int kk : {1, n_layer - 1}) {
++                Chain t2c; t2c.st.resize(2);
++                if (!load_stage(t2c.st[0], path, 0, kk, 2, true, g_ngl_st[0])) return 1;
++                t2c.st[0].tail = false;
++                if (!load_stage(t2c.st[1], path, kk, n_layer, 2, true, g_ngl_st[1])) return 1;
++                t2c.n_vocab = ref.n_vocab;
++                B2 ck; batch2(t2c, TT[1], TT[3], r0, r1, n4, ck);
++                if (!ck.ok) return 1;
++                char nmk[96]; snprintf(nmk, sizeof nmk, "shared batch, stage boundary at k=%d (single context vs. two stages)", kk);
++                cmp(nmk, bref, ck);
++                free_chain(t2c); }
++        }
++        printf("Batch diagnostics: differences out of %d logit rows\n", 2 * n4);
++        for (int i = 0; i < 6; ++i) printf("  [%d] %s\n", i, nm[i]);
++        for (int i = 0; i < 6; ++i) for (int j = i + 1; j < 6; ++j) {
++            int nd = 0; double md = 0;
++            for (int st = 0; st < n4; ++st) {
++                nd += !bit_equal(v[i]->l0[st], v[j]->l0[st]) + !bit_equal(v[i]->l1[st], v[j]->l1[st]);
++                md = std::max({md, max_abs_diff(v[i]->l0[st], v[j]->l0[st]), max_abs_diff(v[i]->l1[st], v[j]->l1[st])});
++            }
++            printf("  [%d] vs. [%d]: %d/%d differ, maximum difference %.3g\n", i, j, nd, 2 * n4, md);
++        }
++    }
++
++    // Reuse the same two-stage setup for parity, memory and batching checks.
++    if (all || cmd == "split" || cmd == "memory" || cmd == "batch") {
++        const int k = n_layer / 2;
++        Chain two; two.st.resize(2);
++        if (!load_stage(two.st[0], path, 0, k, 2, true, g_ngl_st[0])) { fprintf(stderr, "failed to load stage 0\n"); return 1; }
++        two.st[0].tail = false;
++        if (!load_stage(two.st[1], path, k, n_layer, 2, true, g_ngl_st[1])) { fprintf(stderr, "failed to load stage 1\n"); return 1; }
++        two.n_vocab = ref.n_vocab;
++
++        if (all || cmd == "memory") {
++            printf("Memory usage from startup logs\n");
++            print_log("single context", ref_log, true);
++            for (int i = 0; i < 2; ++i) {
++                char t[64]; snprintf(t, sizeof t, "stage %d [%d,%d)", i, i ? k : 0, i ? n_layer : k);
++                print_log(t, two.st[i].log, true);
++            }
++        }
++
++        if (all || cmd == "split") {
++            printf("Two stages [0,%d)+[%d,%d), 5 prompts, %d steps, FP32 and FP16 boundary state\n", k, k, n_layer, n_tok_t2);
++            for (int fp16 = 0; fp16 < 2; ++fp16) {
++                two.fp16 = fp16;
++                int tok_mismatch = 0, argmax_diff = 0, steps = 0; double maxd = 0, maxd_tf = 0;
++                int bitwise = 0;
++                for (int p = 0; p < 5; ++p) {
++                    Run & a = A[p], b, c;
++                    const auto & t = TT[p];
++                    if (!generate(two, t, n_tok_t2, nullptr, c) ||
++                            !generate(two, t, n_tok_t2, &a.toks, b)) return 1;
++                    if (a.toks != c.toks) tok_mismatch++;
++                    for (int s = 0; s < n_tok_t2; ++s, ++steps) {
++                        const double d = max_abs_diff(a.logits[s], b.logits[s]);
++                        maxd = std::max(maxd, d);
++                        bitwise += bit_equal(a.logits[s], b.logits[s]);
++                        if (argmax(a.logits[s]) != argmax(b.logits[s])) argmax_diff++;
++                    }
++                    maxd_tf = maxd;
++                }
++                printf("  %s: %d/5 sequences differ from the reference tokens, %d/%d steps differ in argmax, "
++                       "maximum absolute logit difference %.3g, bit-identical steps %d/%d\n",
++                       fp16 ? "FP16" : "FP32", tok_mismatch, argmax_diff, steps, maxd_tf, bitwise, steps);
++                if (!fp16) fails += (tok_mismatch != 0 || argmax_diff != 0);
++            }
++            two.fp16 = false;
++        }
++
++        if (all || cmd == "batch") {
++            printf("Two sequences (IDs 0 and 1) in the same batch, %d steps forced to the reference tokens\n", n4);
++            B2 & b = bref, c; // Compare the same two-sequence batch with and without a stage boundary.
++            batch2(two, TT[1], TT[3], r0, r1, n4, c);
++            if (!b.ok || !c.ok) { printf("  Batched decode failed\n"); fails++; }
++            else {
++                int a_vs_b = 0, b_vs_c = 0, tok_ab = 0, tok_ac = 0; double d_ab = 0, d_bc = 0, d_ac = 0;
++                for (int s = 0; s < n4; ++s) {
++                    for (int q = 0; q < 2; ++q) {
++                        const auto & Aa = q ? r1.logits[s] : r0.logits[s];
++                        const auto & Bv = q ? b.l1[s] : b.l0[s];
++                        const auto & C = q ? c.l1[s] : c.l0[s];
++                        a_vs_b += !bit_equal(Aa, Bv); b_vs_c += !bit_equal(Bv, C);
++                        d_ab = std::max(d_ab, max_abs_diff(Aa, Bv)); d_bc = std::max(d_bc, max_abs_diff(Bv, C)); d_ac = std::max(d_ac, max_abs_diff(Aa, C));
++                        tok_ab += argmax(Aa) != argmax(Bv); tok_ac += argmax(Aa) != argmax(C);
++                    }
++                }
++                printf("  Single context: (a) one sequence vs. (b) two sequences, %d/%d logit rows differ, maximum difference %.3g, %d argmax differences\n", a_vs_b, 2 * n4, d_ab, tok_ab);
++                {   int rep_diff = 0; double d_rep = 0;
++                    for (int s = 0; s < n4; ++s) { rep_diff += !bit_equal(b.l0[s], bref2.l0[s]) + !bit_equal(b.l1[s], bref2.l1[s]);
++                        d_rep = std::max({d_rep, max_abs_diff(b.l0[s], bref2.l0[s]), max_abs_diff(b.l1[s], bref2.l1[s])}); }
++                    printf("  (b) repeated in the same process: %d/%d logit rows differ, maximum difference %.3g\n", rep_diff, 2 * n4, d_rep); }
++                printf("  (a) vs. (c) two stages with two sequences: maximum difference %.3g, %d argmax differences\n", d_ac, tok_ac);
++                printf("  Batched %s: (c) vs. (b), %d/%d logit rows differ, maximum difference %.3g\n", b_vs_c ? "FAIL" : "OK", b_vs_c, 2 * n4, d_bc);
++                fails += b_vs_c != 0;
++            }
++        }
++        free_chain(two);
++    }
++    free_chain(ref);
++    llama_backend_free();
++    printf("%s\n", fails ? "FAIL" : "PASS");
++    return fails ? 1 : 0;
++}

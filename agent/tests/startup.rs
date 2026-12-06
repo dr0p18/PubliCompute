@@ -318,23 +318,36 @@ async fn pause_survives_service_restart_and_is_advertised_before_work() {
     }
 }
 
-fn cache_sparse_weights(models: &std::path::Path, chosen: &serde_json::Value) -> fs::File {
+fn manifest_fingerprint(chosen: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut sha = Sha256::new();
+    for file in chosen["files"].as_array().unwrap() {
+        sha.update(format!("{} {}\n", file["role"].as_str().unwrap(), file["sha256"].as_str().unwrap().to_ascii_lowercase()));
+    }
+    hex::encode(sha.finalize())
+}
+
+fn cache_sparse_weights(models: &std::path::Path, chosen: &serde_json::Value) {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let weights = fs::File::create(models.join(chosen["file"].as_str().unwrap())).unwrap();
-    // A sparse file with a matching cache exercises the selection without reading real weights.
-    weights.set_len(chosen["bytes"].as_u64().unwrap()).unwrap();
-    let meta = weights.metadata().unwrap();
+
+    let mut entries = Vec::new();
+    for file in chosen["files"].as_array().unwrap() {
+        // Sparse files with matching stamps exercise selection without real weights.
+        let weights = fs::File::create(models.join(file["file"].as_str().unwrap())).unwrap();
+        weights.set_len(file["bytes"].as_u64().unwrap()).unwrap();
+        let meta = weights.metadata().unwrap();
+        entries.push(serde_json::json!({
+            "file": file["file"], "sha256": file["sha256"],
+            "stamp": {
+                "bytes": meta.len(), "inode": meta.ino(), "device": meta.dev(),
+                "mtime_ns": meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                "ctime_ns": meta.ctime() * 1_000_000_000 + meta.ctime_nsec()
+            }
+        }));
+    }
     let cache = fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
         .open(models.join("verified.json")).unwrap();
-    serde_json::to_writer(cache, &serde_json::json!([{
-        "id": chosen["id"], "quant": chosen["quant"], "sha256": chosen["sha256"],
-        "stamp": {
-            "bytes": meta.len(), "inode": meta.ino(), "device": meta.dev(),
-            "mtime_ns": meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
-            "ctime_ns": meta.ctime() * 1_000_000_000 + meta.ctime_nsec()
-        }
-    }])).unwrap();
-    weights
+    serde_json::to_writer(cache, &entries).unwrap();
 }
 
 #[tokio::test]
@@ -351,10 +364,10 @@ async fn a_model_switch_exits_75_and_startup_restores_or_falls_back() {
     fs::write(&ca, cert.cert.pem()).unwrap();
 
     let manifest: Vec<Value> = serde_json::from_str(include_str!("../models.json")).unwrap();
-    let chosen = manifest.iter().find(|model| model["file"] == "qwen3.6-35b-a3b-mtp-UD-Q4_K_XL.gguf").unwrap();
+    let chosen = &manifest[0];
     let id = chosen["id"].as_str().unwrap();
-    let sha = &chosen["sha256"];
-    let weights = cache_sparse_weights(&models, chosen);
+    let sha = json!(manifest_fingerprint(chosen));
+    cache_sparse_weights(&models, chosen);
 
     let offline = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let spawn = || Command::new(env!("CARGO_BIN_EXE_publicompute-agent"))
@@ -369,18 +382,22 @@ async fn a_model_switch_exits_75_and_startup_restores_or_falls_back() {
     let mut agent = spawn();
     let status = startup_status(&socket, |s| s["engine"] != "verifying weights").await;
     assert!(status["model_error"].is_null());
+    assert!(!active.exists());
     let reply = startup_request(&socket, json!({"op":"preference", "mode":"use", "model":id, "weights_sha256":sha})).await;
     assert_eq!(reply["state"], "switching", "{reply}");
     assert_eq!(timeout(Duration::from_secs(5), agent.wait()).await.unwrap().unwrap().code(), Some(75));
     let recorded: Value = serde_json::from_slice(&fs::read(&active).unwrap()).unwrap();
     assert_eq!(recorded["id"], id);
-    assert_eq!(&recorded["weights_sha256"], sha);
+    assert_eq!(recorded["weights_sha256"], sha);
+    // Every file of the set is installed at the commit, none is left as a partial.
+    assert_eq!(chosen["files"].as_array().unwrap().iter().filter(|f| models.join(f["file"].as_str().unwrap()).is_file()).count(), chosen["files"].as_array().unwrap().len());
+    assert!(fs::read_dir(&models).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".agent.part")));
 
     let mut agent = spawn();
     let status = startup_status(&socket, |s| s["engine"] != "verifying weights").await;
     assert_eq!(status["preference"]["model"], id);
-    assert_eq!(&status["preference"]["weights_sha256"], sha);
-    assert_eq!(&status["weights_sha256"], sha);
+    assert_eq!(status["preference"]["weights_sha256"], sha);
+    assert_eq!(status["weights_sha256"], sha);
     assert!(status["model_error"].is_null());
     assert_eq!(startup_request(&socket, json!({"op":"preference","mode":"free"})).await["ok"], true);
     agent.kill().await.unwrap();
@@ -390,7 +407,7 @@ async fn a_model_switch_exits_75_and_startup_restores_or_falls_back() {
     assert_eq!(status["preference"]["mode"], "free");
     agent.kill().await.unwrap();
 
-    weights.set_len(10).unwrap();
+    fs::remove_file(models.join(chosen["files"][1]["file"].as_str().unwrap())).unwrap();
     for corrupt in [false, true] {
         if corrupt {
             fs::write(&active, b"{").unwrap();
@@ -454,14 +471,16 @@ async fn rejects_canonical_symlink_and_accepts_use_of_the_same_model_for_repair(
     fs::create_dir_all(&models).unwrap();
     let manifest: Vec<Value> = serde_json::from_str(include_str!("../models.json")).unwrap();
     let chosen = &manifest[0];
-    let file = chosen["file"].as_str().unwrap();
+    let file = chosen["files"][0]["file"].as_str().unwrap();
     let path = models.join(file);
     let target = dir.join("never-read.gguf");
     assert!(Command::new("mkfifo").arg(&target).status().unwrap().success());
     symlink(&target, &path).unwrap();
-    // A complete partial sends the repair straight to verification, without network access.
-    fs::File::create(models.join(format!("{file}.agent.part"))).unwrap()
-        .set_len(chosen["bytes"].as_u64().unwrap()).unwrap();
+    for file in chosen["files"].as_array().unwrap() {
+        let name = file["file"].as_str().unwrap();
+        fs::File::create(models.join(format!("{name}.agent.part"))).unwrap()
+            .set_len(file["bytes"].as_u64().unwrap()).unwrap();
+    }
 
     let mut agent = tokio::process::Command::new(env!("CARGO_BIN_EXE_publicompute-agent"))
         .arg("--data-dir").arg(&dir)
@@ -491,10 +510,33 @@ async fn socket_serves_status_while_active_model_is_hashed_without_cache() {
     let models = dir.join("models");
     fs::create_dir_all(&models).unwrap();
     let manifest: Vec<Value> = serde_json::from_str(include_str!("../models.json")).unwrap();
-    let chosen = manifest.iter().find(|model| model["id"] == "deepseek-v4-flash").unwrap();
-    fs::File::create(models.join(chosen["file"].as_str().unwrap())).unwrap()
-        .set_len(chosen["bytes"].as_u64().unwrap()).unwrap();
-    fs::write(dir.join("active-model.json"), json!({"id":chosen["id"], "quant":chosen["quant"]}).to_string()).unwrap();
+    let chosen = &manifest[0];
+    let files = chosen["files"].as_array().unwrap();
+    for file in files {
+        fs::File::create(models.join(file["file"].as_str().unwrap())).unwrap()
+            .set_len(file["bytes"].as_u64().unwrap()).unwrap();
+    }
+    // Files are hashed in manifest order. Small files ahead of the largest one are marked as already
+    // verified, so the agent spends the check hashing the largest file.
+    let largest = (0..files.len()).max_by_key(|&i| files[i]["bytes"].as_u64().unwrap()).unwrap();
+    let largest_name = files[largest]["file"].as_str().unwrap();
+    if largest > 0 {
+        use std::os::unix::fs::MetadataExt;
+        let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+        let cached: Vec<Value> = files[..largest].iter().map(|f| {
+            let meta = fs::metadata(models.join(f["file"].as_str().unwrap())).unwrap();
+            json!({"file": f["file"], "sha256": f["sha256"], "stamp": {
+                "bytes": meta.len(), "mtime_ns": ns(meta.mtime(), meta.mtime_nsec()), "inode": meta.ino(),
+                "device": meta.dev(), "ctime_ns": ns(meta.ctime(), meta.ctime_nsec())}})
+        }).collect();
+        fs::write(models.join("verified.json"), serde_json::to_string(&cached).unwrap()).unwrap();
+        // The agent trusts the cache only when it is private to its user.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(models.join("verified.json"), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(dir.join("active-model.json"), json!({
+        "id": chosen["id"], "quant": chosen["quant"], "weights_sha256": manifest_fingerprint(chosen)
+    }).to_string()).unwrap();
     let mut agent = tokio::process::Command::new(env!("CARGO_BIN_EXE_publicompute-agent"))
         .arg("--data-dir").arg(&dir)
         .arg("--ca").arg(dir.join("unused-ca.pem"))
@@ -510,7 +552,8 @@ async fn socket_serves_status_while_active_model_is_hashed_without_cache() {
         }
     };
     tokio::time::timeout(Duration::from_secs(3), check).await.unwrap();
-    assert!(!models.join("verified.json").exists());
+    let cache = fs::read_to_string(models.join("verified.json")).unwrap_or_default();
+    assert!(!cache.contains(largest_name));
 
     agent.kill().await.unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -652,38 +695,30 @@ async fn stage_service_starts_free_then_prepares_the_installer_choice() {
     agent.kill().await.unwrap();
 
     let manifest: Vec<serde_json::Value> = serde_json::from_str(include_str!("../models.json")).unwrap();
-    let medium = manifest.iter().find(|model| model["id"] == "qwen3.6-35b-a3b").unwrap();
-    let file = medium["file"].as_str().unwrap();
-    // A complete sparse partial exercises the background verifier without a network fetch.
-    fs::File::create(models.join(format!("{file}.agent.part"))).unwrap()
-        .set_len(medium["bytes"].as_u64().unwrap()).unwrap();
+    let chosen = &manifest[0];
+    cache_sparse_weights(&models, chosen);
     assert!(Command::new(bin).arg("--data-dir").arg(&dir)
-        .args(["install-preference", "medio"]).status().unwrap().success());
-    let mut agent = spawn();
-    let status = startup_status(&socket, |s| s["engine"] == "parked" && !s["download"].is_null()).await;
-    assert_eq!(status["preference"]["model"], medium["id"]);
-    assert_eq!(status["download"]["state"], "verifying");
-    assert_eq!(status["download"]["id"], medium["id"]);
-    assert!(status["loaded_model"].is_null());
-    let revision = status["preference"]["revision"].as_u64().unwrap();
-    agent.kill().await.unwrap();
+        .args(["install-preference", "qwen4"]).status().unwrap().success());
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("contributo.json")).unwrap()).unwrap();
+    let revision = saved["revisione"].as_u64().unwrap();
 
-    cache_sparse_weights(&models, medium);
     let mut agent = spawn();
     let exit = tokio::time::timeout(Duration::from_secs(5), agent.wait()).await.unwrap().unwrap();
     assert_eq!(exit.code(), Some(75));
     let mut agent = spawn();
     let status = startup_status(&socket, |s| s["engine"] == "ready").await;
-    assert_eq!(status["preference"]["model"], medium["id"]);
+    assert_eq!(status["preference"]["model"], chosen["id"]);
     assert!(status["preference"]["revision"].as_u64().unwrap() > revision);
     assert!(status["download"].is_null());
-    assert_eq!(status["weights_model"], medium["id"]);
-    assert_eq!(status["weights_quant"], medium["quant"]);
+    assert_eq!(status["weights_model"], chosen["id"]);
+    assert_eq!(status["weights_quant"], chosen["quant"]);
     assert!(status["loaded_model"].is_null());
     assert!(status["loaded_quant"].is_null());
     let catalog = startup_request(&socket, serde_json::json!({"op":"models"})).await;
     assert_eq!(catalog["models"][0]["state"], "weights ready");
     assert_eq!(catalog["models"][0]["loaded"], false);
+    let bytes: u64 = chosen["files"].as_array().unwrap().iter().map(|f| f["bytes"].as_u64().unwrap()).sum();
+    assert_eq!(catalog["models"][0]["bytes"], bytes);
     agent.kill().await.unwrap();
     fs::remove_dir_all(dir).unwrap();
 }

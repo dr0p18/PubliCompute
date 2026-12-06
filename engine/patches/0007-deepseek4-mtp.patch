@@ -1,0 +1,149 @@
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 7ce297e19a85b2b48c5004ccf92b582a3d8f376e..147ef032f6f12866b568a4e0935e3aed5fe3d9fc 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -805,6 +805,9 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_NEXTN_HC_HEAD_NORM,                     "blk.%d.nextn.hc_head_norm" },
+     { LLM_TENSOR_NEXTN_HC_HEAD_DOWN,                     "blk.%d.nextn.hc_head_down" },
+     { LLM_TENSOR_NEXTN_HC_HEAD_UP,                       "blk.%d.nextn.hc_head_up" },
++    { LLM_TENSOR_NEXTN_HC_HEAD_FN,                       "blk.%d.nextn.hc_head_fn" },
++    { LLM_TENSOR_NEXTN_HC_HEAD_SCALE,                    "blk.%d.nextn.hc_head_scale" },
++    { LLM_TENSOR_NEXTN_HC_HEAD_BASE,                     "blk.%d.nextn.hc_head_base" },
+     { LLM_TENSOR_ATTN_SUB_NORM,                          "blk.%d.attn_sub_norm" },
+     { LLM_TENSOR_FFN_SUB_NORM,                           "blk.%d.ffn_sub_norm" },
+     { LLM_TENSOR_DEC_OUTPUT_NORM,                        "dec.output_norm" },
+@@ -1302,6 +1305,9 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_NEXTN_HC_HEAD_NORM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_NEXTN_HC_HEAD_DOWN,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_NEXTN_HC_HEAD_UP,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_NEXTN_HC_HEAD_FN,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_NEXTN_HC_HEAD_SCALE,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
++    {LLM_TENSOR_NEXTN_HC_HEAD_BASE,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+     // Nemotron 3 Super
+     // latent projections feed ggml_mul_mat, the buft probe must use MUL_MAT to keep them on GPU
+     {LLM_TENSOR_FFN_LATENT_DOWN,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 9e7eb99aaea9e6da9f5cc5a4be9f299b3d2ae907..a10e1179affd2e117421c3bd9f5b0a5c15b1b87f 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -918,6 +918,9 @@ enum llm_tensor {
+     LLM_TENSOR_NEXTN_HC_HEAD_NORM, // qwen4exp: the MTP block's own hyper-connection mixer
+     LLM_TENSOR_NEXTN_HC_HEAD_DOWN,
+     LLM_TENSOR_NEXTN_HC_HEAD_UP,
++    LLM_TENSOR_NEXTN_HC_HEAD_FN,    // Three tensors define the draft block's stream reduction.
++    LLM_TENSOR_NEXTN_HC_HEAD_SCALE,
++    LLM_TENSOR_NEXTN_HC_HEAD_BASE,
+     LLM_TENSOR_MASKED_EMBD_CENTROIDS,
+     LLM_TENSOR_MASKED_EMBD_ORDERING,
+     LLM_TENSOR_HRM_Z_L_INIT,
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 32414040f94ecb0081ded63245eb3397daa753a7..91abe6a3e596cc02ee5166df4bb98a7c3c256f74 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2518,7 +2518,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+                                tn.tensor == LLM_TENSOR_HC_HEAD_SCALE ||
+                                (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & TENSOR_DUPLICATED));
+ 
+-        const bool tail_mtp = arch == LLM_ARCH_QWEN35MOE && ml.load_mtp && stage_tail() && hparams.n_layer_nextn > 0;
++        const bool tail_mtp = ml.load_mtp && stage_tail() && hparams.n_layer_nextn > 0;
+         if ((is_block && !stage_has_layer(tn.bid)) || (is_nextn && !tail_mtp) ||
+                 (is_embd && !stage_head() && !tail_mtp) || (is_output && !stage_tail())) {
+             flags |= TENSOR_SKIP | TENSOR_NOT_REQUIRED;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 218bbfe28b2a6d53da6364982175b78664d657d8..768a5ebe5dc80db63fea9feabf413dcb93669423 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -256,6 +256,11 @@ struct llama_layer_nextn {
+     struct ggml_tensor * hc_head_norm          = nullptr;
+     struct ggml_tensor * hc_head_down          = nullptr;
+     struct ggml_tensor * hc_head_up            = nullptr;
++
++    // The optional draft projection has its own stream weights. The main projection supplies the fallback.
++    struct ggml_tensor * hc_head_fn            = nullptr;
++    struct ggml_tensor * hc_head_scale         = nullptr;
++    struct ggml_tensor * hc_head_base          = nullptr;
+ };
+ 
+ struct llama_layer_switch_lora {
+diff --git a/src/llama.cpp b/src/llama.cpp
+index db58d04d99e2bfbbb86f61644d4f585caa8e4782..cefe279883d8d286212cb80079d10181a0b74c2e 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -366,8 +366,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+                     throw std::runtime_error("loading a partial layer range requires qwen35moe or deepseek4");
+                 }
+                 if (params.load_mtp) {
+-                    if (model->arch != LLM_ARCH_QWEN35MOE || !model->stage_tail()) {
+-                        throw std::runtime_error("this layer range cannot load MTP weights");
++                    if (!model->stage_tail()) {
++                        throw std::runtime_error("only the tail can load MTP weights");
+                     }
+                     const auto probe = LLM_TN(model->arch)(LLM_TENSOR_NEXTN_EH_PROJ, "weight", n_layer);
+                     if (model->hparams.n_layer_nextn == 0 || ml.get_weight(probe.str().c_str()) == nullptr) {
+diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
+index 5e20e69805f5edffd76a831cdcea47358939b50e..c54b5267fc4340b3834295e183a91d28c8ce4ad1 100644
+--- a/src/models/deepseek4.cpp
++++ b/src/models/deepseek4.cpp
+@@ -170,6 +170,14 @@ void llama_model_deepseek4::load_arch_tensors(llama_model_loader & ml) {
+             layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", i), {n_embd, n_vocab},    TENSOR_NOT_REQUIRED | flags);
+             layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", i), {n_embd, n_vocab},    TENSOR_NOT_REQUIRED | flags);
+             layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd},             TENSOR_NOT_REQUIRED | flags);
++            // Load a draft-specific stream reduction when present. The graph uses
++            // the main block's reduction if those tensors are absent.
++            layer.nextn.hc_head_fn    = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_FN,    "weight", i), {hc_dim, hc_mult}, TENSOR_NOT_REQUIRED | flags);
++            layer.nextn.hc_head_base  = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_BASE,  "weight", i), {hc_mult},         TENSOR_NOT_REQUIRED | flags);
++            layer.nextn.hc_head_scale = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_SCALE, "weight", i), {1},               TENSOR_NOT_REQUIRED | flags);
++            if (!layer.nextn.hc_head_fn != !layer.nextn.hc_head_base || !layer.nextn.hc_head_fn != !layer.nextn.hc_head_scale) {
++                throw std::runtime_error("the MTP block needs all of nextn.hc_head_{fn,scale,base} or none of them");
++            }
+         }
+     }
+ }
+@@ -1203,7 +1211,7 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
+     llm_graph_context(params) {
+     ggml_tensor * cur;
+ 
+-    ggml_tensor * inp = build_inp_embd(model.tok_embd);
++    ggml_tensor * inp = build_inp_embd(model.stage_head() ? model.tok_embd : nullptr);
+     ggml_tensor * inp_pos = build_inp_pos();
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
+@@ -1470,7 +1478,13 @@ llama_model_deepseek4::graph_mtp::graph_mtp(const llm_graph_params & params) :
+ 
+     inpL = ggml_reshape_3d(ctx0, h_nextn, n_embd, hc, n_outputs);
+ 
+-    cur = build_hc_head(inpL, model.hc_head_fn, model.hc_head_scale, model.hc_head_base);
++    // Reduce the draft residual streams with the draft block's own weights
++    // when available, or use the main block's weights.
++    const bool own_hc_head = layer.nextn.hc_head_fn && layer.nextn.hc_head_scale && layer.nextn.hc_head_base;
++    cur = build_hc_head(inpL,
++            own_hc_head ? layer.nextn.hc_head_fn    : model.hc_head_fn,
++            own_hc_head ? layer.nextn.hc_head_scale : model.hc_head_scale,
++            own_hc_head ? layer.nextn.hc_head_base  : model.hc_head_base);
+     cb(cur, "mtp_hc_head", -1);
+ 
+     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm ? layer.nextn.shared_head_norm : model.output_norm;
+diff --git a/tools/publicompute-stage-test/stage-test.cpp b/tools/publicompute-stage-test/stage-test.cpp
+index a3a8af8ea3885fd93a073bd9e39cb10245d30d3b..5877236811ad80df9eb6fc087c760964c10bf338 100644
+--- a/tools/publicompute-stage-test/stage-test.cpp
++++ b/tools/publicompute-stage-test/stage-test.cpp
+@@ -613,7 +613,7 @@ static int invalid_ranges_suite(const char * path, int n_layer, int n_nextn, int
+     fails += check_load("valid head range [0,n-1)", 0, n_layer - 1, false, true);
+     fails += check_load("valid tail range [n-1,n)", n_layer - 1, -1, false, true);
+     fails += check_load("MTP with head range [0,n-1)", 0, n_layer - 1, true, false);
+-    fails += check_load("MTP with tail range [n-1,n)", n_layer - 1, -1, true, n_hash == 0 && n_nextn > 0);
++    fails += check_load("MTP with tail range [n-1,n)", n_layer - 1, -1, true, n_nextn > 0);
+     if (n_hash == 0 && n_layer > 2) {
+         fails += check_load("MTP with middle range [1,n-1)", 1, n_layer - 1, true, false);
+     }
+@@ -628,7 +628,9 @@ static int invalid_ranges_suite(const char * path, int n_layer, int n_nextn, int
+         fails += check_load("non-head stage containing hash layers [1,n)", 1, n_layer, false, false);
+         fails += check_load("non-head stage after all hash layers [hash,n)", n_hash, n_layer, false, true);
+         fails += check_load("MTP with head range [0,hash) regardless of draft weights", 0, n_hash, true, false);
+-        fails += check_load("MTP with tail range [hash,n) regardless of draft weights", n_hash, n_layer, true, false);
++        fails += check_load("MTP with middle range [hash,n-1)", n_hash, n_layer - 1, true, false);
++        fails += check_load(n_nextn > 0 ? "MTP with tail range [hash,n) and draft weights" : "MTP with tail range [hash,n) without draft weights",
++                            n_hash, n_layer, true, n_nextn > 0);
+     }
+     return fails;
+ }

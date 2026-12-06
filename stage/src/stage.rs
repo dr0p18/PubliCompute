@@ -1719,6 +1719,7 @@ mod test {
         let format = pb::StateFormat::Fp32Le;
         let engine = Engine::load(&crate::engine::EngineOptions {
             model,
+            shards: Vec::new(),
             layer_start: 1,
             layer_end: -1,
             ngl: 0,
@@ -1730,6 +1731,7 @@ mod test {
             experts: false,
             max_draft_tokens: 1,
             mtp: true,
+            mtp_model: None,
             cache: Default::default(),
         }).unwrap();
         let tokens = 0..engine.n_vocab as i32;

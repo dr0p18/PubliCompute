@@ -2,10 +2,14 @@
 //! Point PUBLICOMPUTE_DS4_MTP_GGUF and PUBLICOMPUTE_Q35_MTP_GGUF to fixtures
 //! with a draft block, and PUBLICOMPUTE_DS4_GGUF and PUBLICOMPUTE_Q35_GGUF to
 //! their counterparts without it. Cases skip when required files are absent.
+//! The Qwen4 cases use the split trunk and PLE table with a standalone draft,
+//! or a single GGUF with the draft fused into its tail.
 #![cfg(feature = "llama")]
 
 use publicompute_stage::sampling::argmax;
 use publicompute_stage::engine::{Engine, EngineOptions, Row, MtpRow};
+
+mod support;
 
 fn file(var: &str) -> Option<String> {
     let path = std::env::var(var).ok()?;
@@ -59,7 +63,7 @@ fn con_mtp() -> Vec<Mini> {
 
 fn options(p: &str, layer_start: i32, layer_end: i32, mtp: bool) -> EngineOptions {
     let threads = std::env::var("PUBLICOMPUTE_TEST_THREADS").ok().and_then(|x| x.parse().ok()).unwrap_or(4);
-    EngineOptions { model: p.into(), layer_start, layer_end, ngl: 0, threads, slots: 1, groups: 1, ctx_per_slot: 256, n_batch: 64, experts: false, max_draft_tokens: 1, mtp, cache: Default::default() }
+    EngineOptions { model: p.into(), shards: Vec::new(), layer_start, layer_end, ngl: 0, threads, slots: 1, groups: 1, ctx_per_slot: 256, n_batch: 64, experts: false, max_draft_tokens: 1, mtp, mtp_model: None, cache: Default::default() }
 }
 
 const N: usize = 20;
@@ -200,7 +204,8 @@ fn tronco_invariato(p: &str) {
     let corsa = |mtp: bool| -> Vec<Vec<f32>> {
         let mut m = Engine::load(&options(p, 0, -1, mtp)).unwrap();
         assert_eq!(m.ha_mtp(), mtp);
-        let rows: Vec<Row> = (0..N).map(|i| Row { token: tok(&m, i), pos: i as i32, seq: 0, logits: i + 1 == N }).collect();
+        // Request every row so NextN extraction does not change the last layer's batch shape.
+        let rows: Vec<Row> = (0..N).map(|i| Row { token: tok(&m, i), pos: i as i32, seq: 0, logits: true }).collect();
         m.run(&rows, None).unwrap();
         let mut out = vec![m.logits(N - 1).unwrap().to_vec()];
         for i in 0..3 {
@@ -341,4 +346,162 @@ fn mtp_output_state_supports_multiple_draft_tokens() {
         println!("{} with K = 1: {e}", m.name);
         assert!(e.contains("--draft-max-tokens"), "{e}");
     }
+}
+
+#[test]
+fn qwen_draft_state_follows_sparse_logits_across_sequences() {
+    let Some(model) = file("PUBLICOMPUTE_Q35_MTP_GGUF") else {
+        eprintln!("Qwen model with MTP missing; skipping");
+        return;
+    };
+    let opts = EngineOptions {
+        slots: 2,
+        max_draft_tokens: 3,
+        ..options(&model, 5, -1, true)
+    };
+    let mut full = Engine::load(&opts).unwrap();
+    let mut sparse = Engine::load(&opts).unwrap();
+    let mut rows: Vec<MtpRow> = (0..6)
+        .map(|i| MtpRow { token: tok(&full, i), pos: (i / 2) as i32, seq: (i % 2) as i32, logits: true })
+        .collect();
+    let states: Vec<f32> = (0..rows.len() * full.mtp_state_width)
+        .map(|i| (i % 97) as f32 / 48.0 - 1.0)
+        .collect();
+    full.run_mtp(&rows, &states).unwrap();
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.logits = i == 3 || i == 4;
+    }
+    sparse.run_mtp(&rows, &states).unwrap();
+
+    for i in [3, 4] {
+        let state_diff = errore_relativo(sparse.mtp_stato_uscita(i).unwrap(), full.mtp_stato_uscita(i).unwrap());
+        let logit_diff = errore_relativo(sparse.mtp_logits(i).unwrap(), full.mtp_logits(i).unwrap());
+        println!("Qwen MTP row {i}, sequence {}: state error {state_diff:e}, logit error {logit_diff:e}", rows[i].seq);
+        assert!(state_diff <= 1e-5);
+        assert!(logit_diff <= 1e-5);
+    }
+}
+
+#[test]
+#[cfg_attr(not(qwen4_sidecar_fixture), ignore = "requires Qwen4 trunk, PLE and MTP fixtures")]
+fn qwen4_sidecar_mtp() {
+    let trunk = file("PUBLICOMPUTE_QWEN4_TRUNK_GGUF").unwrap();
+    let mut opts = options(&trunk, 0, -1, false);
+    opts.shards.push(file("PUBLICOMPUTE_QWEN4_PLE_GGUF").unwrap());
+    opts.mtp_model = file("PUBLICOMPUTE_QWEN4_MTP_GGUF");
+    check_qwen4_sidecar_vocabulary(&opts);
+    qwen4_mtp(opts);
+}
+
+fn check_qwen4_sidecar_vocabulary(opts: &EngineOptions) {
+    let mut gguf = std::fs::read(opts.mtp_model.as_ref().unwrap()).unwrap();
+    let token = b"<|extra_0|>";
+    let offset = gguf.windows(token.len()).position(|bytes| bytes == token).unwrap();
+    gguf[offset..offset + token.len()].copy_from_slice(b"<|extra_x|>");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("different-vocabulary.gguf");
+    std::fs::write(&path, gguf).unwrap();
+    let incompatible = EngineOptions {
+        model: opts.model.clone(),
+        shards: opts.shards.clone(),
+        mtp_model: Some(path.to_str().unwrap().into()),
+        ..*opts
+    };
+    let error = Engine::load(&incompatible).err().expect("a sidecar with different token IDs must be rejected");
+    assert!(error.contains("vocabulary token") && error.contains("does not match the trunk"), "{error}");
+}
+
+#[test]
+#[cfg_attr(not(qwen4_fused_fixture), ignore = "requires PUBLICOMPUTE_QWEN4_FUSED_GGUF")]
+fn qwen4_fused_mtp() {
+    let fused = file("PUBLICOMPUTE_QWEN4_FUSED_GGUF").unwrap();
+    qwen4_mtp(options(&fused, 0, -1, true));
+
+    let mut opts = options(&fused, 0, -1, false);
+    opts.mtp_model = Some(fused);
+    let error = Engine::load(&opts).err().expect("a fused GGUF must be rejected as a sidecar");
+    assert!(error.contains("also contains trunk layers"), "{error}");
+}
+
+#[test]
+#[cfg_attr(not(qwen4_missing_mtp_fixture), ignore = "requires Qwen4 fixtures with missing MTP tensors")]
+fn qwen4_rejects_mtp_metadata_without_tensors() {
+    let path = file("PUBLICOMPUTE_QWEN4_MISSING_MTP_GGUF").unwrap();
+    let error = Engine::load(&options(&path, 0, -1, true)).err()
+        .expect("full-range MTP must require draft tensors");
+    assert!(error.contains("MTP context: llama_init_from_model failed"), "{error}");
+
+    let mut opts = options(&path, 0, -1, false);
+    opts.mtp_model = Some(file("PUBLICOMPUTE_QWEN4_MISSING_SIDECAR_GGUF").unwrap());
+    let error = Engine::load(&opts).err().expect("a sidecar must contain draft tensors");
+    assert!(error.contains("MTP context: llama_init_from_model failed"), "{error}");
+}
+
+fn qwen4_mtp(mut opts: EngineOptions) {
+    const PREFIX: usize = 21;
+    const REJECTED: usize = 4;
+    opts.ngl = std::env::var("PUBLICOMPUTE_TEST_NGL").map_or(0, |v| v.parse().unwrap());
+    opts.max_draft_tokens = REJECTED as u32;
+    let wrong_stage = EngineOptions { layer_end: 4, ..opts };
+    let error = Engine::load(&wrong_stage).err().expect("MTP must require the tail");
+    assert!(error.contains("--mtp") && error.contains("tail"), "{error}");
+    opts = EngineOptions { layer_end: -1, ..wrong_stage };
+
+    for count in 1..=3 {
+        eprintln!("Qwen4 MTP on {count} stage(s)");
+        let mut rewound = support::qwen4_chain(&opts, count);
+        let mut fresh = support::qwen4_chain(&opts, count);
+        let mut trunk = support::qwen4_chain(&EngineOptions {
+            model: opts.model.clone(),
+            shards: opts.shards.clone(),
+            mtp: false,
+            mtp_model: None,
+            ..opts
+        }, count);
+        let rows: Vec<_> = (0..PREFIX + REJECTED)
+            .map(|pos| Row { token: tok(&fresh[0], pos), pos: pos as i32, seq: 0, logits: true })
+            .collect();
+        let prefix = &rows[..PREFIX];
+        let previous = qwen4_draft_rows(&mut fresh, prefix, &[]);
+        let before_anchor = qwen4_draft_rows(&mut rewound, &prefix[..PREFIX - 1], &[]);
+        support::run(&mut trunk, prefix);
+        for i in 0..PREFIX {
+            let without = trunk.last().unwrap().logits(i).unwrap();
+            let with = fresh.last().unwrap().logits(i).unwrap();
+            assert!(with.iter().zip(without).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "main logits changed at position {i} on {count} stage(s)");
+        }
+
+        let accepted = &rows[PREFIX..];
+        let mut rejected = vec![prefix[PREFIX - 1]];
+        rejected.extend(accepted.iter().map(|row| Row {
+            token: (row.token + 1) % rewound[0].n_vocab as i32,
+            ..*row
+        }));
+        // The last verified row anchors the recurrent snapshots for the speculative batch.
+        qwen4_draft_rows(&mut rewound, &rejected, &before_anchor);
+        let wrong_tail = rewound.last().unwrap();
+        let anchor_state = wrong_tail.mtp_state(0).unwrap().to_vec();
+        let rejected_logits = wrong_tail.mtp_logits(REJECTED).unwrap().to_vec();
+        for engine in &rewound {
+            engine.riavvolgi(0, PREFIX as u32).unwrap();
+            engine.mtp_riavvolgi(0, PREFIX as u32).unwrap();
+        }
+        qwen4_draft_rows(&mut rewound, accepted, &anchor_state);
+        qwen4_draft_rows(&mut fresh, accepted, &previous);
+        support::run(&mut trunk, accepted);
+        let fresh = fresh.last().unwrap();
+        let rewound = rewound.last().unwrap();
+        for i in 0..REJECTED {
+            support::assert_same_logits(rewound.logits(i).unwrap(), fresh.logits(i).unwrap());
+            support::assert_same_logits(rewound.mtp_logits(i).unwrap(), fresh.mtp_logits(i).unwrap());
+            support::assert_same_logits(trunk.last().unwrap().logits(i).unwrap(), fresh.logits(i).unwrap());
+        }
+        assert_ne!(rejected_logits, fresh.mtp_logits(REJECTED - 1).unwrap());
+    }
+}
+
+fn qwen4_draft_rows(chain: &mut [Engine], rows: &[Row], previous: &[f32]) -> Vec<f32> {
+    support::run(chain, rows);
+    support::feed_draft(chain.last_mut().unwrap(), rows, previous)
 }

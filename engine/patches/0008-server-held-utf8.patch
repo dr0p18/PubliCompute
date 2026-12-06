@@ -1,8 +1,8 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 48f1e93a21b3049f920d1d68f691cb9f7c979ee2..9033c62a68c80792ebd1ebaf6c033eba419f11b8 100644
+index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7c32141c2 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -326,6 +326,7 @@ struct server_slot {
+@@ -338,6 +338,7 @@ struct server_slot {
      size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
  
      std::vector<completion_token_output> generated_token_probs;
@@ -10,7 +10,7 @@ index 48f1e93a21b3049f920d1d68f691cb9f7c979ee2..9033c62a68c80792ebd1ebaf6c033eba
  
      bool has_next_token = true;
      bool has_new_line   = false;
-@@ -334,6 +335,7 @@ struct server_slot {
+@@ -346,6 +347,7 @@ struct server_slot {
      stop_type stop;
  
      std::string stopping_word;
@@ -18,7 +18,7 @@ index 48f1e93a21b3049f920d1d68f691cb9f7c979ee2..9033c62a68c80792ebd1ebaf6c033eba
  
      // state
      slot_state state = SLOT_STATE_IDLE;
-@@ -430,6 +432,7 @@ struct server_slot {
+@@ -449,6 +451,7 @@ struct server_slot {
          truncated      = false;
          stop           = STOP_TYPE_NONE;
          stopping_word  = "";
@@ -26,7 +26,7 @@ index 48f1e93a21b3049f920d1d68f691cb9f7c979ee2..9033c62a68c80792ebd1ebaf6c033eba
          n_sent_text    = 0;
  
          if (can_speculate()) {
-@@ -439,6 +442,7 @@ struct server_slot {
+@@ -458,6 +461,7 @@ struct server_slot {
          }
          generated_tokens.clear();
          generated_token_probs.clear();
@@ -195,7 +195,7 @@ index 48f1e93a21b3049f920d1d68f691cb9f7c979ee2..9033c62a68c80792ebd1ebaf6c033eba
                  const llama_tokens stop_word_toks = common_tokenize(ctx_tgt, slot.stopping_word, false);
  
                  size_t safe_offset = std::min(slot.generated_token_probs.size(), stop_word_toks.size());
-@@ -5024,16 +5071,13 @@ private:
+@@ -5003,16 +5050,13 @@ private:
                  n_accepted_per_pos[i]++;
              }
  
@@ -217,7 +217,7 @@ index 48f1e93a21b3049f920d1d68f691cb9f7c979ee2..9033c62a68c80792ebd1ebaf6c033eba
                  completion_token_output result;
  
                  result.tok          = ids[i];
-@@ -5048,6 +5092,13 @@ private:
+@@ -5027,6 +5071,13 @@ private:
                  slot.stats.n_gen += 1;
  
                  if (!process_token(result, slot)) {
@@ -231,7 +231,7 @@ index 48f1e93a21b3049f920d1d68f691cb9f7c979ee2..9033c62a68c80792ebd1ebaf6c033eba
                      slot.print_timings();
                      send_final_response(slot);
                      slot.release();
-@@ -5056,6 +5107,7 @@ private:
+@@ -5035,6 +5086,7 @@ private:
                  }
              }
  
@@ -240,7 +240,7 @@ index 48f1e93a21b3049f920d1d68f691cb9f7c979ee2..9033c62a68c80792ebd1ebaf6c033eba
  
              SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
 diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
-index 1a0d434a1f3169bd591a662874de5d8096fa94e3..95aaa34362d9dcc3df4bebdf6040a5938c7665a3 100644
+index 54c4ae5f684faba9f2c95dbe0b21d11167e9489c..4ecc2bf5b71e89591088eb9fb511d2397806e0f6 100644
 --- a/tools/server/server-task.cpp
 +++ b/tools/server/server-task.cpp
 @@ -348,6 +348,9 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
@@ -254,10 +254,10 @@ index 1a0d434a1f3169bd591a662874de5d8096fa94e3..95aaa34362d9dcc3df4bebdf6040a593
          res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
      }
 diff --git a/tools/server/server-task.h b/tools/server/server-task.h
-index 21b649ac429a01b19ef3b52cab5a1fa0e3b99e82..d247e23b3d8ecade6c714483c1b9ede8cb49d0ef 100644
+index 865b4c94c7e4692656d82dae36d232cfea9daa9c..eb64e584c7c6d89cf0172087ab57e8b131d049aa 100644
 --- a/tools/server/server-task.h
 +++ b/tools/server/server-task.h
-@@ -419,6 +419,7 @@ struct server_task_result_cmpl_final : server_task_result {
+@@ -425,6 +425,7 @@ struct server_task_result_cmpl_final : server_task_result {
      int32_t n_tokens_cached;
      bool has_new_line;
      std::string stopping_word;

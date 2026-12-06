@@ -1,0 +1,311 @@
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a82b529098c8849f3f023f22818bf3d64eb..051f03df4f5ee0833b4509887ec77028d1d9157c 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -358,6 +358,12 @@ extern "C" {
+         // override key-value pairs of the model meta data
+         const struct llama_model_kv_override * kv_overrides;
+ 
++        // Load the half-open layer range [layer_start, layer_end). (0, -1) loads the whole model.
++        // A non-head stage takes residual rows in llama_batch.embd.
++        // A non-tail stage returns residual rows through llama_get_embeddings_ith().
++        int32_t layer_start;
++        int32_t layer_end;
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool check_tensors;   // validate model tensor data
+@@ -600,6 +606,8 @@ extern "C" {
+     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
++    // Width of a residual row passed between stages.
++    LLAMA_API int32_t llama_model_n_embd_stage (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index b13a81a970a590a33f2772495ee6237a5f4e34fd..a667d391f5c32328b65fbc7d8711458731829e5b 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -1298,7 +1298,8 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
+         n_seq_max(llama_n_seq_max(ctx)),
+         mem(llama_get_memory(ctx)),
+         n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)))),
+-        n_pos_per_embd(llama_get_model(ctx)->hparams.n_pos_per_embd()) {
++        n_pos_per_embd(llama_get_model(ctx)->hparams.n_pos_per_embd()),
++        stage_embd(!llama_get_model(ctx)->stage_head()) {
+     clear();
+ }
+ 
+@@ -1653,8 +1654,8 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
+ 
+         // position(s)
+         if (batch_inp.pos) {
+-            if (has_token) {
+-                // token batch: one position per token
++            if (has_token || batch_ext->stage_embd) {
++                // Text input has one position per row.
+                 t.pos[0] = batch_inp.pos[i];
+             } else {
+                 // embedding batch (M-RoPE): section-major layout pos[j*n_tokens + i]
+@@ -1667,6 +1668,13 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
+             t.pos[0] = pos_next[sids[0]]++;
+         }
+ 
++        if (batch_ext->stage_embd && !has_token) {
++            // Stage rows use the same text coordinates as token rows.
++            for (uint32_t j = 1; j < batch_ext->n_pos_per_embd; ++j) {
++                t.pos[j] = j < 3 ? t.pos[0] : 0;
++            }
++        }
++
+         // token id and/or embeddings
+         if (has_token) {
+             t.id = batch_inp.token[i];
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index f46bb65dfa4a3b6bb41bdb0e54641cf39388c13a..834c168cc6b66be3996d9d5251d7ba215c76d9f5 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -121,6 +121,7 @@ struct llama_batch_ext {
+     llama_memory_i * mem;          // memory for position inference
+     const llama_token n_vocab;     // max token ID that we accept
+     const size_t n_pos_per_embd;
++    const bool stage_embd = false;
+ 
+     // actual embd row width of this batch, set by the first set_token_embd()
+     // must be either n_embd_inp or n_embd_inp_enc; encode/decode verify it against the graph input
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8de28ed38844dd5cf5eef963399d52c3ec674358..4ea90a06bb06059c0ffeb186e49fc769d0ffa71e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -204,7 +204,7 @@ llama_context::llama_context(
+     cparams.yarn_attn_factor        = params.yarn_attn_factor >= 0.0f ? params.yarn_attn_factor : hparams.yarn_attn_factor;
+     cparams.yarn_beta_fast          = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
+     cparams.yarn_beta_slow          = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
+-    cparams.embeddings              = params.embeddings;
++    cparams.embeddings              = params.embeddings || (model.stage_partial() && !model.stage_tail());
+     cparams.embeddings_nextn        = false;
+     cparams.embeddings_nextn_masked = false;
+     cparams.offload_kqv             = params.offload_kqv;
+@@ -2160,6 +2160,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         return -1;
+     }
+ 
++    if (!model.stage_head() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
++            std::any_of(batch_inp.tokens.begin(), batch_inp.tokens.end(), [](const auto & tok) {
++                return !tok.has_embd || tok.id != LLAMA_TOKEN_NULL;
++            })) {
++        LLAMA_LOG_ERROR("%s: a non-head stage requires residual rows\n", __func__);
++        return -1;
++    }
++
+     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
+         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
+                 __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a8678b0a071796af0b7c7cef699a52daf9..e03e5de6a36dc4484784cb23119c149407f0b8e0 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2834,6 +2834,18 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+ 
+     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+ 
++    if (tok_embd == nullptr) {
++        // The previous stage supplies residuals in the model basis.
++        ggml_tensor * cur = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
++        cb(cur, "inp_embd", -1);
++        ggml_set_input(cur);
++        inp->embd = cur;
++        res->t_inp_embd = cur;
++        res->add_input(std::move(inp));
++        ggml_build_forward_expand(gf, cur);
++        return cur;
++    }
++
+     // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
+     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it
+     const bool has_mixed = llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d5830c3c51d3a2145ea0ace9770abb5e698a..30467bf71ac348e0b6e21a93750e4bd69c25869a 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1274,10 +1274,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         // skip unused tensors
+         if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP)) {
+             const size_t nbytes = ggml_nbytes(t_meta);
+-            LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
++            if (flags & TENSOR_SKIP) {
++                LLAMA_LOG_DEBUG("skipping tensor %s (size = %zu bytes)\n", tn.str().c_str(), nbytes);
++            } else {
++                LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
++            }
+ 
+-            size_data -= nbytes;
+-            n_created++;
++            if (!(flags & TENSOR_DUPLICATED)) {
++                size_data -= nbytes;
++                n_created++;
++            }
+ 
+             return nullptr;
+         }
+@@ -1448,7 +1454,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+     };
+ 
+     if (files.empty()) {
+-        if (flags & TENSOR_SKIP_IF_VIRTUAL) {
++        if (flags & (TENSOR_SKIP | TENSOR_SKIP_IF_VIRTUAL)) {
+             return nullptr;
+         }
+         ggml_type type = GGML_TYPE_F32;
+@@ -1497,7 +1503,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         return NULL;
+     }
+ 
+-    if (flags & TENSOR_READ_LAZY) {
++    if ((flags & TENSOR_READ_LAZY) && !(flags & TENSOR_SKIP)) {
+         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
+         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+     }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71c11be00abc6d262ed5df9308ce87eb614..5f9240d66292f743190f3cf3e90464e93ffe3d5b 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1986,7 +1986,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         post_arch_tensors(ml);
+     }
+ 
+-    ml.done_getting_tensors();
++    ml.done_getting_tensors(stage_partial());
+ 
+     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
+         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
+@@ -2509,6 +2509,19 @@ void llama_model_base::load_tensors_hadamard() {
+ }
+ 
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
++    if (stage_partial()) {
++        const bool is_block  = tn.bid >= 0 && (uint32_t) tn.bid < hparams.n_layer();
++        const bool is_nextn  = tn.bid >= (int32_t) hparams.n_layer() && (uint32_t) tn.bid < hparams.n_layer_all;
++        const bool is_embd   = tn.tensor == LLM_TENSOR_TOKEN_EMBD && !(flags & TENSOR_DUPLICATED);
++        const bool is_output = tn.tensor == LLM_TENSOR_OUTPUT || tn.tensor == LLM_TENSOR_OUTPUT_NORM ||
++                               (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & TENSOR_DUPLICATED));
++
++        if ((is_block && !stage_has_layer(tn.bid)) || is_nextn ||
++                (is_embd && !stage_head()) || (is_output && !stage_tail())) {
++            flags |= TENSOR_SKIP | TENSOR_NOT_REQUIRED;
++        }
++    }
++
+     const buft_list_t * buft_list_layer = nullptr;
+     if (tn.bid != -1) {
+         // blocks that are not model layers (e.g. the blocks of a head) go with the output
+@@ -3342,6 +3355,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             nullptr,
+                             nullptr);
+                 } else {
++                    llama_memory_i::layer_filter_cb filter = nullptr;
++                    if (stage_partial()) {
++                        filter = [this](int32_t il) { return stage_has_layer(il); };
++                    }
++
+                     res = new llama_kv_cache_dsv4(
+                             *this,
+                             params.no_alloc,
+@@ -3355,7 +3373,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             cparams.n_seq_max,
+                             cparams.n_ubatch,
+                             cparams.n_rs_seq,
+-                            nullptr,
++                            filter,
+                             nullptr);
+                 }
+             } break;
+@@ -3467,6 +3485,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                         }
+                     }
+ 
++                    if (stage_partial()) {
++                        // Preserve the attention and recurrence selection within the stage.
++                        filter_attn = [this, filter_attn](int32_t il) { return stage_has_layer(il) && filter_attn(il); };
++                        filter_recr = [this, filter_recr](int32_t il) { return stage_has_layer(il) && filter_recr(il); };
++                    }
++
+                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                         // Use hybrid-iswa for hybrid models with SWA
+                         res = new llama_memory_hybrid_iswa(
+@@ -3678,6 +3702,8 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback           =*/ nullptr,
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
++        /*.layer_start                 =*/ 0,
++        /*.layer_end                   =*/ -1,
+         /*.vocab_only                  =*/ false,
+         /*.check_tensors               =*/ false,
+         /*.use_extra_bufts             =*/ true,
+@@ -3713,6 +3739,10 @@ int32_t llama_model_n_embd_out(const llama_model * model) {
+     return model->hparams.n_embd_out();
+ }
+ 
++int32_t llama_model_n_embd_stage(const llama_model * model) {
++    return model->hparams.n_embd;
++}
++
+ int32_t llama_model_n_layer(const llama_model * model) {
+     return model->hparams.n_layer();
+ }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 768e513b6722c54f14ae68e5173321ca091cbbad..218bbfe28b2a6d53da6364982175b78664d657d8 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -821,6 +821,16 @@ struct llama_model {
+     std::string name = "n/a";
+ 
+     llama_hparams hparams = {};
++
++    int32_t layer_start = 0;
++    int32_t layer_end   = -1;
++
++    int32_t stage_end() const { return layer_end == -1 ? (int32_t) hparams.n_layer() : layer_end; }
++    bool stage_head() const { return layer_start == 0; }
++    bool stage_tail() const { return stage_end() == (int32_t) hparams.n_layer(); }
++    bool stage_partial() const { return !stage_head() || !stage_tail(); }
++    bool stage_has_layer(int il) const { return il >= layer_start && il < stage_end(); }
++
+     llama_vocab   vocab;
+ 
+     // per-tensor activation precision policy
+diff --git a/src/llama.cpp b/src/llama.cpp
+index cee6a7dc4428efc1146b075d1cb118de22ef1b58..505e61885da7994ea93dcde922ca6308448dc06e 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -351,6 +351,28 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+         if (model->arch == LLM_ARCH_CLIP) {
+             throw std::runtime_error("CLIP cannot be used as main model, use it with --mmproj instead");
+         }
++        if (params.layer_start != 0 || params.layer_end != -1) {
++            const int32_t n_layer = model->hparams.n_layer();
++            const int32_t end = params.layer_end == -1 ? n_layer : params.layer_end;
++            if (params.layer_start < 0 || end > n_layer || params.layer_start >= end) {
++                throw std::runtime_error(format("invalid layer range [%d, %d) for a model with %d layers",
++                        params.layer_start, end, n_layer));
++            }
++
++            model->layer_start = params.layer_start;
++            model->layer_end   = end;
++            if (model->stage_partial()) {
++                if (model->arch != LLM_ARCH_QWEN35MOE && model->arch != LLM_ARCH_DEEPSEEK4) {
++                    throw std::runtime_error("loading a partial layer range requires qwen35moe or deepseek4");
++                }
++                if (params.load_mtp) {
++                    throw std::runtime_error("cannot load MTP weights for a partial layer range");
++                }
++                LLAMA_LOG_INFO("%s: stage: layers [%d, %d) of %d, head = %d, tail = %d\n", __func__,
++                        model->layer_start, end, n_layer, model->stage_head(), model->stage_tail());
++            }
++        }
++
+         try {
+             model->load_vocab(ml);
+         } catch(const std::exception & e) {

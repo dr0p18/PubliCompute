@@ -1,0 +1,121 @@
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index a93e256b05a72012d032597425ecbbbe49384b97..d03fe3037edde12d0be2dfdb54db65f9538fa41f 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -32,6 +32,7 @@ llama_memory_hybrid::llama_memory_hybrid(
+     const layer_filter_cb & filter_attn,
+     const layer_filter_cb & filter_recr) :
+     hparams(model.hparams),
++    n_rs_seq(n_rs_seq),
+     mem_attn(new llama_kv_cache(
+         model,
+         no_alloc,
+@@ -87,8 +88,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
+                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
+                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+                 //   so that the rollback snapshots remain valid
+-                const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+-
++                // Keep the same split on stages with an empty recurrent cache.
+                 ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+             }
+ 
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index b4df21f1515508a37de76f254af14e0c59f5beea..adff4468e62a173519e065a891e03688bbf2f431 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -86,6 +86,7 @@ public:
+ 
+ private:
+     const llama_hparams & hparams;
++    const uint32_t n_rs_seq;
+ 
+     const std::unique_ptr<llama_kv_cache> mem_attn;
+     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 0af05571cc1a2b646612e9eea3019e385dc74816..84055518d9bdac33131a843008cacddebb8e16e4 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -156,9 +156,9 @@ llama_memory_recurrent::llama_memory_recurrent(
+     }
+ 
+     if (is_empty()) {
+-        if (n_rs_seq > 0) {
+-            n_rs_seq  = 0;
+-            rs_replay = false;
++        if (this->n_rs_seq > 0) {
++            this->n_rs_seq  = 0;
++            this->rs_replay = false;
+             LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
+         }
+     }
+@@ -169,7 +169,7 @@ llama_memory_recurrent::llama_memory_recurrent(
+         const size_t memory_size_p = size_p_bytes();
+ 
+         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs %2u rs_seq%s), R (%s): %7.2f MiB, S (%s): %7.2f MiB, P (%s): %7.2f MiB\n", __func__,
+-                (float)(memory_size_r + memory_size_s + memory_size_p) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, n_rs_seq, rs_replay ? " replay" : "",
++                (float)(memory_size_r + memory_size_s + memory_size_p) / (1024.0f * 1024.0f), mem_size, n_layer, n_seq_max, this->n_rs_seq, this->rs_replay ? " replay" : "",
+                 ggml_type_name(type_r), (float)memory_size_r / (1024.0f * 1024.0f),
+                 ggml_type_name(type_s), (float)memory_size_s / (1024.0f * 1024.0f),
+                 ggml_type_name(type_r), (float)memory_size_p / (1024.0f * 1024.0f));
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index cf6dd9e747219ec86e11f791092eb65dc94ec8c2..5a7860b3fedafa221d5648b2215d1b9408cd6ce4 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -171,8 +171,28 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * inp_pos     = build_inp_pos();
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
+-    // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
+-    for (int il = 0; il < n_layer; ++il) {
++    const int il_beg = model.layer_start;
++    const int il_end = model.stage_end();
++
++    if (model.stage_partial()) {
++        bool has_attn = false;
++        bool has_recr = false;
++        for (int il = il_beg; il < il_end; ++il) {
++            has_attn |= !hparams.is_recr(il);
++            has_recr |=  hparams.is_recr(il);
++        }
++        // The hybrid runtime binds cache indices even when the stage does not use them.
++        if (!has_recr) {
++            ggml_build_forward_expand(gf, inp->get_recr()->s_copy);
++        }
++        if (!has_attn) {
++            ggml_build_forward_expand(gf, inp->get_attn()->self_k_idxs);
++            ggml_build_forward_expand(gf, inp->get_attn()->self_v_idxs);
++            ggml_build_forward_expand(gf, inp_pos);
++        }
++    }
++
++    for (int il = il_beg; il < il_end; ++il) {
+         res->t_layer_inp[il] = inpL;
+ 
+         ggml_tensor * inpSA = inpL;
+@@ -191,7 +211,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
+         }
+ 
+-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
++        if (il == il_end - 1 && model.stage_tail() && crop_before_nextn(inp_out_ids)) {
+             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
+             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+         }
+@@ -223,6 +243,16 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+     }
+     cur = inpL;
+ 
++    if (!model.stage_tail()) {
++        if (inp_out_ids) {
++            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++        }
++        cb(cur, "result_embd", -1);
++        res->t_embd = cur;
++        ggml_build_forward_expand(gf, cur);
++        return;
++    }
++
+     // post-norm hidden state feeds both the LM head and the MTP seed below
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+ 

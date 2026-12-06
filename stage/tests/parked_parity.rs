@@ -1,6 +1,8 @@
 //! Native parity over the real stage and service links. Set PUBLICOMPUTE_Q35_GGUF
 //! and PUBLICOMPUTE_Q35_MTP_GGUF to Qwen3.5-MoE fixtures with a chat template.
-//! The same fixtures must support q8_0 attention KV with Flash Attention.
+//! Both fixtures must support q8_0 and q4_0 attention KV with Flash Attention.
+//! The Qwen4 cases compare native checkpoints on the split trunk and PLE
+//! fixtures, with a standalone MTP model for the sidecar cases.
 #![cfg(feature = "llama")]
 
 use bytes::BytesMut;
@@ -15,6 +17,8 @@ use std::net::TcpListener;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
+
+mod support;
 
 const QUESTION: &str = "Remember the list red, blue, green. What is the first color?";
 const FOLLOW_UP: &str = "What is the last color? Keep the answer brief.";
@@ -36,6 +40,7 @@ impl Profile<'_> {
     fn boundary(self) -> (usize, bool) {
         let model = Engine::load(&EngineOptions {
             model: self.model.into(),
+            shards: Vec::new(),
             layer_start: 0,
             layer_end: 1,
             ngl: self.ngl,
@@ -47,6 +52,7 @@ impl Profile<'_> {
             experts: false,
             max_draft_tokens: u32::from(self.mtp),
             mtp: false,
+            mtp_model: None,
             cache: CacheConfig::parse(Some(self.cache), Some(self.cache), Some("on")).unwrap(),
         })
         .unwrap();
@@ -105,8 +111,31 @@ impl Profile<'_> {
 
 struct Chain {
     children: Vec<Child>,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
+    /// Lifetime pipes of the stages that exit when their stdin closes.
+    pipes: Vec<ChildStdin>,
     output: mpsc::Receiver<pb::from_head::Body>,
+}
+
+/// Decodes the head's service frames from its stdout on a background thread.
+fn read_frames(mut stdout: std::process::ChildStdout) -> mpsc::Receiver<pb::from_head::Body> {
+    let (tx, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = BytesMut::new();
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stdout.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            while let Some(frame) = wire::try_decode_frame::<pb::FromHead>(&mut buf).unwrap() {
+                if tx.send(frame.body.unwrap()).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    output
 }
 
 impl Drop for Chain {
@@ -154,26 +183,11 @@ impl Chain {
         .stdout(Stdio::piped());
         let mut head = head.spawn().unwrap();
         let input = head.stdin.take().unwrap();
-        let mut stdout = head.stdout.take().unwrap();
-        let (tx, output) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = BytesMut::new();
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = stdout.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                while let Some(frame) = wire::try_decode_frame::<pb::FromHead>(&mut buf).unwrap() {
-                    if tx.send(frame.body.unwrap()).is_err() {
-                        return;
-                    }
-                }
-            }
-        });
+        let output = read_frames(head.stdout.take().unwrap());
         let mut chain = Chain {
             children: vec![head],
-            input,
+            input: Some(input),
+            pipes: Vec::new(),
             output,
         };
         for index in 1..profile.stages {
@@ -238,7 +252,7 @@ impl Chain {
             &mut frame,
         )
         .unwrap();
-        self.input.write_all(&frame).unwrap();
+        self.input.as_mut().unwrap().write_all(&frame).unwrap();
         let mut tokens = Vec::new();
         let mut text = String::new();
         let mut admission = None;
@@ -378,7 +392,7 @@ fn format_diagnostics(ctx: &ComparisonContext<'_>, warm: &Reply, cold: &Reply) -
     msg
 }
 
-fn compare(ctx: &ComparisonContext<'_>, warm: &Reply, cold: &Reply, identical: bool) {
+fn compare(ctx: &ComparisonContext<'_>, warm: &Reply, cold: &Reply, identical: bool, tolerance: f32) {
     assert_eq!(
         warm.prompt,
         cold.prompt,
@@ -407,7 +421,7 @@ fn compare(ctx: &ComparisonContext<'_>, warm: &Reply, cold: &Reply, identical: b
             );
         } else {
             assert!(
-                (pa - pb).abs() <= 1e-4,
+                (pa - pb).abs() <= tolerance,
                 "log probabilities at step {step}: {pa} vs {pb}{}",
                 format_diagnostics(ctx, warm, cold)
             );
@@ -484,7 +498,7 @@ fn parity(stages: u32, cache: &str, mtp: bool) {
             think_tags,
             first: &first,
         };
-        compare(&continued_ctx, &continued, &fresh, false);
+        compare(&continued_ctx, &continued, &fresh, false, 1e-4);
         if cold_ttl > 0 {
             // Force eviction in the only slot. Even an identical prompt from
             // another owner must compute from zero.
@@ -494,7 +508,7 @@ fn parity(stages: u32, cache: &str, mtp: bool) {
                 label: "evicted vs fresh",
                 ..continued_ctx
             };
-            compare(&evicted_ctx, &evicted, &fresh, true);
+            compare(&evicted_ctx, &evicted, &fresh, true, 1e-4);
         }
     }
 }
@@ -523,6 +537,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 fn load_single_engine(model: &str, layer_start: i32, layer_end: i32, cache: &str, threads: i32, ngl: i32) -> Engine {
     Engine::load(&EngineOptions {
         model: model.into(),
+        shards: Vec::new(),
         layer_start,
         layer_end,
         ngl,
@@ -532,8 +547,10 @@ fn load_single_engine(model: &str, layer_start: i32, layer_end: i32, cache: &str
         ctx_per_slot: CONTEXT,
         n_batch: N_BATCH,
         experts: false,
-        max_draft_tokens: 0,
+        // Keep the checkpoint batch pending while leaving room for the batch splitter.
+        max_draft_tokens: N_BATCH - 2,
         mtp: false,
+        mtp_model: None,
         cache: CacheConfig::parse(Some(cache), Some(cache), Some("on")).unwrap(),
     })
     .unwrap()
@@ -669,6 +686,7 @@ fn diagnose_checkpoint_parity() {
     let msg1 = message("user", QUESTION);
     let (prompt1, _, _) = turn1.prepara_conversazione(&[&msg1]).unwrap();
     let p = turn1.user_checkpoint(&[&msg1], &prompt1).unwrap() as usize;
+    assert!((2..N_BATCH as usize).contains(&p));
     let (p1_start, p1_win) = token_window(&prompt1, p);
     eprintln!(
         "[diag] layers={layers} cache={cache} threads={threads} ngl={ngl} p={p} prompt1_len={} prompt1[{p1_start}..]={p1_win:?}",
@@ -884,7 +902,371 @@ case!(two_stages_f16, 2, "f16", false, qwen_parity_fixture, "requires PUBLICOMPU
 case!(three_stages_f16, 3, "f16", false, qwen_parity_fixture, "requires PUBLICOMPUTE_Q35_GGUF");
 case!(two_stages_q8, 2, "q8_0", false, qwen_parity_fixture, "requires PUBLICOMPUTE_Q35_GGUF");
 case!(three_stages_q8, 3, "q8_0", false, qwen_parity_fixture, "requires PUBLICOMPUTE_Q35_GGUF");
+case!(two_stages_q4, 2, "q4_0", false, qwen_parity_fixture, "requires PUBLICOMPUTE_Q35_GGUF");
+case!(three_stages_q4, 3, "q4_0", false, qwen_parity_fixture, "requires PUBLICOMPUTE_Q35_GGUF");
 case!(two_stages_f16_mtp, 2, "f16", true, qwen_mtp_parity_fixture, "requires PUBLICOMPUTE_Q35_MTP_GGUF");
 case!(three_stages_f16_mtp, 3, "f16", true, qwen_mtp_parity_fixture, "requires PUBLICOMPUTE_Q35_MTP_GGUF");
 case!(two_stages_q8_mtp, 2, "q8_0", true, qwen_mtp_parity_fixture, "requires PUBLICOMPUTE_Q35_MTP_GGUF");
 case!(three_stages_q8_mtp, 3, "q8_0", true, qwen_mtp_parity_fixture, "requires PUBLICOMPUTE_Q35_MTP_GGUF");
+case!(two_stages_q4_mtp, 2, "q4_0", true, qwen_mtp_parity_fixture, "requires PUBLICOMPUTE_Q35_MTP_GGUF");
+case!(three_stages_q4_mtp, 3, "q4_0", true, qwen_mtp_parity_fixture, "requires PUBLICOMPUTE_Q35_MTP_GGUF");
+
+fn qwen4_options(cache: &str, mtp: bool) -> EngineOptions {
+    let fixture = |name| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
+    EngineOptions {
+        model: fixture("PUBLICOMPUTE_QWEN4_TRUNK_GGUF"),
+        shards: vec![fixture("PUBLICOMPUTE_QWEN4_PLE_GGUF")],
+        layer_start: 0,
+        layer_end: -1,
+        ngl: std::env::var("PUBLICOMPUTE_TEST_NGL").map_or(0, |v| v.parse().unwrap()),
+        threads: std::env::var("PUBLICOMPUTE_TEST_THREADS").map_or(2, |v| v.parse().unwrap()),
+        slots: 1,
+        groups: 1,
+        ctx_per_slot: CONTEXT,
+        n_batch: N_BATCH,
+        experts: false,
+        max_draft_tokens: u32::from(mtp),
+        mtp: false,
+        mtp_model: mtp.then(|| fixture("PUBLICOMPUTE_QWEN4_MTP_GGUF")),
+        cache: CacheConfig::parse(Some(cache), Some(cache), Some("on")).unwrap(),
+    }
+}
+
+#[test]
+#[cfg_attr(not(qwen4_split_fixture), ignore = "requires Qwen4 trunk and PLE fixtures")]
+fn qwen4_three_turns_extend_the_generated_token_prefix() {
+    let engine = Engine::load(&qwen4_options("f16", false)).unwrap();
+    assert!(engine.chat_uses_think_tags() && engine.chat_is_qwen4());
+    let mut messages = vec![message("system", "Be brief.")];
+    let mut prefix = Vec::new();
+    for (turn, question) in ["First?", "Second?", "Third?"].into_iter().enumerate() {
+        messages.push(message("user", question));
+        let history: Vec<_> = messages.iter().collect();
+        let (prompt, _, native) = engine.prepara_conversazione(&history).unwrap();
+        assert!(!native);
+        assert!(prompt.starts_with(&prefix), "generated prefix changed at turn {}", turn + 1);
+        let checkpoint = engine.user_checkpoint(&history, &prompt).unwrap() as usize;
+        assert!(checkpoint >= prefix.len() && checkpoint < prompt.len());
+        if turn == 2 {
+            break;
+        }
+        let (continuation, reply) = if turn == 0 {
+            ("\ncheck the list\n</think>\nA color. ", " \n<think>\ncheck the list\n</think>\nA color. ")
+        } else {
+            ("</think>The closing tag is </think>.", " The closing tag is </think>. ")
+        };
+        let generated = engine.tokenizza(&format!("{continuation}<|im_end|>"), false).unwrap();
+        assert!(engine.e_eog(*generated.last().unwrap()));
+        let raw: Vec<_> = generated.iter().flat_map(|&token| engine.pezzo(token)).collect();
+        assert_eq!(String::from_utf8(raw).unwrap(), continuation);
+        messages.push(message("assistant", reply));
+        prefix = prompt;
+        prefix.extend(generated);
+    }
+}
+
+fn qwen4_parked_parity(stages: u32, opts: &EngineOptions) {
+    let mtp = opts.mtp_model.is_some();
+    let mut warm = support::qwen4_chain(opts, stages);
+    let mut cold = support::qwen4_chain(opts, stages);
+
+    let question = if stages == 3 { "First color?" } else { "First color" };
+    let (question, first, position) = (0..4).find_map(|padding| {
+        let question = message("user", &format!("{question}{}", "!".repeat(padding)));
+        let (prompt, _, _) = warm[0].prepara_conversazione(&[&question]).unwrap();
+        let position = warm[0].user_checkpoint(&[&question], &prompt).unwrap() as usize;
+        (position % 4 != 0).then_some((question, prompt, position))
+    }).expect("checkpoint must be inside an indexer pool");
+    eprintln!("Qwen4 stages={stages} cache={} MTP={mtp} checkpoint={position}", opts.cache.k);
+    for engine in &warm {
+        assert!(engine.supports_parking());
+    }
+    let answer = message("assistant", "Check the list.</think> The first color is red.");
+    let follow_up = message("user", "And the last one?");
+    let (next, _, _) = warm[0].prepara_conversazione(&[&question, &answer, &follow_up]).unwrap();
+    assert!(next.starts_with(&first));
+    assert!(position > 16 && position < N_BATCH as usize);
+    let run = |engines: &mut [Engine], tokens: &[i32], first_position, previous: &[f32]| {
+        let rows: Vec<_> = tokens.iter().enumerate().map(|(i, &token)| Row {
+            token,
+            pos: (first_position + i) as i32,
+            seq: 0,
+            logits: i + 1 == tokens.len(),
+        }).collect();
+        support::run(engines, &rows);
+        if mtp {
+            support::feed_draft(engines.last_mut().unwrap(), &rows, previous)
+        } else {
+            Vec::new()
+        }
+    };
+
+    let previous = run(&mut warm, &first[..position], 0, &[]);
+    let checkpoints: Vec<_> = warm.iter().map(|e| e.save_checkpoint(0).unwrap()).collect();
+    // Complete several pools after the checkpoint, then replace those rows on resume.
+    let mut old = first[position..].to_vec();
+    old.extend(warm[0].tokenizza("An unrelated answer to replace.</think> Red.", false).unwrap());
+    run(&mut warm, &old, position, &previous);
+    for (engine, checkpoint) in warm.iter().zip(&checkpoints) {
+        engine.restore_checkpoint(0, position as u32, checkpoint).unwrap();
+        engine.mtp_riavvolgi(0, position as u32).unwrap();
+    }
+
+    let cold_previous = run(&mut cold, &next[..position], 0, &[]);
+    let mut warm_previous = previous;
+    let mut cold_previous = cold_previous;
+    let mut offset = position;
+    for suffix in next[position..].chunks(N_BATCH as usize) {
+        warm_previous = run(&mut warm, suffix, offset, &warm_previous);
+        cold_previous = run(&mut cold, suffix, offset, &cold_previous);
+        let warm = warm.last().unwrap();
+        let cold = cold.last().unwrap();
+        let i = suffix.len() - 1;
+        support::assert_same_logits(warm.logits(i).unwrap(), cold.logits(i).unwrap());
+        if mtp {
+            support::assert_same_logits(warm.mtp_logits(i).unwrap(), cold.mtp_logits(i).unwrap());
+        }
+        offset += suffix.len();
+    }
+}
+
+macro_rules! qwen4_case {
+    ($name:ident, $stages:literal, $cache:literal, $mtp:literal, $fixture:ident) => {
+        #[test]
+        #[cfg_attr(not($fixture), ignore = "requires Qwen4 split fixtures and sidecar when MTP is enabled")]
+        fn $name() {
+            qwen4_parked_parity($stages, &qwen4_options($cache, $mtp));
+        }
+    };
+}
+
+qwen4_case!(qwen4_two_stages_f16, 2, "f16", false, qwen4_split_fixture);
+qwen4_case!(qwen4_three_stages_f16, 3, "f16", false, qwen4_split_fixture);
+qwen4_case!(qwen4_two_stages_q8, 2, "q8_0", false, qwen4_split_fixture);
+qwen4_case!(qwen4_three_stages_q8, 3, "q8_0", false, qwen4_split_fixture);
+qwen4_case!(qwen4_two_stages_q4, 2, "q4_0", false, qwen4_split_fixture);
+qwen4_case!(qwen4_three_stages_q4, 3, "q4_0", false, qwen4_split_fixture);
+qwen4_case!(qwen4_sidecar_two_stages_f16, 2, "f16", true, qwen4_sidecar_fixture);
+qwen4_case!(qwen4_sidecar_three_stages_f16, 3, "f16", true, qwen4_sidecar_fixture);
+qwen4_case!(qwen4_sidecar_two_stages_q8, 2, "q8_0", true, qwen4_sidecar_fixture);
+qwen4_case!(qwen4_sidecar_three_stages_q8, 3, "q8_0", true, qwen4_sidecar_fixture);
+qwen4_case!(qwen4_sidecar_two_stages_q4, 2, "q4_0", true, qwen4_sidecar_fixture);
+qwen4_case!(qwen4_sidecar_three_stages_q4, 3, "q4_0", true, qwen4_sidecar_fixture);
+
+#[test]
+#[ignore = "requires Qwen4 trunk and PLE fixtures and runs checkpoint diagnostics"]
+fn diagnose_checkpoint_parity_qwen4() {
+    let mut opts = qwen4_options("q4_0", false);
+    opts.max_draft_tokens = N_BATCH - 2;
+    for stages in [1, 2] {
+        qwen4_parked_parity(stages, &opts);
+    }
+}
+
+const QWEN4_STAGES: u32 = 3;
+
+/// Three real stage processes on the split Qwen4 fixtures: the head loads the
+/// PLE table as a shard, the middle and the tail load only the trunk, and the
+/// tail drafts from the sidecar MTP model when `mtp` is set.
+fn start_qwen4_chain(format: &str, ttl: u32, mtp: bool, block: usize) -> Chain {
+    let fixture = |name| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
+    let (trunk, ple, sidecar) = (
+        fixture("PUBLICOMPUTE_QWEN4_TRUNK_GGUF"),
+        fixture("PUBLICOMPUTE_QWEN4_PLE_GGUF"),
+        fixture("PUBLICOMPUTE_QWEN4_MTP_GGUF"),
+    );
+    let threads = std::env::var("PUBLICOMPUTE_TEST_THREADS").unwrap_or_else(|_| "2".into());
+    let ngl = std::env::var("PUBLICOMPUTE_TEST_NGL").unwrap_or_else(|_| "0".into());
+    let addresses: Vec<_> = {
+        let listeners: Vec<_> = (0..QWEN4_STAGES).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        listeners.iter().map(|socket| socket.local_addr().unwrap().to_string()).collect()
+    };
+    let (layers, _) = engine::info_gguf(&trunk).unwrap();
+    // The first cut leaves the PLE layers in the head.
+    let cut = layers / QWEN4_STAGES;
+    assert!(cut >= 2);
+    let command = |role: &str, index: u32| {
+        let tail = index + 1 == QWEN4_STAGES;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_publicompute-stage"));
+        cmd.args([role, "--model", &trunk]);
+        if index == 0 {
+            cmd.args(["--shard", &ple]);
+        }
+        cmd.args([
+            "--layer-start",
+            &(index * cut).to_string(),
+            "--layer-end",
+            &(if tail { -1 } else { ((index + 1) * cut) as i32 }).to_string(),
+            "--slots",
+            "1",
+            "--groups",
+            "1",
+            "--ctx-per-slot",
+            &CONTEXT.to_string(),
+            "--n-batch",
+            &N_BATCH.to_string(),
+            "--threads",
+            &threads,
+            "--ngl",
+            &ngl,
+            "--timeout-s",
+            "60",
+            "--cache-type-k",
+            "q4_0",
+            "--cache-type-v",
+            "q4_0",
+            "--flash-attn",
+            "on",
+            "--park-ttl-s",
+            &ttl.to_string(),
+            "--draft-max-tokens",
+            if mtp { "1" } else { "0" },
+            "--stop-on-stdin-eof",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+        if !tail {
+            cmd.args(["--state-format", format]);
+        }
+        if index > 0 {
+            cmd.args(["--listen", &addresses[index as usize], "--index", &(index + 1).to_string()]);
+        }
+        cmd
+    };
+    let mut head = command("head", 0);
+    head.args([
+        "--service-pipe",
+        "--next",
+        &addresses[1],
+        "--listen-token",
+        &addresses[0],
+        "--block",
+        &block.to_string(),
+        "--draft-source",
+        if mtp { "mtp" } else { "ngram" },
+    ])
+    .stdout(Stdio::piped());
+    let mut head = head.spawn().unwrap();
+    let input = head.stdin.take().unwrap();
+    let output = read_frames(head.stdout.take().unwrap());
+    let mut chain = Chain {
+        children: vec![head],
+        input: Some(input),
+        pipes: Vec::new(),
+        output,
+    };
+    for index in 1..QWEN4_STAGES {
+        let mut cmd = command(if index + 1 == QWEN4_STAGES { "tail" } else { "middle" }, index);
+        if index + 1 == QWEN4_STAGES {
+            cmd.args(["--head-token", &addresses[0]]);
+            if mtp {
+                cmd.args(["--mtp-model", &sidecar]);
+            }
+        } else {
+            cmd.args(["--next", &addresses[index as usize + 1]]);
+        }
+        let mut child = cmd.spawn().unwrap();
+        chain.pipes.push(child.stdin.take().unwrap());
+        chain.children.push(child);
+    }
+    assert!(matches!(chain.recv(), pb::from_head::Body::Ready(_)));
+    chain
+}
+
+impl Chain {
+    /// Closes every stdin, the way the agent releases a chain, and requires a clean exit.
+    fn finish(mut self) {
+        drop(self.input.take());
+        self.pipes.clear();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        for child in &mut self.children {
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(std::time::Instant::now() < deadline, "a stage did not exit after stdin closed");
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert!(status.success(), "stage exited with {status}");
+        }
+        self.children.clear();
+    }
+}
+
+/// Runs the two turns of one conversation and returns both replies.
+fn two_turns(chain: &mut Chain, question: &pb::Message, answer: &pb::Message, follow_up: &pb::Message) -> (Reply, Reply) {
+    let first = chain.chat(1, 1, vec![question.clone()]);
+    let second = chain.chat(2, 1, vec![question.clone(), answer.clone(), follow_up.clone()]);
+    (first, second)
+}
+
+fn qwen4_process_chain(format: &str) {
+    let _serial = NATIVE_CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = Engine::load(&qwen4_options("q4_0", true)).unwrap();
+    // The retained checkpoint must fall inside an indexer pool.
+    let (question, position) = (0..4).find_map(|padding| {
+        let question = message("user", &format!("First color?{}", "!".repeat(padding)));
+        let (prompt, _, _) = engine.prepara_conversazione(&[&question]).unwrap();
+        let position = engine.user_checkpoint(&[&question], &prompt).unwrap() as usize;
+        (position % 4 != 0).then_some((question, position))
+    }).expect("checkpoint must be inside an indexer pool");
+    assert!(position > 16 && position < N_BATCH as usize);
+    drop(engine);
+    let answer = message("assistant", "Check the list.</think> The first color is red.");
+    let follow_up = message("user", "And the last one?");
+    // On CPU fp32 keeps the rows exact, so a cold chain must match bit for bit. On GPU a cold
+    // prefill and a resumed one use batches of other shapes, and so do the verify batches without
+    // MTP: same tokens, log probabilities within rounding. Across three processes on GPU those
+    // rounding differences grow past what a single process shows.
+    let gpu = std::env::var("PUBLICOMPUTE_TEST_NGL").is_ok_and(|v| v != "0");
+    let exact = format == "fp32" && !gpu;
+    let tolerance = if gpu { 1e-3 } else { 1e-4 };
+
+    let mut warm = start_qwen4_chain(format, 900, true, position);
+    let (warm_first, warm_second) = two_turns(&mut warm, &question, &answer, &follow_up);
+    assert_eq!(warm_first.cached, 0);
+    assert!(warm_first.slot_report.as_ref().expect("head should report a retained slot").parked);
+    assert!(warm_second.cached > 0, "the second turn did not use the parked state");
+    warm.finish();
+
+    let mut cold = start_qwen4_chain(format, 0, true, position);
+    let (cold_first, cold_second) = two_turns(&mut cold, &question, &answer, &follow_up);
+    assert_eq!(cold_second.cached, 0);
+    cold.finish();
+
+    let mut plain = start_qwen4_chain(format, 900, false, position);
+    let (plain_first, plain_second) = two_turns(&mut plain, &question, &answer, &follow_up);
+    assert!(plain_second.cached > 0);
+    plain.finish();
+
+    for (label, mtp, cold_ttl, first, identical) in [
+        ("cold", true, 0, (&cold_first, &cold_second), exact),
+        ("without MTP", false, 900, (&plain_first, &plain_second), false),
+    ] {
+        let ctx = ComparisonContext {
+            stages: QWEN4_STAGES,
+            cache: "q4_0",
+            mtp,
+            block: position,
+            cold_ttl,
+            label,
+            boundary: position,
+            think_tags: true,
+            first: &warm_first,
+        };
+        compare(&ctx, &warm_first, first.0, identical, tolerance);
+        compare(&ctx, &warm_second, first.1, identical, tolerance);
+    }
+}
+
+#[test]
+#[cfg_attr(not(qwen4_sidecar_fixture), ignore = "requires Qwen4 trunk, PLE and MTP fixtures")]
+fn qwen4_sidecar_process_chain_fp32() {
+    qwen4_process_chain("fp32");
+}
+
+#[test]
+#[cfg_attr(not(qwen4_sidecar_fixture), ignore = "requires Qwen4 trunk, PLE and MTP fixtures")]
+fn qwen4_sidecar_process_chain_int8_stream() {
+    qwen4_process_chain("int8-stream");
+}

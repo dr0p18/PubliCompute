@@ -38,7 +38,7 @@ rough edges, and tell us about them in [GitHub issues](https://github.com/dr0p18
 - **NVIDIA driver 535 or newer** (570 or newer for RTX 50 cards) and a **CPU with AVX2**. The
   installer checks both before downloading anything.
 - **A decent internet connection**: about 100 Mbit/s up and down, and under
-  25 ms to the other nodes. Chains are generally built inside one region to
+  60 ms to the other nodes. Chains are generally built inside one region to
   keep latency down.
 
 ## Start here

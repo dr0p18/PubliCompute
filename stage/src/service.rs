@@ -344,6 +344,51 @@ pub(crate) fn template_uses_think_tags(template: &str) -> bool {
 }
 
 #[cfg(any(feature = "llama", test))]
+pub(crate) fn is_qwen4_template(template: &str) -> bool {
+    template.contains("Reasoning effort is set to ") && template_uses_think_tags(template)
+}
+
+#[cfg(any(feature = "llama", test))]
+pub(crate) fn qwen4_conversation<'a>(
+    messages: impl IntoIterator<Item = &'a pb::Message>,
+    add_assistant: bool,
+) -> Result<String, String> {
+    const ASSISTANT: &str = "<|im_start|>assistant\n<think>";
+    let mut prompt = String::from("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n");
+    for message in messages {
+        let text = message.text.as_str();
+        match message.role.as_str() {
+            "system" | "user" | "developer" => {
+                let role = if message.role == "developer" { "system" } else { &message.role };
+                prompt.push_str("<|im_start|>");
+                prompt.push_str(role);
+                prompt.push('\n');
+                prompt.push_str(text);
+            }
+            "assistant" => {
+                prompt.push_str(ASSISTANT);
+                if let Some(body) = text.trim_start().strip_prefix("<think>") {
+                    // Whitespace in a generated reply already belongs to the cached prefix.
+                    prompt.push_str(body);
+                    if !body.contains("</think>") {
+                        prompt.push_str("</think>");
+                    }
+                } else {
+                    prompt.push_str("</think>");
+                    prompt.push_str(text.trim());
+                }
+            }
+            role => return Err(format!("unknown role {role:?} (expected system, developer, user or assistant)")),
+        }
+        prompt.push_str("<|im_end|>\n");
+    }
+    if add_assistant {
+        prompt.push_str(ASSISTANT);
+    }
+    Ok(prompt)
+}
+
+#[cfg(any(feature = "llama", test))]
 pub(crate) fn strip_assistant_reasoning(messages: &mut [pb::Message], uses_think_tags: bool) {
     if uses_think_tags {
         for message in messages.iter_mut().filter(|m| m.role == "assistant") {
@@ -417,7 +462,7 @@ pub fn fit_context<'a, T>(
     }
     drop(full);
 
-    let system = |message: &pb::Message| message.role == "system";
+    let system = |message: &pb::Message| matches!(message.role.as_str(), "system" | "developer");
     let mut cuts = vec![0];
     if let Some(first) = messages.iter().position(|message| !system(message)) {
         cuts.extend((first + 1..last_index).filter(|&index| !system(&messages[index]) && messages[index].role != "assistant"));
@@ -505,6 +550,42 @@ mod test {
             assert_eq!(history[0].text, literal);
             assert_eq!(history[1].text, expected, "{template:?}");
         }
+    }
+
+    #[test]
+    fn qwen4_matches_the_jinja_defaults() {
+        const EXPECTED: &str = concat!(
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
+            "<|im_start|>system\nBe brief.<|im_end|>\n",
+            "<|im_start|>user\n  First?  <|im_end|>\n",
+            "<|im_start|>assistant\n<think>check first</think>One.<|im_end|>\n",
+            "<|im_start|>user\nSecond?<|im_end|>\n",
+            "<|im_start|>assistant\n<think></think>Two. The closing tag is </think>.<|im_end|>\n",
+            "<|im_start|>user\nThird?<|im_end|>\n",
+        );
+        let history = [
+            m("developer", "Be brief."),
+            m("user", "  First?  "),
+            m("assistant", "<think>check first</think>One."),
+            m("user", "Second?"),
+            m("assistant", " Two. The closing tag is </think>. "),
+            m("user", "Third?"),
+        ];
+        assert_eq!(qwen4_conversation(&history, false).unwrap(), EXPECTED);
+        assert_eq!(qwen4_conversation(&history, true).unwrap(), format!("{EXPECTED}<|im_start|>assistant\n<think>"));
+        assert!(qwen4_conversation(&[m("tool", "result")], false).is_err());
+        assert!(is_qwen4_template("Reasoning effort is set to ' + effort + '.' }} {{ '<think>'"));
+        assert!(!is_qwen4_template("<|im_start|>assistant\n<think>"));
+    }
+
+    #[test]
+    fn qwen4_keeps_whitespace_in_generated_reasoning_and_answers() {
+        for reply in ["<think>\nReason.\n</think>\nAnswer. ", " \n<think>\nReason.\n</think>\nAnswer. "] {
+            let prompt = qwen4_conversation(&[m("assistant", reply)], false).unwrap();
+            assert!(prompt.ends_with("<|im_start|>assistant\n<think>\nReason.\n</think>\nAnswer. <|im_end|>\n"));
+        }
+        let prompt = qwen4_conversation(&[m("assistant", "<think>\nUnfinished ")], false).unwrap();
+        assert!(prompt.ends_with("<think>\nUnfinished </think><|im_end|>\n"));
     }
 
     #[test]
@@ -629,18 +710,18 @@ mod test {
     }
 
     #[test]
-    fn fit_context_drops_oldest_messages_and_keeps_system_message() {
-        let v = vec![m("system", "SS"), m("user", "aaaa"), m("assistant", "bbbb"), m("user", "cccc"), m("assistant", "dddd"), m("user", "ee")];
+    fn fit_context_drops_oldest_messages_and_keeps_system_and_developer() {
+        let v = vec![m("system", "S"), m("developer", "D"), m("user", "aaaa"), m("assistant", "bbbb"), m("user", "cccc"), m("assistant", "dddd"), m("user", "ee")];
         let (r, tolti) = fit_context(&v, 100, prepare).unwrap();
-        assert_eq!((r.len(), tolti), (6, 0));
+        assert_eq!((r.len(), tolti), (7, 0));
         let (r, tolti) = fit_context(&v, 12, prepare).unwrap();
         assert_eq!(tolti, 2);
-        assert_eq!(r, ["SS", "cccc", "dddd", "ee"]);
+        assert_eq!(r, ["S", "D", "cccc", "dddd", "ee"]);
         let (r, tolti) = fit_context(&v, 4, prepare).unwrap();
-        assert_eq!(r, ["SS", "ee"]);
+        assert_eq!(r, ["S", "D", "ee"]);
         assert_eq!(tolti, 4);
         let (r, tolti) = fit_context(&v, 3, prepare).unwrap();
-        assert_eq!((r.len(), tolti, r[0].as_str()), (1, 5, "ee"));
+        assert_eq!((r.len(), tolti, r[0].as_str()), (1, 6, "ee"));
         assert!(fit_context(&v, 1, prepare).is_err());
     }
 

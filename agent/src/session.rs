@@ -42,6 +42,7 @@ use crate::{
     framed::{self, FrameReader},
     gpu::Telemetria,
     logic,
+    models::ModelPaths,
     network,
     transport,
 };
@@ -68,8 +69,8 @@ pub struct NodeConfig {
     pub contribution: Arc<Contribution>,
     /// Latest sampled GPU telemetry, retained across reconnects.
     pub gpu: Arc<Telemetria>,
-    /// Weights path used to report actual bytes. Without a path, the reported size is zero.
-    pub model_path: Option<std::path::PathBuf>,
+    /// Weight files used to report actual bytes.
+    pub model_paths: Option<ModelPaths>,
     /// First shutdown signal requests an acknowledged departure. A closed sender
     /// leaves the request pending. A second signal uses the immediate shutdown path.
     pub output: watch::Receiver<bool>,
@@ -125,11 +126,6 @@ fn departure_notice(role: Option<crate::stages::Role>, has_chain: bool, active_a
     }
 }
 
-/// Return the file size in bytes, or zero when it cannot be measured.
-fn dimensione_modello(path: &Option<std::path::PathBuf>) -> u64 {
-    path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0)
-}
-
 /// Build the weights inventory with the measured file size and slot count.
 fn inventory(cfg: &NodeConfig, engine: &Engine) -> ModelInventory {
     let mut models = Vec::new();
@@ -138,7 +134,7 @@ fn inventory(cfg: &NodeConfig, engine: &Engine) -> ModelInventory {
             model: Some(cfg.model.clone()),
             status: ModelStatus::Ready as i32,
             loaded: !matches!(engine, Engine::Stages(_)) && single_loaded(cfg),
-            size_bytes: dimensione_modello(&cfg.model_path),
+            size_bytes: cfg.model_paths.as_ref().map_or(0, ModelPaths::size_bytes),
             slots: capacita(cfg, engine) as u32,
             downloaded_bytes: 0,
         });
@@ -1676,7 +1672,7 @@ mod tests {
             progress,
         );
         sup.start().await.unwrap();
-        let cfg = NodeConfig { model: ModelRef::default(), costs: None, hardware: Default::default(), sup, stages: None, stage_engine: None, region: String::new(), nat_class: String::new(), iroh_node_id: String::new(), slots: 1, contribution: contributo_prova("nodo"), gpu: Default::default(), model_path: None, output: watch::channel(false).1, live: crate::control::Live::new(), model_store: None };
+        let cfg = NodeConfig { model: ModelRef::default(), costs: None, hardware: Default::default(), sup, stages: None, stage_engine: None, region: String::new(), nat_class: String::new(), iroh_node_id: String::new(), slots: 1, contribution: contributo_prova("nodo"), gpu: Default::default(), model_paths: None, output: watch::channel(false).1, live: crate::control::Live::new(), model_store: None };
         (f, cfg)
     }
 
@@ -1927,7 +1923,7 @@ mod tests {
         );
         sup.start().await.unwrap();
         let model = ModelRef { model_id: "m".into(), quantization: "q".into(), weights_sha256: vec![7; 32] };
-        (NodeConfig { model, costs: None, hardware: Default::default(), sup, stages: Some(stages.clone()), stage_engine: None, region: String::new(), nat_class: String::new(), iroh_node_id: String::new(), slots: 1, contribution: contributo_prova(name), gpu: Default::default(), model_path: None, output: watch::channel(false).1, live: crate::control::Live::new(), model_store: None }, engine, stages)
+        (NodeConfig { model, costs: None, hardware: Default::default(), sup, stages: Some(stages.clone()), stage_engine: None, region: String::new(), nat_class: String::new(), iroh_node_id: String::new(), slots: 1, contribution: contributo_prova(name), gpu: Default::default(), model_paths: None, output: watch::channel(false).1, live: crate::control::Live::new(), model_store: None }, engine, stages)
     }
 
     fn offerta_chat(cfg: &NodeConfig, request_id: &str, text: &str, max_tokens: u32) -> WorkOffer {
@@ -2678,7 +2674,7 @@ mod tests {
     async fn dual_node(name: &str, stage_env: &[(&str, &str)], llama_args: &[&str]) -> (NodeConfig, std::path::PathBuf, u16) {
         let dir = tempdir(name);
         let config = cfg_test(&dir);
-        let model_path = config.model_path.clone();
+        let model_path = config.model.model.clone();
         let stages = Stages::new(StagesConfig {
             env: stage_env.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(),
             ..config
@@ -2728,7 +2724,7 @@ mod tests {
         (NodeConfig {
             model, hardware, costs: None, sup, stages: Some(stages), stage_engine: Some(stage_engine), slots: 2,
             region: "EU".into(), nat_class: String::new(), iroh_node_id: String::new(),
-            contribution: contributo_prova(name), gpu, model_path: Some(model_path), output: watch::channel(false).1,
+            contribution: contributo_prova(name), gpu, model_paths: Some(ModelPaths::single(model_path)), output: watch::channel(false).1,
             live: crate::control::Live::new(),
             model_store: None,
         }, dir, port)
@@ -2947,7 +2943,7 @@ mod tests {
     async fn dual_mode_does_not_use_another_server_on_the_llama_port() {
         let (cfg, _, port) = dual_node("dual-busy-port", &[], &[]).await;
         let sup = cfg.sup.clone();
-        let same_model = cfg.model_path.as_ref().unwrap().to_str().unwrap().to_owned();
+        let same_model = cfg.model_paths.as_ref().unwrap().model.to_str().unwrap().to_owned();
         let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 100)).await;
         peer.manda(coordinator_message::Body::StageAssign(assignment("ad", 1, 1, 2, 0))).await;
         peer.stage(State::Ready).await;
@@ -3002,10 +2998,10 @@ mod tests {
     #[tokio::test]
     async fn hello_has_no_ready_weights_during_the_first_download() {
         use crate::contribution::PreferenceMode;
-        use crate::models::{find, tests::fixture_store};
+        use crate::models::{find, tests::{fixture_store, partial_weights}};
         let (_f, mut cfg) = nodo_con_modello("hello-without-weights").await;
         cfg.model = ModelRef::default();
-        cfg.model_path = None;
+        cfg.model_paths = None;
         cfg.contribution.imposta(PreferenceMode::Free, None).unwrap();
         let (peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
         assert!(peer.hello.models.as_ref().unwrap().models.is_empty());
@@ -3015,10 +3011,10 @@ mod tests {
 
         let (_f, mut cfg) = nodo_con_modello("hello-first-download").await;
         cfg.model = ModelRef::default();
-        cfg.model_path = None;
+        cfg.model_paths = None;
         let store = fixture_store("hello-first-download");
-        let download = find("qwen3.6-35b-a3b", None).unwrap();
-        std::fs::File::create(store.partial(download)).unwrap().set_len(download.bytes - 1).unwrap();
+        let download = find("qwen4-35b-a3b", None).unwrap();
+        partial_weights(&store, download, 1);
         let (sent, ready) = oneshot::channel();
         cfg.live.changes.request(&cfg.live, &store, download, Some(ready)).unwrap();
         let live = cfg.live.clone();
@@ -3037,11 +3033,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn hello_only_advertises_the_active_model_as_ready() {
-        use crate::models::{find, tests::fixture_store};
+        use crate::models::{find, tests::{fixture_store, partial_weights}};
         let (_f, cfg) = nodo_con_modello("hello-download").await;
         let store = fixture_store("hello-download");
-        let download = find("qwen3.6-35b-a3b", None).unwrap();
-        std::fs::File::create(store.partial(download)).unwrap().set_len(download.bytes - 1).unwrap();
+        let download = find("qwen4-35b-a3b", None).unwrap();
+        partial_weights(&store, download, 1);
         let (sent, ready) = oneshot::channel();
         cfg.live.changes.request(&cfg.live, &store, download, Some(ready)).unwrap();
         let active = cfg.model.clone();
@@ -3066,7 +3062,7 @@ mod tests {
         let name = if force { "switch-deadline" } else { "switch-drain" };
         let (_f, mut cfg) = nodo_con_modello(name).await;
         let store = fixture_store(name);
-        let model = find("qwen3.6-35b-a3b", None).unwrap();
+        let model = find("qwen4-35b-a3b", None).unwrap();
         cached_weights(&store, model);
         let mut new = offerta_chat(&cfg, "r2", "second chat", 4);
         new.lease.as_mut().unwrap().lease_id = "L-next".into();
@@ -3114,7 +3110,7 @@ mod tests {
         use crate::models::{find, tests::{cached_weights, fixture_store}};
         let (cfg, _, _) = nodo_testa("chain-model-switch", vec![]).await;
         let store = fixture_store("chain-model-switch-weights");
-        let model = find("qwen3.6-35b-a3b", None).unwrap();
+        let model = find("qwen4-35b-a3b", None).unwrap();
         cached_weights(&store, model);
         let live = cfg.live.clone();
         let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
@@ -3140,7 +3136,7 @@ mod tests {
         let (cfg, _, _) = dual_node("chain-switch-terminal", &[], &[]).await;
         let supervisor = cfg.sup.clone();
         let store = fixture_store("chain-switch-terminal-weights");
-        let model = find("qwen3.6-35b-a3b", None).unwrap();
+        let model = find("qwen4-35b-a3b", None).unwrap();
         cached_weights(&store, model);
         let live = cfg.live.clone();
         let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
@@ -3169,7 +3165,7 @@ mod tests {
         let (_fake, cfg) = nodo_con_modello("switch-backpressure").await;
         let first = offerta_chat(&cfg, "r1", "first chat", 4);
         let store = fixture_store("switch-backpressure");
-        let model = find("qwen3.6-35b-a3b", None).unwrap();
+        let model = find("qwen4-35b-a3b", None).unwrap();
         cached_weights(&store, model);
         let live = cfg.live.clone();
         let (mut peer, _) = Finta::start_with_window(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000), Some(1024)).await;
@@ -3207,7 +3203,7 @@ mod tests {
         use publicompute_proto::common::{Error, ErrorCode};
 
         let (_f, cfg) = nodo_con_modello("reject-release").await;
-        let message = "the coordinator requires agent version 0.1.7";
+        let message = "the coordinator requires agent version 0.2.0";
         let error = Error { code: ErrorCode::AgentTooOld as i32, message: message.into(), ..Default::default() };
         let (fin, _) = Finta::start_reply(cfg, coordinator_message::Body::Error(error), None).await;
         assert!(matches!(fin.done().await, SessionEnd::IncompatibleRelease(error) if error.0 == message));
@@ -3373,7 +3369,7 @@ mod tests {
         let (_f, mut cfg) = nodo_con_modello("inv").await;
         let file = std::env::temp_dir().join(format!("publicompute-inv-{}-{}.gguf", std::process::id(), rand::random::<u32>()));
         std::fs::write(&file, vec![0u8; 12_345]).unwrap();
-        cfg.model_path = Some(file.clone());
+        cfg.model_paths = Some(ModelPaths::single(file.clone()));
         assert_eq!(inventory(&cfg, &cfg.sup.engine).models[0].size_bytes, 12_345);
         let (mut fin, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 100)).await;
         let m = &fin.hello.models.as_ref().unwrap().models[0];

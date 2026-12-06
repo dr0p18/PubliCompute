@@ -1,8 +1,8 @@
 //! Set PUBLICOMPUTE_MINI_GGUF to the mini Qwen hybrid model for f16 cache tests.
 //! Set PUBLICOMPUTE_QUANT_KV_GGUF to a model with separate K and V caches and
 //! key and value head dimensions divisible by 32 for q8_0 and q4_0 caches.
-//! PUBLICOMPUTE_TEST_NGL defaults to 0 because the mini Qwen model can crash
-//! in the CUDA gated delta net kernel when layers are offloaded.
+//! PUBLICOMPUTE_QWEN4_GGUF adds coverage of the indexer key cache.
+//! PUBLICOMPUTE_TEST_NGL defaults to 0.
 #![cfg(feature = "llama")]
 
 use publicompute_llama_sys as sys;
@@ -25,12 +25,20 @@ fn gpu_layers() -> i32 {
 }
 
 fn check_context_logs(model: &Path, key_type: &str, value_type: &str, flash_attn: &str) {
+    check_context_and_indexer_logs(model, key_type, value_type, flash_attn, false);
+}
+
+fn check_context_and_indexer_logs(model: &Path, key_type: &str, value_type: &str, flash_attn: &str, indexer: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let prompt = tmp.path().join("prompts.txt");
     std::fs::write(&prompt, "Hello\nGood morning\n").unwrap();
     let threads = std::env::var("PUBLICOMPUTE_TEST_THREADS").unwrap_or_else(|_| "2".into());
-    let output = Command::new(env!("CARGO_BIN_EXE_publicompute-stage"))
-        .args(["reference", "--model"])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_publicompute-stage"));
+    command.arg("reference");
+    if indexer {
+        command.arg("--log-llama");
+    }
+    let output = command.arg("--model")
         .arg(model)
         .arg("--prompt")
         .arg(prompt)
@@ -64,6 +72,16 @@ fn check_context_logs(model: &Path, key_type: &str, value_type: &str, flash_attn
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
 
+    if indexer {
+        let caches: Vec<_> = stderr.split("creating indexer KV cache").skip(1).collect();
+        assert_eq!(caches.len(), 2, "{stderr}");
+        for cache in caches {
+            let allocation = cache.lines().find(|line| line.contains(" cells,") && line.contains(" K ("))
+                .expect("indexer cache allocation must report its key type");
+            assert!(allocation.contains(&format!("K ({key_type})")), "{allocation}");
+        }
+    }
+
     for group in 0..2 {
         let prefix = format!("[engine] group {group} main context: slots=1 ");
         let line = stderr
@@ -92,6 +110,17 @@ fn check_context_logs(model: &Path, key_type: &str, value_type: &str, flash_attn
             explicit => assert_eq!(effective, Some(explicit), "{line}"),
         }
     }
+}
+
+#[test]
+#[cfg_attr(not(qwen4_fixture), ignore = "requires PUBLICOMPUTE_QWEN4_GGUF")]
+fn qwen4_attention_and_indexer_cache_types() {
+    let model = model("PUBLICOMPUTE_QWEN4_GGUF").unwrap();
+    for cache in ["f16", "q8_0", "q4_0"] {
+        check_context_and_indexer_logs(&model, cache, cache, "on", true);
+    }
+    check_context_and_indexer_logs(&model, "q8_0", "f16", "off", true);
+    check_context_and_indexer_logs(&model, "q8_0", "q4_0", "on", true);
 }
 
 #[test]

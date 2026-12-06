@@ -21,7 +21,7 @@ use tokio::{
 use crate::{
     contribution::Contribution,
     control::Live,
-    models::{self, Model, Store},
+    models::{self, Model, ModelFile, Store},
 };
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
@@ -155,7 +155,7 @@ impl Changes {
                 _ => "switching",
             },
             bytes: c.bytes,
-            total_bytes: c.model.bytes,
+            total_bytes: c.model.total_bytes(),
             error: c.error.clone(),
         })
     }
@@ -171,7 +171,7 @@ impl Changes {
         Some(InstalledModel {
             model: Some(change.model.reference()),
             status: status as i32,
-            size_bytes: change.model.bytes,
+            size_bytes: change.model.total_bytes(),
             downloaded_bytes: change.bytes,
             ..Default::default()
         })
@@ -225,7 +225,7 @@ impl Changes {
     }
 
     fn begin(&self, live: &Live, store: &Store, model: &'static Model) -> Result<(u64, bool, u64)> {
-        let mut missing = model.bytes;
+        let mut missing = model.total_bytes();
         let plan = (|| -> Result<bool> {
             let Some(bytes) = store.download_size(model)? else {
                 missing = 0;
@@ -239,7 +239,7 @@ impl Changes {
         let change = Change {
             ticket,
             model,
-            bytes: model.bytes - missing,
+            bytes: model.total_bytes() - missing,
             phase: if plan.is_err() {
                 Phase::Failed
             } else if missing == 0 {
@@ -344,7 +344,7 @@ async fn prepare(
     };
     let changed = match result {
         Ok(()) => live.changes.update(ticket, |c| {
-            c.bytes = model.bytes;
+            c.bytes = model.total_bytes();
             c.error = None;
             c.phase = Phase::Switching(Instant::now() + DRAIN_TIMEOUT);
             true
@@ -363,28 +363,58 @@ async fn fetch_weights(
     model: &'static Model,
     client: &impl Fn() -> Result<reqwest::Client>,
 ) -> Result<()> {
-    if store.download_candidate(model)? {
+    // Files that already verify stay as they are; the others are downloaded to their partials.
+    let pending = {
         let (live, store) = (live.clone(), store.clone());
-        let result = tokio::task::spawn_blocking(move || store.verify(model, || live.changes.current(ticket))).await?;
-        if result.is_ok() {
-            return Ok(());
-        }
+        tokio::task::spawn_blocking(move || {
+            let current = || live.changes.current(ticket);
+            let pending: Vec<&'static ModelFile> =
+                model.files.iter().filter(|file| store.verify_file(file, &current).is_err()).collect();
+            ensure!(current(), "model request replaced");
+            Ok::<_, anyhow::Error>(pending)
+        })
+        .await??
+    };
+    if pending.is_empty() {
+        return Ok(());
     }
+    let mut missing = 0;
+    for file in &pending {
+        missing += store.missing_bytes(file)?;
+    }
+    store.space(missing)?;
+    let mut done = model.total_bytes() - pending.iter().map(|file| file.bytes).sum::<u64>();
+    for file in &pending {
+        fetch_file(live, store, ticket, file, done, client).await?;
+        done += file.bytes;
+    }
+    // Every file is verified: install them together, so an interruption leaves no half-installed set.
+    let (live, store) = (live.clone(), store.clone());
+    tokio::task::spawn_blocking(move || store.promote_checked(&pending, || live.changes.current(ticket))).await?
+}
+
+async fn fetch_file(
+    live: &Arc<Live>,
+    store: &Arc<Store>,
+    ticket: u64,
+    file: &'static ModelFile,
+    done: u64,
+    client: &impl Fn() -> Result<reqwest::Client>,
+) -> Result<()> {
     let mut state = live.changes.subscribe();
     let replaced = state.wait_for(|s| s.as_ref().is_none_or(|c| c.ticket != ticket));
     tokio::pin!(replaced);
     ensure!(live.changes.current(ticket), "model request replaced");
-    let mut part = tokio::fs::File::from_std(models::open_file(&store.partial(model), true)?);
+    let mut part = tokio::fs::File::from_std(models::open_file(&store.file_partial(file), true)?);
     let mut offset = part.metadata().await?.len();
-    if offset > model.bytes {
+    if offset > file.bytes {
         part.set_len(0).await?;
         offset = 0;
     }
-    if offset < model.bytes {
-        store.space(model.bytes - offset)?;
-        report(live, ticket, Phase::Downloading, offset);
+    if offset < file.bytes {
+        report(live, ticket, Phase::Downloading, done + offset);
         let client = client()?;
-        let url = reqwest::Url::parse(&model.url)?;
+        let url = reqwest::Url::parse(&file.url)?;
         ensure!(models::allowed_url(&url), "model URL not allowed");
         let mut request = client.get(url).header(header::ACCEPT_ENCODING, "identity");
         if offset > 0 {
@@ -399,13 +429,13 @@ async fn fetch_weights(
                     .map_err(|err| request_error(err, "request model weights"))?
             }
         };
-        let start = response_start(response.status(), response.headers(), offset, model.bytes)?;
+        let start = response_start(response.status(), response.headers(), offset, file.bytes)?;
         if start == 0 && offset > 0 {
             // A server can ignore Range. The old prefix is no longer part of this response.
             part.set_len(0).await?;
-            store.space(model.bytes)?;
+            store.space(file.bytes)?;
             offset = 0;
-            report(live, ticket, Phase::Downloading, offset);
+            report(live, ticket, Phase::Downloading, done);
         }
         part.seek(SeekFrom::Start(start)).await?;
         let stalled = tokio::time::sleep(DOWNLOAD_STALL_TIMEOUT);
@@ -425,23 +455,23 @@ async fn fetch_weights(
                 continue;
             }
             let next = offset.saturating_add(chunk.len() as u64);
-            ensure!(next <= model.bytes, "model response exceeds the expected size");
+            ensure!(next <= file.bytes, "model response exceeds the expected size");
             part.write_all(&chunk).await.context("write model partial")?;
             // Complete the write before exposing its size or handing the file to another worker.
             part.flush().await?;
             offset = next;
-            report(live, ticket, Phase::Downloading, offset);
+            report(live, ticket, Phase::Downloading, done + offset);
             stalled.as_mut().reset(Instant::now() + DOWNLOAD_STALL_TIMEOUT);
         }
     }
-    if offset != model.bytes {
-        return Err(anyhow::anyhow!("incomplete model download ({offset}/{} bytes)", model.bytes).context(RetryDownload));
+    if offset != file.bytes {
+        return Err(anyhow::anyhow!("incomplete model download ({offset}/{} bytes)", file.bytes).context(RetryDownload));
     }
     part.sync_all().await?;
     drop(part);
-    report(live, ticket, Phase::Verifying, offset);
+    report(live, ticket, Phase::Verifying, done + offset);
     let (live, store) = (live.clone(), store.clone());
-    tokio::task::spawn_blocking(move || store.promote(model, || live.changes.current(ticket))).await?
+    tokio::task::spawn_blocking(move || store.check_partial(file, || live.changes.current(ticket))).await?
 }
 
 fn request_error(err: reqwest::Error, action: &'static str) -> anyhow::Error {
@@ -461,7 +491,7 @@ fn request_error(err: reqwest::Error, action: &'static str) -> anyhow::Error {
 fn report(live: &Live, ticket: u64, phase: Phase, bytes: u64) {
     // Wake the network and status followers at coarse intervals during a fast transfer.
     let changed = live.changes.update(ticket, |c| {
-        let changed = c.error.take().is_some() || c.phase != phase || c.bytes >> 24 != bytes >> 24 || bytes == c.model.bytes;
+        let changed = c.error.take().is_some() || c.phase != phase || c.bytes >> 24 != bytes >> 24 || bytes == c.model.total_bytes();
         c.bytes = bytes;
         c.phase = phase;
         changed
@@ -520,6 +550,15 @@ mod tests {
         replies: &[&'static str],
         stall_first: bool,
     ) -> (reqwest::Client, String, watch::Receiver<String>, JoinHandle<()>) {
+        let (client, base, received, _, task) = https_server(replies, stall_first).await;
+        (client, format!("{base}/weights"), received, task)
+    }
+
+    // Serves one reply per connection, in order, and logs every request head.
+    async fn https_server(
+        replies: &[&'static str],
+        stall_first: bool,
+    ) -> (reqwest::Client, String, watch::Receiver<String>, Arc<std::sync::Mutex<Vec<String>>>, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["huggingface.co".into()]).unwrap();
@@ -540,6 +579,8 @@ mod tests {
             .unwrap();
         let (headers, received) = watch::channel(String::new());
         let replies = replies.to_vec();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = log.clone();
         let task = tokio::spawn(async move {
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
             for (index, reply) in replies.into_iter().enumerate() {
@@ -552,6 +593,7 @@ mod tests {
                         break;
                     }
                 }
+                log.lock().unwrap().push(request.to_ascii_lowercase());
                 headers.send_replace(request);
                 stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
                 stream.get_mut().flush().await.unwrap();
@@ -566,8 +608,9 @@ mod tests {
         });
         (
             client,
-            format!("https://huggingface.co:{}/weights", addr.port()),
+            format!("https://huggingface.co:{}", addr.port()),
             received,
+            requests,
             task,
         )
     }
@@ -579,10 +622,10 @@ mod tests {
     ) -> (Arc<Live>, Arc<Store>, &'static Model, String) {
         let (client, url, received, server) = https_fixture(&[response], false).await;
         let mut model = fixture_model(name, WEIGHTS);
-        model.url = url;
+        model.files[0].url = url;
         let model = Box::leak(Box::new(model));
         let store = fixture_store(name);
-        fs::write(store.partial(model), prefix).unwrap();
+        fs::write(store.file_partial(model.primary_file()), prefix).unwrap();
         let live = Live::new();
         let (ticket, _, _) = live.changes.begin(&live, &store, model).unwrap();
         timeout(
@@ -602,8 +645,8 @@ mod tests {
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5\r\nConnection: close\r\n\r\ndefgh").await;
         assert!(request.contains("range: bytes=3-\r\n"));
         assert!(live.changes.switching().is_some());
-        assert_eq!(fs::read(store.path(model)).unwrap(), WEIGHTS);
-        assert!(!store.partial(model).exists());
+        assert_eq!(fs::read(store.file_path(model.primary_file())).unwrap(), WEIGHTS);
+        assert!(!store.file_partial(model.primary_file()).exists());
     }
 
     #[tokio::test]
@@ -613,7 +656,7 @@ mod tests {
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5\r\nConnection: close\r\n\r\ndefgh",
         ], false).await;
         let mut model = fixture_model("retry", WEIGHTS);
-        model.url = url;
+        model.files[0].url = url;
         let model = Box::leak(Box::new(model));
         let store = fixture_store("https-retry");
         let live = Live::new();
@@ -626,15 +669,15 @@ mod tests {
         let status = live.changes.view().unwrap();
         assert_eq!(status.state, "downloading");
         assert!(status.error.unwrap().contains("retrying in 10 s"));
-        assert_eq!(fs::read(store.partial(model)).unwrap(), b"abc");
+        assert_eq!(fs::read(store.file_partial(model.primary_file())).unwrap(), b"abc");
 
         timeout(Duration::from_secs(15), worker).await.unwrap().unwrap();
         server.await.unwrap();
         assert!(received.borrow().to_ascii_lowercase().contains("range: bytes=3-\r\n"));
         assert!(live.changes.switching().is_some());
         assert!(live.changes.view().unwrap().error.is_none());
-        assert_eq!(fs::read(store.path(model)).unwrap(), WEIGHTS);
-        assert!(!store.partial(model).exists());
+        assert_eq!(fs::read(store.file_path(model.primary_file())).unwrap(), WEIGHTS);
+        assert!(!store.file_partial(model.primary_file()).exists());
     }
 
     #[tokio::test]
@@ -644,7 +687,7 @@ mod tests {
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-7/8\r\nContent-Length: 5\r\nConnection: close\r\n\r\ndefgh",
         ], true).await;
         let mut model = fixture_model("stall", WEIGHTS);
-        model.url = url;
+        model.files[0].url = url;
         let model = Box::leak(Box::new(model));
         let store = fixture_store("https-stall");
         let live = Live::new();
@@ -667,7 +710,7 @@ mod tests {
         let error = status.error.unwrap();
         assert!(error.contains("retrying in 10 s"));
         assert!(error.contains("no model weight bytes received for 60 s"));
-        assert_eq!(fs::read(store.partial(model)).unwrap(), b"abc");
+        assert_eq!(fs::read(store.file_partial(model.primary_file())).unwrap(), b"abc");
 
         tokio::time::advance(Duration::from_secs(RETRY_SECONDS[0])).await;
         tokio::time::resume();
@@ -675,8 +718,8 @@ mod tests {
         server.await.unwrap();
         assert!(received.borrow().to_ascii_lowercase().contains("range: bytes=3-\r\n"));
         assert!(live.changes.switching().is_some());
-        assert_eq!(fs::read(store.path(model)).unwrap(), WEIGHTS);
-        assert!(!store.partial(model).exists());
+        assert_eq!(fs::read(store.file_path(model.primary_file())).unwrap(), WEIGHTS);
+        assert!(!store.file_partial(model.primary_file()).exists());
     }
 
     #[tokio::test]
@@ -686,8 +729,8 @@ mod tests {
         let status = live.changes.view().unwrap();
         assert_eq!(status.state, "failed");
         assert!(status.error.unwrap().contains("Content-Range"));
-        assert_eq!(fs::read(store.partial(model)).unwrap(), b"abc");
-        assert!(!store.path(model).exists());
+        assert_eq!(fs::read(store.file_partial(model.primary_file())).unwrap(), b"abc");
+        assert!(!store.file_path(model.primary_file()).exists());
     }
 
     #[tokio::test]
@@ -700,7 +743,7 @@ mod tests {
         .await;
         assert!(request.contains("range: bytes=3-\r\n"));
         assert!(live.changes.switching().is_some());
-        assert_eq!(fs::read(store.path(model)).unwrap(), WEIGHTS);
+        assert_eq!(fs::read(store.file_path(model.primary_file())).unwrap(), WEIGHTS);
     }
 
     #[tokio::test]
@@ -714,8 +757,8 @@ mod tests {
         let status = live.changes.view().unwrap();
         assert_eq!(status.state, "failed");
         assert!(status.error.unwrap().contains("SHA-256 mismatch"));
-        assert!(!store.partial(model).exists());
-        assert!(!store.path(model).exists());
+        assert!(!store.file_partial(model.primary_file()).exists());
+        assert!(!store.file_path(model.primary_file()).exists());
     }
 
     #[tokio::test]
@@ -725,7 +768,7 @@ mod tests {
         let status = live.changes.view().unwrap();
         assert_eq!(status.state, "failed");
         assert!(status.error.unwrap().contains("model redirect not allowed"));
-        assert_eq!(fs::read(store.partial(model)).unwrap(), b"abc");
+        assert_eq!(fs::read(store.file_partial(model.primary_file())).unwrap(), b"abc");
     }
 
     #[test]
@@ -752,8 +795,8 @@ mod tests {
         let (live, store, model, _) = download("https-oversize", b"",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\nabcdefgh\r\n1\r\ni\r\n0\r\n\r\n").await;
         assert_eq!(live.changes.view().unwrap().state, "failed");
-        assert_eq!(fs::read(store.partial(model)).unwrap(), WEIGHTS);
-        assert!(!store.path(model).exists());
+        assert_eq!(fs::read(store.file_partial(model.primary_file())).unwrap(), WEIGHTS);
+        assert!(!store.file_path(model.primary_file()).exists());
     }
 
     #[tokio::test]
@@ -765,7 +808,7 @@ mod tests {
 
         let store = fixture_store("full-partial");
         let model = Box::leak(Box::new(fixture_model("full", WEIGHTS)));
-        fs::write(store.partial(model), WEIGHTS).unwrap();
+        fs::write(store.file_partial(model.primary_file()), WEIGHTS).unwrap();
         let live = Live::new();
         let (ticket, _, missing) = live.changes.begin(&live, &store, model).unwrap();
         assert_eq!(missing, 0);
@@ -774,7 +817,7 @@ mod tests {
         })
         .await;
         assert!(live.changes.switching().is_some());
-        assert_eq!(fs::read(store.path(model)).unwrap(), WEIGHTS);
+        assert_eq!(fs::read(store.file_path(model.primary_file())).unwrap(), WEIGHTS);
     }
 
     #[tokio::test]
@@ -789,9 +832,9 @@ mod tests {
                 false,
             ).await;
             let mut model = fixture_model(name, WEIGHTS);
-            model.url = url;
+            model.files[0].url = url;
             let model = Box::leak(Box::new(model));
-            let path = store.path(model);
+            let path = store.file_path(model.primary_file());
             let target = path.with_extension("target");
             if is_link {
                 fs::write(&target, b"original").unwrap();
@@ -802,7 +845,7 @@ mod tests {
             assert!(store.verify(model, || true).is_err());
             let live = Live::new();
             let (ticket, installed, missing) = live.changes.begin(&live, &store, model).unwrap();
-            assert_eq!((installed, missing), (false, model.bytes));
+            assert_eq!((installed, missing), (false, model.total_bytes()));
             timeout(Duration::from_secs(5), prepare(live.clone(), store.clone(), ticket, model, || Ok(client.clone()))).await.unwrap();
             assert!(live.changes.switching().is_some());
             assert!(fs::symlink_metadata(&path).unwrap().is_file());
@@ -822,7 +865,7 @@ mod tests {
         )
         .await;
         let mut first = fixture_model("first", WEIGHTS);
-        first.url = url;
+        first.files[0].url = url;
         let first = Box::leak(Box::new(first));
         let second = Box::leak(Box::new(fixture_model("second", WEIGHTS)));
         let store = fixture_store("replace-transfer");
@@ -830,23 +873,229 @@ mod tests {
         let (ticket, _, _) = live.changes.begin(&live, &store, first).unwrap();
         let old_worker = tokio::spawn(prepare(live.clone(), store.clone(), ticket, first, move || Ok(client.clone())));
         timeout(Duration::from_secs(5), async {
-            while fs::metadata(store.partial(first)).map_or(0, |m| m.len()) < 3 {
+            while fs::metadata(store.file_partial(first.primary_file())).map_or(0, |m| m.len()) < 3 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
 
-        fs::write(store.path(second), WEIGHTS).unwrap();
+        fs::write(store.file_path(second.primary_file()), WEIGHTS).unwrap();
         assert_eq!(live.changes.request(&live, &store, second, None).unwrap(), (true, 0));
         let ready = timeout(Duration::from_secs(5), live.changes.wait_switch())
             .await
             .unwrap();
         assert_eq!(ready.model.id, "second");
         old_worker.await.unwrap();
-        assert_eq!(fs::read(store.partial(first)).unwrap(), b"abc");
-        assert!(!store.path(first).exists());
+        assert_eq!(fs::read(store.file_partial(first.primary_file())).unwrap(), b"abc");
+        assert!(!store.file_path(first.primary_file()).exists());
         assert!(!live.changes.committed());
         server.abort();
+    }
+
+    const PARTS: [&[u8]; 3] = [b"trunk-bytes", b"head-shard", b"tail-mtp"];
+
+    fn reply(body: &'static str, range: Option<(usize, usize)>) -> String {
+        match range {
+            None => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()),
+            Some((start, size)) => format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                size - 1,
+                body.len()
+            ),
+        }
+    }
+
+    // Three files served at `/<prefix>0`, `/<prefix>1`, `/<prefix>2` of `base`.
+    fn three_files(name: &str, base: &str, prefix: &str) -> Model {
+        let mut model = fixture_model(&format!("{name}-0"), PARTS[0]);
+        for (i, part) in PARTS.iter().enumerate().skip(1) {
+            let mut file = fixture_model(&format!("{name}-{i}"), part).files.remove(0);
+            file.role = models::FileRole::HeadShard;
+            model.files.push(file);
+        }
+        for (i, file) in model.files.iter_mut().enumerate() {
+            file.url = format!("{base}/{prefix}{i}");
+        }
+        model
+    }
+
+    async fn run(live: &Arc<Live>, store: &Arc<Store>, model: &'static Model, client: reqwest::Client) {
+        let (ticket, _, _) = live.changes.begin(live, store, model).unwrap();
+        timeout(Duration::from_secs(5), prepare(live.clone(), store.clone(), ticket, model, move || Ok(client.clone())))
+            .await
+            .unwrap();
+    }
+
+    // The commit point: written only once every file is installed.
+    fn active_file(store: &Store) -> std::path::PathBuf {
+        store.file_path(&fixture_model("x", b"x").files[0]).parent().unwrap().parent().unwrap().join("active-model.json")
+    }
+
+    fn no_network() -> impl Fn() -> Result<reqwest::Client> {
+        || panic!("the network was contacted")
+    }
+
+    fn leak(reply: String) -> &'static str {
+        Box::leak(reply.into_boxed_str())
+    }
+
+    #[tokio::test]
+    async fn multi_file_download_resumes_the_second_file_and_keeps_the_verified_first() {
+        let second = leak(reply("shard", Some((5, 10))));
+        let third = leak(reply("tail-mtp", None));
+        let (client, base, _, requests, server) = https_server(&[second, third], false).await;
+        let model = Box::leak(Box::new(three_files("multi-resume", &base, "f")));
+        let store = fixture_store("multi-resume");
+        fs::write(store.file_path(&model.files[0]), PARTS[0]).unwrap();
+        fs::write(store.file_partial(&model.files[1]), &PARTS[1][..5]).unwrap();
+        let live = Live::new();
+        let (_, installed, missing) = live.changes.begin(&live, &store, model).unwrap();
+        assert!(!installed);
+        assert_eq!(missing, 5 + PARTS[2].len() as u64);
+        assert_eq!(live.changes.view().unwrap().bytes, (PARTS[0].len() + 5) as u64);
+        let mut seen = vec![live.changes.view().unwrap().bytes];
+        let mut state = live.changes.subscribe();
+        let watcher = tokio::spawn(async move {
+            while state.changed().await.is_ok() {
+                if let Some(c) = state.borrow_and_update().as_ref() {
+                    seen.push(c.bytes);
+                }
+            }
+            seen
+        });
+        run(&live, &store, model, client).await;
+        server.await.unwrap();
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("get /f1 ") && requests[0].contains("range: bytes=5-\r\n"));
+        assert!(requests[1].starts_with("get /f2 ") && !requests[1].contains("range:"));
+        assert!(live.changes.switching().is_some());
+        for (file, part) in model.files.iter().zip(PARTS) {
+            assert_eq!(fs::read(store.file_path(file)).unwrap(), part);
+            assert!(!store.file_partial(file).exists());
+        }
+        assert_eq!(live.changes.view().unwrap().bytes, model.total_bytes());
+        drop(live);
+        let seen = watcher.await.unwrap();
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "progress went backwards: {seen:?}");
+        // Nothing is active until the commit.
+        assert!(!active_file(&store).exists());
+        store.save_active(model, None).unwrap();
+        assert!(active_file(&store).exists());
+    }
+
+    #[tokio::test]
+    async fn corrupt_third_file_is_downloaded_again_without_losing_the_others() {
+        let first = leak(reply("trunk-bytes", None));
+        let second = leak(reply("head-shard", None));
+        let bad = leak(reply("tail-XXX", None));
+        let (client, base, _, requests, server) = https_server(&[first, second, bad], false).await;
+        let model = Box::leak(Box::new(three_files("multi-corrupt", &base, "f")));
+        let store = fixture_store("multi-corrupt");
+        let live = Live::new();
+        run(&live, &store, model, client).await;
+        server.await.unwrap();
+        let status = live.changes.view().unwrap();
+        assert_eq!(status.state, "failed");
+        assert!(status.error.unwrap().contains("SHA-256 mismatch"));
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        // Nothing was installed; the verified partials survive and the corrupt one is gone.
+        assert!(!store.installed(model).unwrap());
+        for file in &model.files {
+            assert!(!store.file_path(file).exists());
+        }
+        assert_eq!(fs::read(store.file_partial(&model.files[0])).unwrap(), PARTS[0]);
+        assert_eq!(fs::read(store.file_partial(&model.files[1])).unwrap(), PARTS[1]);
+        assert!(!store.file_partial(&model.files[2]).exists());
+        assert!(!active_file(&store).exists());
+
+        let third = leak(reply("tail-mtp", None));
+        let (client, base, _, requests, server) = https_server(&[third], false).await;
+        // Same files, the server now lives at a new port.
+        let retry = Box::leak(Box::new(three_files("multi-corrupt", &base, "g")));
+        let live = Live::new();
+        run(&live, &store, retry, client).await;
+        server.await.unwrap();
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("get /g2 "));
+        assert!(live.changes.switching().is_some());
+        assert!(store.installed(retry).unwrap());
+    }
+
+    #[tokio::test]
+    async fn space_is_checked_on_the_residual_of_all_files() {
+        let store = fixture_store("multi-space");
+        let fs_stat = rustix::fs::statvfs(store.file_path(&fixture_model("x", b"x").files[0]).parent().unwrap()).unwrap();
+        let available = fs_stat.f_bavail.saturating_mul(fs_stat.f_frsize);
+        // Each file fits alone, both together do not.
+        let size = available / 2 + 1;
+        let mut model = three_files("multi-space", "https://huggingface.co", "f");
+        model.files.truncate(2);
+        model.files.iter_mut().for_each(|f| f.bytes = size);
+        let model = Box::leak(Box::new(model));
+        let live = Live::new();
+        let err = live.changes.begin(&live, &store, model).unwrap_err();
+        assert!(err.to_string().contains("insufficient free disk space"), "{err:#}");
+        assert_eq!(live.changes.view().unwrap().state, "failed");
+        let ticket = live.changes.state.borrow().as_ref().unwrap().ticket;
+        let err = fetch_weights(&live, &store, ticket, model, &no_network()).await.unwrap_err();
+        assert!(err.to_string().contains("insufficient free disk space"), "{err:#}");
+        assert!(!store.file_partial(&model.files[0]).exists());
+    }
+
+    #[tokio::test]
+    async fn replacing_the_request_during_the_second_file_installs_nothing() {
+        let first = leak(reply("trunk-bytes", None));
+        let second = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhead";
+        let (client, base, _, requests, server) = https_server(&[first, second], false).await;
+        let model = Box::leak(Box::new(three_files("multi-cancel", &base, "f")));
+        let store = fixture_store("multi-cancel");
+        let live = Live::new();
+        let (ticket, _, _) = live.changes.begin(&live, &store, model).unwrap();
+        let worker = tokio::spawn(prepare(live.clone(), store.clone(), ticket, model, move || Ok(client.clone())));
+        timeout(Duration::from_secs(5), async {
+            while fs::metadata(store.file_partial(&model.files[1])).map_or(0, |m| m.len()) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        live.changes.cancel();
+        timeout(Duration::from_secs(5), worker).await.unwrap().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        for file in &model.files {
+            assert!(!store.file_path(file).exists());
+        }
+        assert_eq!(fs::read(store.file_partial(&model.files[0])).unwrap(), PARTS[0]);
+        assert_eq!(fs::read(store.file_partial(&model.files[1])).unwrap(), b"head");
+        assert!(!live.changes.committed() && live.changes.switching().is_none());
+        assert!(!active_file(&store).exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_interruption_between_the_renames_and_the_commit_downloads_nothing() {
+        let model = Box::leak(Box::new(three_files("multi-crash", "https://huggingface.co", "f")));
+        for installed in 0..=model.files.len() {
+            let store = fixture_store(&format!("multi-crash-{installed}"));
+            // The first `installed` files were renamed before the process died; the others wait as full partials.
+            for (i, (file, part)) in model.files.iter().zip(PARTS).enumerate() {
+                let path = if i < installed { store.file_path(file) } else { store.file_partial(file) };
+                fs::write(path, part).unwrap();
+            }
+            assert_eq!(store.installed(model).unwrap(), installed == model.files.len());
+            let live = Live::new();
+            let (ticket, plan, _) = live.changes.begin(&live, &store, model).unwrap();
+            assert_eq!(plan, installed == model.files.len());
+            prepare(live.clone(), store.clone(), ticket, model, no_network()).await;
+            assert!(live.changes.switching().is_some());
+            assert!(store.installed(model).unwrap());
+            assert!(model.files.iter().all(|f| !store.file_partial(f).exists()));
+            assert!(!active_file(&store).exists());
+            store.save_active(model, None).unwrap();
+            assert!(active_file(&store).exists());
+        }
     }
 }

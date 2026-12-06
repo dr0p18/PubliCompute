@@ -2239,7 +2239,9 @@ impl Head<'_> {
             if r.messages.iter().all(|m| m.text.trim().is_empty()) {
                 return self.reject_request(&r, "invalid_request", None);
             }
-            crate::service::strip_assistant_reasoning(&mut r.messages, self.m.chat_uses_think_tags());
+            if !self.m.chat_is_qwen4() {
+                crate::service::strip_assistant_reasoning(&mut r.messages, self.m.chat_uses_think_tags());
+            }
             let mut count = None;
             let result = crate::service::fit_chat_context(&r.messages, context, ceiling, |messages| {
                 let (tokens, _, _) = self.m.prepara_conversazione(messages)?;
@@ -2609,9 +2611,16 @@ pub fn run(mut engine: Engine, mut options: HeadOptions, network: Option<&HeadLi
     for (i, (id, text)) in prompt.iter().enumerate() {
         let (tok, testo_tmpl, usato) = engine.prepara_prompt(text)?;
         if i == 0 {
+            let template = if usato {
+                "API C"
+            } else if engine.chat_is_qwen4() {
+                "built-in Qwen4 template"
+            } else {
+                "local prompt formatting"
+            };
             eprintln!(
                 "[head] chat template: {}\n[head] first prompt: {:?}",
-                if usato { "API C" } else { "built-in Gemma 4 template" },
+                template,
                 testo_tmpl
             );
         }

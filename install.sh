@@ -78,7 +78,7 @@ if [ -n "$link_code" ]; then
     unset link_code
 fi
 
-default_version=0.1.7
+default_version=0.2.0
 version=${PUBLICOMPUTE_VERSION:-$default_version}
 case "$version" in
     ''|*[!A-Za-z0-9._-]*) fail 'Invalid package version.' ;;
@@ -99,8 +99,8 @@ cpuinfo=${PUBLICOMPUTE_TEST_CPUINFO:-/proc/cpuinfo}
 case "$cpuinfo" in /*) ;; *) cpuinfo=$PWD/$cpuinfo ;; esac
 model_choice=${PUBLICOMPUTE_MODEL:-}
 case "$model_choice" in
-    ''|medio|deepseek|free) ;;
-    *) fail 'PUBLICOMPUTE_MODEL must be medio, deepseek or free.' ;;
+    ''|qwen4|free) ;;
+    *) fail 'PUBLICOMPUTE_MODEL must be qwen4 or free.' ;;
 esac
 
 release_url=https://github.com/dr0p18/PubliCompute/releases/download
@@ -619,15 +619,13 @@ fi
 if [ -z "$model_choice" ] && [ -t 3 ] 2>/dev/null 3< /dev/tty; then
     while :; do
         printf '%s\n' 'Choose how to use this GPU:' \
-            '  1. Qwen3.6-35B-A3B UD-Q4_K_XL (about 21 GiB)' \
-            '  2. DeepSeek V4 Flash 0731 (about 81 GiB)' \
-            '  3. Keep the card free' > /dev/tty
-        printf 'Choice [3]: ' > /dev/tty
+            '  1. Qwen4-35B-A3B Q4_K + MTP (about 32 GiB)' \
+            '  2. Keep the card free' > /dev/tty
+        printf 'Choice [2]: ' > /dev/tty
         IFS= read -r answer < /dev/tty || answer=
         case "$answer" in
-            1|medio) model_choice=medio; break ;;
-            2|deepseek) model_choice=deepseek; break ;;
-            3|free|'') model_choice=free; break ;;
+            1|qwen4) model_choice=qwen4; break ;;
+            2|free|'') model_choice=free; break ;;
         esac
     done
 fi

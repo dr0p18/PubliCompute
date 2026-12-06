@@ -35,6 +35,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
+use crate::models::ModelPaths;
 use crate::engine::{
     managed,
     output::{self, OutputSender, OutputSize, Queued},
@@ -46,8 +47,8 @@ use crate::engine::{
 pub struct StagesConfig {
     /// Stage process executable.
     pub stage_bin: PathBuf,
-    /// Path to the full GGUF file. The child loads its assigned layers.
-    pub model_path: PathBuf,
+    /// GGUF files of the model by role. Each stage loads its assigned layers from the files its role uses.
+    pub model: ModelPaths,
     /// Required weights fingerprint. Reject assignments that name different weights.
     pub weights_sha256: Vec<u8>,
     /// Directory for the per-chain and per-epoch stderr logs.
@@ -132,7 +133,7 @@ pub fn validate_extra_args(extra_args: &[String]) -> Result<()> {
         }
         // Extra arguments come last and the stage keeps the last occurrence of an option, so one of these
         // would silently replace the measured profile or the verified weights file.
-        if matches!(option, "--model" | "--cache-type-k" | "--cache-type-v" | "--flash-attn" | "--draft-max-tokens" | "--draft-source" | "--mtp" | "--park-ttl-s" | "--park-grace-s" | "--stop-on-stdin-eof") {
+        if matches!(option, "--model" | "--shard" | "--mtp-model" | "--state-format" | "--cache-type-k" | "--cache-type-v" | "--flash-attn" | "--draft-max-tokens" | "--draft-source" | "--mtp" | "--park-ttl-s" | "--park-grace-s" | "--stop-on-stdin-eof") {
             bail!("{option} cannot be passed through --stage-arg because the agent or the engine profile sets it");
         }
     }
@@ -155,8 +156,8 @@ fn validate(cfg: &StagesConfig, a: &StageAssign) -> Result<(Role, EngineProfile)
         bail!("empty layer range: [{}, {})", a.layer_start, a.layer_end);
     }
     match a.state_format.as_str() {
-        "" | "fp32" | "fp16" => {}
-        f => bail!("unsupported state_format \"{f}\" (fp32 | fp16)"),
+        "" | "fp32" | "fp16" | "int8" | "int8-stream" => {}
+        f => bail!("unsupported state_format \"{f}\" (fp32 | fp16 | int8 | int8-stream)"),
     }
     match r {
         Role::Head => {
@@ -228,6 +229,30 @@ fn engine_profile(a: &StageAssign) -> Result<EngineProfile> {
     Ok(EngineProfile { cache_type_k, cache_type_v, flash_attn, mtp, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s })
 }
 
+/// Files a stage loads, in argument order: the first trunk file, the other trunk files, then the head shards
+/// on the first stage and the separate draft block on the last. Without a separate draft block the tail
+/// takes it from the trunk when the profile asks for MTP; without MTP the draft block is not loaded.
+fn stage_files<'a>(model: &'a ModelPaths, a: &StageAssign, role: Role, mtp: bool) -> Vec<&'a Path> {
+    let mut files: Vec<&Path> = std::iter::once(&model.model).chain(&model.trunk_shards).map(PathBuf::as_path).collect();
+    if a.layer_start == 0 {
+        files.extend(model.head_shards.iter().map(PathBuf::as_path));
+    }
+    if role == Role::Tail && mtp {
+        files.extend(model.tail_mtp.as_deref());
+    }
+    files
+}
+
+/// Fail before starting the child when a file the stage needs is missing.
+fn check_stage_files(model: &ModelPaths, a: &StageAssign, role: Role, mtp: bool) -> Result<()> {
+    for file in stage_files(model, a, role, mtp) {
+        if !file.exists() {
+            bail!("GGUF not found: {}", file.display());
+        }
+    }
+    Ok(())
+}
+
 /// Build stage command arguments for the local child.
 pub fn arguments(cfg: &StagesConfig, a: &StageAssign) -> Result<Vec<String>> {
     let (role, profile) = validate(cfg, a)?;
@@ -238,7 +263,15 @@ pub fn arguments(cfg: &StagesConfig, a: &StageAssign) -> Result<Vec<String>> {
         v.push(k.to_string());
         v.push(val);
     };
-    op("--model", cfg.model_path.to_string_lossy().into_owned());
+    op("--model", cfg.model.model.to_string_lossy().into_owned());
+    for shard in &cfg.model.trunk_shards {
+        op("--shard", shard.to_string_lossy().into_owned());
+    }
+    if a.layer_start == 0 {
+        for shard in &cfg.model.head_shards {
+            op("--shard", shard.to_string_lossy().into_owned());
+        }
+    }
     op("--layer-start", a.layer_start.to_string());
     op("--layer-end", a.layer_end.to_string());
     op("--ngl", cfg.ngl.to_string());
@@ -286,8 +319,16 @@ pub fn arguments(cfg: &StagesConfig, a: &StageAssign) -> Result<Vec<String>> {
     } else if profile.park_ttl_s > 0 {
         v.push("--stop-on-stdin-eof".into());
     }
+    // The tail loads a draft block only when the profile drafts with MTP; a separate
+    // block replaces the one fused into the trunk.
     if role == Role::Tail && profile.mtp {
-        v.push("--mtp".into());
+        match &cfg.model.tail_mtp {
+            Some(draft) => {
+                v.push("--mtp-model".into());
+                v.push(draft.to_string_lossy().into_owned());
+            }
+            None => v.push("--mtp".into()),
+        }
     }
     v.extend(cfg.extra_args.iter().cloned());
     Ok(v)
@@ -1068,9 +1109,7 @@ impl Stages {
         if !self.cfg.stage_bin.exists() {
             bail!("publicompute-stage not found: {}", self.cfg.stage_bin.display());
         }
-        if !self.cfg.model_path.exists() {
-            bail!("GGUF not found: {}", self.cfg.model_path.display());
-        }
+        check_stage_files(&self.cfg.model, a, checked.0, checked.1.mtp)?;
         Ok(checked)
     }
 
@@ -1472,7 +1511,7 @@ pub(crate) mod tests {
         std::fs::write(&model, b"gguf finto").unwrap();
         StagesConfig {
             stage_bin: fake_stage(),
-            model_path: model,
+            model: ModelPaths::single(model),
             weights_sha256: vec![7; 32],
             log_dir: dir.join("log"),
             threads: 2,
@@ -1563,7 +1602,7 @@ pub(crate) mod tests {
         assert!(arguments(&cfg, &assignment("c", 1, 1, 1, 0)).is_err(), "reject a single-stage chain");
         assert!(arguments(&cfg, &assignment("c", 1, 4, 3, 1)).is_err(), "index exceeds n_stages");
         let mut a = assignment("c", 1, 3, 3, 7002);
-        a.state_format = "int8".into();
+        a.state_format = "int4".into();
         assert!(arguments(&cfg, &a).is_err());
         let mut a = assignment("c", 1, 2, 3, 0);
         a.listen_addr = "127.0.0.1:0".into();
@@ -1592,6 +1631,115 @@ pub(crate) mod tests {
         let mut a = assignment("c", 1, 1, 3, 0);
         a.n_batch = a.slots - 1;
         assert_eq!(arguments(&cfg, &a).unwrap_err().to_string(), "slots exceed n_batch");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn multi_file_config(d: &Path) -> StagesConfig {
+        let mut cfg = cfg_test(d);
+        for name in ["b.gguf", "head.gguf", "draft.gguf"] {
+            std::fs::write(d.join(name), b"gguf").unwrap();
+        }
+        cfg.model.trunk_shards = vec![d.join("b.gguf")];
+        cfg.model.head_shards = vec![d.join("head.gguf")];
+        cfg.model.tail_mtp = Some(d.join("draft.gguf"));
+        cfg
+    }
+
+    fn flags(args: &[String], flag: &str) -> Vec<String> {
+        args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect()
+    }
+
+    #[test]
+    fn arguments_route_model_files_by_role() {
+        let d = tempdir("model-files-args");
+        let cfg = multi_file_config(&d);
+        let (b, head, draft) = (d.join("b.gguf").to_string_lossy().into_owned(), d.join("head.gguf").to_string_lossy().into_owned(), d.join("draft.gguf").to_string_lossy().into_owned());
+        let model = d.join("finto.gguf").to_string_lossy().into_owned();
+        let h = arguments(&cfg, &assignment("c", 1, 1, 3, 0)).unwrap();
+        let m = arguments(&cfg, &assignment("c", 1, 2, 3, 7001)).unwrap();
+        let t = arguments(&cfg, &assignment("c", 1, 3, 3, 7002)).unwrap();
+        assert_eq!(flags(&h, "--model"), [model.clone()]);
+        assert_eq!(flags(&h, "--shard"), [b.clone(), head]);
+        assert_eq!(flags(&m, "--shard"), [b.clone()]);
+        assert_eq!(flags(&t, "--shard"), [b]);
+        assert_eq!(flags(&m, "--model"), [model]);
+        assert!(flags(&h, "--mtp-model").is_empty() && flags(&m, "--mtp-model").is_empty());
+        // Without MTP drafting the tail does not load the separate block.
+        assert!(flags(&t, "--mtp-model").is_empty() && !t.contains(&"--mtp".to_string()));
+        // A separate draft block replaces the fused one.
+        let fused = |index| StageAssign { engine_profile: Some(profile("f16", "f16", "auto", "mtp", 1)), ..assignment("c", 1, index, 3, 7002) };
+        let t = arguments(&cfg, &fused(3)).unwrap();
+        assert_eq!(flags(&t, "--mtp-model"), [draft]);
+        assert!(!t.contains(&"--mtp".to_string()));
+        // Without a separate block the fused one is used.
+        let mut plain = cfg_test(&d);
+        plain.model.trunk_shards = cfg.model.trunk_shards.clone();
+        let t = arguments(&plain, &fused(3)).unwrap();
+        assert!(t.contains(&"--mtp".to_string()) && flags(&t, "--mtp-model").is_empty());
+        assert!(arguments(&plain, &assignment("c", 1, 3, 3, 7002)).unwrap().iter().all(|a| !a.starts_with("--mtp")));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn arguments_pass_every_state_format() {
+        let d = tempdir("state-format-args");
+        let cfg = cfg_test(&d);
+        for format in ["fp32", "fp16", "int8", "int8-stream"] {
+            for index in [1, 2] {
+                let a = StageAssign { state_format: format.into(), ..assignment("c", 1, index, 3, 7001) };
+                assert_eq!(flags(&arguments(&cfg, &a).unwrap(), "--state-format"), [format]);
+            }
+            let tail = StageAssign { state_format: format.into(), ..assignment("c", 1, 3, 3, 7001) };
+            assert!(flags(&arguments(&cfg, &tail).unwrap(), "--state-format").is_empty());
+        }
+        let empty = StageAssign { state_format: String::new(), ..assignment("c", 1, 1, 3, 0) };
+        assert_eq!(flags(&arguments(&cfg, &empty).unwrap(), "--state-format"), ["fp32"]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn arguments_reject_stage_arg_that_overrides_model_files() {
+        let d = tempdir("model-file-overrides");
+        let mut cfg = cfg_test(&d);
+        let a = assignment("c", 1, 1, 3, 0);
+        for option in ["--shard", "--mtp-model", "--model", "--state-format"] {
+            for extra_args in [vec![option.into(), "x.gguf".into()], vec![format!("{option}=x.gguf")]] {
+                cfg.extra_args = extra_args;
+                let error = arguments(&cfg, &a).unwrap_err();
+                assert!(error.to_string().starts_with(&format!("{option} cannot be passed through --stage-arg")), "{error}");
+            }
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn stage_files_follow_the_role() {
+        let d = tempdir("stage-files");
+        let cfg = multi_file_config(&d);
+        let names = |a: &StageAssign, role, mtp| stage_files(&cfg.model, a, role, mtp).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&assignment("c", 1, 1, 3, 0), Role::Head, true), ["finto.gguf", "b.gguf", "head.gguf"]);
+        assert_eq!(names(&assignment("c", 1, 2, 3, 7001), Role::Middle, true), ["finto.gguf", "b.gguf"]);
+        assert_eq!(names(&assignment("c", 1, 3, 3, 7002), Role::Tail, true), ["finto.gguf", "b.gguf", "draft.gguf"]);
+        // A stage that is head and tail at once uses every file.
+        assert_eq!(names(&assignment("c", 1, 1, 1, 0), Role::Tail, true), ["finto.gguf", "b.gguf", "head.gguf", "draft.gguf"]);
+        // Without MTP the tail does not load the draft block.
+        assert_eq!(names(&assignment("c", 1, 3, 3, 7002), Role::Tail, false), ["finto.gguf", "b.gguf"]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn missing_stage_file_is_an_error_only_for_the_stage_that_uses_it() {
+        let d = tempdir("missing-stage-file");
+        let cfg = multi_file_config(&d);
+        std::fs::remove_file(d.join("head.gguf")).unwrap();
+        let head = assignment("c", 1, 1, 3, 0);
+        let error = check_stage_files(&cfg.model, &head, Role::Head, true).unwrap_err().to_string();
+        assert!(error.starts_with("GGUF not found:") && error.ends_with("head.gguf"), "{error}");
+        check_stage_files(&cfg.model, &assignment("c", 1, 2, 3, 7001), Role::Middle, true).unwrap();
+        std::fs::remove_file(d.join("draft.gguf")).unwrap();
+        assert!(check_stage_files(&cfg.model, &assignment("c", 1, 3, 3, 7002), Role::Tail, true).is_err());
+        std::fs::remove_file(d.join("b.gguf")).unwrap();
+        assert!(check_stage_files(&cfg.model, &assignment("c", 1, 2, 3, 7001), Role::Middle, true).is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -2280,7 +2428,7 @@ mod real_tests {
         let mk = |name: &str| {
             Stages::new(StagesConfig {
                 stage_bin: bin.clone(),
-                model_path: model.clone(),
+                model: ModelPaths::single(model.clone()),
                 weights_sha256: sha.clone(),
                 log_dir: d.join(name),
                 threads: 2,
@@ -2391,7 +2539,7 @@ mod real_tests {
         let mk = |name: &str| {
             Stages::new(StagesConfig {
                 stage_bin: bin.clone(),
-                model_path: model.clone(),
+                model: ModelPaths::single(model.clone()),
                 weights_sha256: sha.clone(),
                 log_dir: d.join(name),
                 threads: 2,
@@ -2517,7 +2665,7 @@ mod real_tests {
         let mk = |name: &str, cert: &PathBuf, key: &PathBuf| {
             let s = Stages::new(StagesConfig {
                 stage_bin: bin.clone(),
-                model_path: model.clone(),
+                model: ModelPaths::single(model.clone()),
                 weights_sha256: sha.clone(),
                 log_dir: d.join(name),
                 threads: 2,

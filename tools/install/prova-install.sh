@@ -115,8 +115,7 @@ if sys.argv[1] == "--data-dir":
     path = Path(data_dir, "contributo.json")
     revision = json.loads(path.read_text())["revisione"] + 1 if path.exists() else 1
     id_quant = {
-        "medio": ("qwen3.6-35b-a3b", "UD-Q4_K_XL"),
-        "deepseek": ("deepseek-v4-flash", "IQ2XXS-w2Q2K-0731"),
+        "qwen4": ("qwen4-35b-a3b", "Q4_K"),
         "free": None,
     }[choice]
     model = dict(zip(("id", "quant"), id_quant)) if id_quant else None
@@ -351,7 +350,7 @@ cp "$work/rejected.tar.zst" "$work/http/$name.tar.zst"
 expect_rejected_release 'Package SHA-256 mismatch.'
 mv "$work/original.tar.zst" "$work/http/$name.tar.zst"
 expect_failure 'Invalid region.' sh "$installer" --region 'EU/IT'
-expect_failure 'PUBLICOMPUTE_MODEL must be medio, deepseek or free.' env PUBLICOMPUTE_MODEL=invalid sh "$installer"
+expect_failure 'PUBLICOMPUTE_MODEL must be qwen4 or free.' env PUBLICOMPUTE_MODEL=invalid sh "$installer"
 runuser -u fixture -- sh -c 'curl -fsSL "$PUBLICOMPUTE_BASE_URL/install.sh" | PUBLICOMPUTE_REGION=EU-DE sh -s -- --region EU-IT'
 grep -Fx 'PUBLICOMPUTE_REGION=EU-IT' "$conf/agent.conf"
 grep -Fx 'PUBLICOMPUTE_RELAY=https://relay.publicompute.com:8443' "$conf/agent.conf"
@@ -436,7 +435,7 @@ printf 'candidate CA\n' > "$work/candidate-ca.pem"
 expect_failure 'Restoring the previous PubliCompute installation.' env \
     PUBLICOMPUTE_PACKAGE="$work/rejected.tar.zst" PUBLICOMPUTE_PACKAGE_SHA256="$rejected_sha" \
     PUBLICOMPUTE_COORDINATOR=localhost:7777 PUBLICOMPUTE_CA_FILE="$work/candidate-ca.pem" \
-    PUBLICOMPUTE_LINK_CODE=fixture-rejected-code PUBLICOMPUTE_MODEL=medio sh /src/install.sh --relink
+    PUBLICOMPUTE_LINK_CODE=fixture-rejected-code PUBLICOMPUTE_MODEL=qwen4 sh /src/install.sh --relink
 test "$(cat "$prefix/RELEASE")" = original
 test -x "$prefix/bin/previous-agent"
 test ! -e "$prefix/bin/publicompute-agent"
@@ -493,7 +492,7 @@ printf '%s\n' "$older_version" > "$prefix/VERSION"
 sed -i -e '/^PUBLICOMPUTE_REGION=/d' -e '/^PUBLICOMPUTE_RELAY=/d' "$conf/agent.conf"
 printf 'MODEL_PATH=%s\nMODEL_ID=qwen3.5-9b\nQUANTIZATION=Q4_K_M\n' "$model" >> "$conf/agent.conf"
 printf '%s\n' '{"modo":"uso","modello":{"id":"qwen3.5-9b","quant":"Q4_K_M"},"revisione":900}' > "$preference"
-partial=$state/models/qwen3.6-35b-a3b-UD-Q4_K_XL.gguf.agent.part
+partial=$state/models/Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf.agent.part
 printf 'resumable service download\n' > "$partial"
 chown publicompute-agent:publicompute-agent "$partial"
 sha256sum "$model" "$partial" > "$work/model-state-before"
@@ -519,10 +518,8 @@ for step in migration double-quoted single-quoted; do
 done
 test "$(cat "$prefix/VERSION")" = "$version"
 test "$(stat -c %i "$model")" = "$model_inode"
-PUBLICOMPUTE_MODEL=medio sh "$installer"
-expect_preference uso qwen3.6-35b-a3b UD-Q4_K_XL
-PUBLICOMPUTE_MODEL=deepseek sh "$installer"
-expect_preference uso deepseek-v4-flash IQ2XXS-w2Q2K-0731
+PUBLICOMPUTE_MODEL=qwen4 sh "$installer"
+expect_preference uso qwen4-35b-a3b Q4_K
 PUBLICOMPUTE_MODEL=free sh "$installer"
 expect_preference libera
 sha256sum -c "$work/model-state-before"

@@ -1,6 +1,6 @@
 [package]
 name = "publicompute-stage"
-version = "0.1.7"
+version = "0.2.0"
 description = "Runs one layer range in a distributed inference chain"
 edition.workspace = true
 license.workspace = true
