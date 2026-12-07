@@ -1,0 +1,404 @@
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 61a1d69..4f28e9c 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2168,6 +2168,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+     }
+ 
++    // Only the tail needs the output weight to exist.
++    if (!hdmd.tied_output && stage_tail() &&
++            hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight")) {
++        throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
++    }
++
+     load_tensors_hadamard();
+ 
+     return true;
+@@ -2340,8 +2346,6 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+             throw std::runtime_error("prism.hadamard.tied_output requires a latent token embedding");
+         }
+         hdmd.weight_blocks.emplace("token_embd.weight", it->second);
+-    } else if (hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight")) {
+-        throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
+     }
+ }
+ 
+@@ -4320,7 +4324,9 @@ llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader
+ 
+     // a file without the first trunk layer is MTP-only, a file without the first NextN layer is trunk-only
+     if (hparams.n_layer_nextn > 0) {
+-        if (ml.get_weight(tn(trunk_probe, "weight", 0).str().c_str()) == nullptr) {
++        // A partial stage always owns non-empty trunk layers; never relax them to optional.
++        // That fallback is only for MTP-only sidecar files loaded as a full range.
++        if (!stage_partial() && ml.get_weight(tn(trunk_probe, "weight", 0).str().c_str()) == nullptr) {
+             trunk = TENSOR_NOT_REQUIRED;
+         }
+         if (ml.get_weight(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", hparams.n_layer()).str().c_str()) == nullptr) {
+diff --git a/src/llama.cpp b/src/llama.cpp
+index 5659a89..cfdc252 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -365,6 +365,9 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+                 if (model->arch != LLM_ARCH_QWEN35MOE && model->arch != LLM_ARCH_DEEPSEEK4 && model->arch != LLM_ARCH_QWEN4EXP) {
+                     throw std::runtime_error("loading a partial layer range requires qwen35moe, deepseek4, or qwen4exp");
+                 }
++                if (!model->hdmd.weight_blocks.empty() || !model->hdmd.inverse_blocks.empty()) {
++                    throw std::runtime_error("prism.hadamard models are not supported for partial layer ranges");
++                }
+                 if (params.load_mtp) {
+                     if (!model->stage_tail()) {
+                         throw std::runtime_error("only the tail can load MTP weights");
+diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
+index c54b526..d200b4e 100644
+--- a/src/models/deepseek4.cpp
++++ b/src/models/deepseek4.cpp
+@@ -12,7 +12,11 @@ void llama_model_deepseek4::load_arch_hparams(llama_model_loader & ml) {
+     if (hparams.n_layer_nextn > 0) {
+         const uint32_t n_layer_main = hparams.n_layer_all - hparams.n_layer_nextn;
+         const std::string mtp_probe = "blk." + std::to_string(n_layer_main) + ".nextn.eh_proj.weight";
+-        if (ml.get_weight(mtp_probe.c_str()) == nullptr) {
++        const std::string blk_probe = "blk." + std::to_string(n_layer_main) + ".attn_norm.weight";
++        // Clear n_layer_nextn only when layer n_layer_main is present as a regular trunk layer
++        // without MTP weights (full trunk-only GGUFs). Partial files cut from trunk-only GGUFs
++        // rely on the partial GGUF writer normalizing nextn_predict_layers to 0.
++        if (ml.get_weight(mtp_probe.c_str()) == nullptr && ml.get_weight(blk_probe.c_str()) != nullptr) {
+             hparams.n_layer_nextn = 0;
+         }
+     }
+diff --git a/tools/publicompute-stage-test/stage-test.cpp b/tools/publicompute-stage-test/stage-test.cpp
+index 1b42960..d147fad 100644
+--- a/tools/publicompute-stage-test/stage-test.cpp
++++ b/tools/publicompute-stage-test/stage-test.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cerrno>
++#include <climits>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -811,6 +813,227 @@ static int missing_ple_suite(const char * path, const char * solo, const char *
+     return fails;
+ }
+ 
++// One stage of a partial chain: a file, the layer range it serves and its optional PLE splits.
++struct StageSpec {
++    std::string path;
++    int start = 0;
++    int end = 0;
++    std::vector<std::string> shards;
++};
++
++static std::vector<std::string> split_list(const std::string & text, char sep) {
++    std::vector<std::string> parts;
++    size_t start = 0;
++    while (true) {
++        const size_t end = text.find(sep, start);
++        parts.push_back(text.substr(start, end == std::string::npos ? end : end - start));
++        if (end == std::string::npos) break;
++        start = end + 1;
++    }
++    return parts;
++}
++
++static bool parse_int(const std::string & text, int & value) {
++    if (text.empty()) return false;
++    char * end = nullptr;
++    errno = 0;
++    const long v = strtol(text.c_str(), &end, 10);
++    if (errno != 0 || *end != '\0' || v < INT_MIN || v > INT_MAX) return false;
++    value = (int) v;
++    return true;
++}
++
++// Parse PATH:START:END[:SHARD[,SHARD...]] from the right, so that paths may contain colons.
++static bool parse_stage_spec(const std::string & text, StageSpec & spec) {
++    const auto parts = split_list(text, ':');
++    const size_t n = parts.size();
++    int a = 0, b = 0;
++    size_t path_parts = 0;
++    spec.shards.clear();
++    if (n >= 3 && parse_int(parts[n - 2], a) && parse_int(parts[n - 1], b)) {
++        path_parts = n - 2;
++    } else if (n >= 4 && parse_int(parts[n - 3], a) && parse_int(parts[n - 2], b) && !parts[n - 1].empty()) {
++        path_parts = n - 3;
++        for (const auto & shard : split_list(parts[n - 1], ',')) {
++            if (shard.empty()) return false;
++            spec.shards.push_back(shard);
++        }
++    } else {
++        return false;
++    }
++    spec.path.clear();
++    for (size_t i = 0; i < path_parts; ++i) spec.path += (i ? ":" : "") + parts[i];
++    spec.start = a;
++    spec.end = b;
++    return !spec.path.empty();
++}
++
++struct RunComparison {
++    int steps = 0;       // Logit rows compared.
++    int bit_equal = 0;   // Rows identical bit for bit.
++    int argmax_diff = 0; // Rows whose argmax differs.
++    int non_finite = 0;  // Logits that are NaN or infinite, in either run.
++    double max_diff = 0;
++};
++
++static RunComparison compare_run_sets(const std::vector<Run> & a, const std::vector<Run> & b) {
++    RunComparison c;
++    for (size_t p = 0; p < a.size(); ++p) {
++        for (size_t s = 0; s < a[p].logits.size(); ++s, ++c.steps) {
++            for (const auto * row : {&a[p].logits[s], &b[p].logits[s]}) {
++                for (float x : *row) c.non_finite += !std::isfinite(x);
++            }
++            c.bit_equal += bit_equal(a[p].logits[s], b[p].logits[s]);
++            c.argmax_diff += a[p].toks[s] != b[p].toks[s];
++            c.max_diff = std::max(c.max_diff, max_abs_diff(a[p].logits[s], b[p].logits[s]));
++        }
++    }
++    return c;
++}
++
++// Load every stage of a chain. A staged chain cut from the full file serves the PLE splits on the head only.
++static bool load_spec_chain(Chain & chain, const std::vector<StageSpec> & specs, const char * full_path, int n_vocab,
++        int n_layer, bool & gpu) {
++    chain.st.resize(specs.size());
++    chain.n_vocab = n_vocab;
++    for (size_t i = 0; i < specs.size(); ++i) {
++        const bool from_full = full_path != nullptr;
++        const std::vector<std::string> no_shards;
++        const std::vector<std::string> & shards = from_full ? (i == 0 ? g_shards : no_shards) : specs[i].shards;
++        const char * path = from_full ? full_path : specs[i].path.c_str();
++        const int end = i + 1 == specs.size() ? n_layer : specs[i].end;
++        Stage & stage = chain.st[i];
++        if (!load_stage(stage, path, specs[i].start, end, 2, true, -2, shards)) {
++            fprintf(stderr, "could not load stage %zu [%d,%d) from %s\n", i, specs[i].start, end, path);
++            return false;
++        }
++        stage.tail = i + 1 == specs.size();
++        if (llama_model_n_layer(stage.model) != n_layer) {
++            fprintf(stderr, "stage %zu reports %d layers, expected %d\n", i, llama_model_n_layer(stage.model), n_layer);
++            return false;
++        }
++        gpu = gpu || has_gpu_weights(stage.model);
++    }
++    return true;
++}
++
++// Check that partial files give the same results as the same layer ranges loaded from the full file,
++// and as the full model in one piece.
++static int partial_chain_suite(const char * path, Chain & ref, int n_layer, bool is_qwen4, std::vector<StageSpec> specs,
++        int n_steps) {
++    int fails = 0;
++    if (specs.size() < 2) {
++        fprintf(stderr, "partial-chain needs at least two --stage options\n");
++        return 2;
++    }
++    int expected_start = 0;
++    for (size_t i = 0; i < specs.size(); ++i) {
++        const bool last = i + 1 == specs.size();
++        if (last && specs[i].end == -1) specs[i].end = n_layer;
++        if (specs[i].start != expected_start || specs[i].end <= specs[i].start || specs[i].end > n_layer) {
++            fprintf(stderr, "stage %zu [%d,%d) does not continue the chain at layer %d of %d\n",
++                    i, specs[i].start, specs[i].end, expected_start, n_layer);
++            return 2;
++        }
++        expected_start = specs[i].end;
++    }
++    if (expected_start != n_layer) {
++        fprintf(stderr, "the stages end at layer %d, the model has %d\n", expected_start, n_layer);
++        return 2;
++    }
++
++    std::vector<std::vector<llama_token>> prompts;
++    for (const char * prompt : PROMPTS) prompts.push_back(tok(ref.st[0].model, prompt));
++    bool gpu = has_gpu_weights(ref.st[0].model);
++    if (g_ngl > 0 && !gpu) {
++        fprintf(stderr, "-ngl %d was requested but the reference model has no GPU weights\n", g_ngl);
++        return 1;
++    }
++    const int n_vocab = ref.n_vocab;
++
++    std::vector<Run> mono(5), full(5), part(5), forced(5);
++    for (int p = 0; p < 5; ++p) {
++        if (!generate(ref, prompts[p], n_steps, nullptr, mono[p])) return 1;
++    }
++    free_chain(ref);
++
++    // The tail must also load with an open-ended range and still report the full layer count. It is checked after the
++    // reference is freed so that the monolithic and the extra model are never in memory together.
++    {
++        Stage tail;
++        const StageSpec & last = specs.back();
++        if (!load_stage(tail, last.path.c_str(), last.start, -1, 2, true, -2, last.shards)) {
++            printf("  tail loaded with layer_end = -1: FAIL: could not load\n");
++            return 1;
++        }
++        const int n = llama_model_n_layer(tail.model);
++        printf("  tail loaded with layer_end = -1: %s: %d layers\n", n == n_layer ? "OK" : "FAIL", n);
++        fails += n != n_layer;
++        llama_free(tail.ctx);
++        llama_model_free(tail.model);
++    }
++
++    {
++        Chain chain;
++        if (!load_spec_chain(chain, specs, path, n_vocab, n_layer, gpu)) { free_chain(chain); return 1; }
++        for (int p = 0; p < 5; ++p) {
++            if (!generate(chain, prompts[p], n_steps, nullptr, full[p])) { free_chain(chain); return 1; }
++        }
++        free_chain(chain);
++    }
++    {
++        Chain chain;
++        if (!load_spec_chain(chain, specs, nullptr, n_vocab, n_layer, gpu)) { free_chain(chain); return 1; }
++        for (int p = 0; p < 5; ++p) {
++            if (!generate(chain, prompts[p], n_steps, nullptr, part[p]) ||
++                    !generate(chain, prompts[p], n_steps, &mono[p].toks, forced[p])) {
++                free_chain(chain);
++                return 1;
++            }
++        }
++        free_chain(chain);
++    }
++
++    // Partial files against the same ranges of the full file: the weights are the same bytes, so no difference is allowed.
++    const RunComparison same = compare_run_sets(part, full);
++    const bool same_ok = same.non_finite == 0 && same.bit_equal == same.steps && same.argmax_diff == 0;
++    printf("  partial files vs full file, same stages: %s: %d/%d bit-identical steps, %d argmax differences, maximum difference %.3g\n",
++           same_ok ? "OK" : "FAIL", same.bit_equal, same.steps, same.argmax_diff, same.max_diff);
++    if (same.non_finite) printf("  partial files vs full file: %d non-finite logits\n", same.non_finite);
++    fails += !same_ok;
++
++    // Partial files against the monolithic model, both fed the reference tokens.
++    const RunComparison whole = compare_run_sets(forced, mono);
++    const bool exact = !gpu || !is_qwen4;
++    const bool whole_ok = whole.non_finite == 0 && (exact ? (whole.bit_equal == whole.steps && whole.argmax_diff == 0)
++                                                          : (whole.argmax_diff == 0 && whole.max_diff <= 1e-4));
++    printf("  partial files vs monolithic model (%s, %s): %s: %d/%d bit-identical steps, %d argmax differences, maximum difference %.3g\n",
++           gpu ? "GPU" : "CPU", exact ? "bit-exact required" : "tolerance 1e-4", whole_ok ? "OK" : "FAIL",
++           whole.bit_equal, whole.steps, whole.argmax_diff, whole.max_diff);
++    if (whole.non_finite) printf("  partial files vs monolithic model: %d non-finite logits\n", whole.non_finite);
++    fails += !whole_ok;
++    bool same_tokens = true;
++    for (int p = 0; p < 5; ++p) same_tokens = same_tokens && part[p].toks == full[p].toks;
++    printf("  greedy tokens of partial and full-file stages: %s\n", same_tokens ? "OK" : "FAIL");
++    fails += !same_tokens;
++    return fails;
++}
++
++// A partial file that cannot serve its range must be rejected by the loader.
++static int partial_invalid(const char * path, int start, int end, bool mtp) {
++    llama_model_params mp = llama_model_default_params();
++    mp.n_gpu_layers = g_ngl;
++    mp.layer_start = start;
++    mp.layer_end = end;
++    mp.load_mtp = mtp;
++    llama_model * m = load_model(path, mp);
++    const bool loaded = m != nullptr;
++    if (m) llama_model_free(m);
++    printf("partial-invalid %s [%d,%d)%s: %s: %s\n", path, start, end, mtp ? " with MTP" : "",
++           loaded ? "FAIL" : "OK", loaded ? "loaded" : "rejected");
++    return loaded ? 1 : 0;
++}
++
+ static std::vector<int> parse_ints(const char * s) {
+     std::vector<int> v;
+     while (*s) { v.push_back(atoi(s)); while (*s && *s != ',') ++s; if (*s == ',') ++s; }
+@@ -833,14 +1056,18 @@ static std::vector<std::vector<int>> stage_configurations(const std::vector<int>
+ 
+ int main(int argc, char ** argv) {
+     if (argc < 3) {
+-        fprintf(stderr, "Usage: %s MODEL.gguf {full-range|split|memory|batch|batch-diagnostics|all|recurrent|rollback|invalid-ranges|missing-ple TRUNK_ONLY INCOMPLETE|dump FILE|compare FILE} [-t THREAD] [-n TOKEN] [-ngl N] [-ngl0 N] [-ngl1 N] "
+-                        "[-cuts a,b,...] [-three a,b|all] [-ubatch N] [-pad N] [--shard FILE[,FILE...] | --ple FILE[,FILE...]] [-v]\n", argv[0]);
++        fprintf(stderr, "Usage: %s MODEL.gguf {full-range|split|memory|batch|batch-diagnostics|all|recurrent|rollback|invalid-ranges|missing-ple TRUNK_ONLY INCOMPLETE|dump FILE|compare FILE|n-layer|partial-chain|partial-invalid START END} [-t THREAD] [-n TOKEN] [-ngl N] [-ngl0 N] [-ngl1 N] "
++                        "[-cuts a,b,...] [-three a,b|all] [-ubatch N] [-pad N] [--shard FILE[,FILE...] | --ple FILE[,FILE...]] [-v]\n"
++                        "  partial-chain: --stage PATH:START:END[:SHARD] twice or more; partial-invalid: [--mtp]\n", argv[0]);
+         return 2;
+     }
+     const char * path = argv[1];
+     std::string cmd = argv[2];
+     const char * file = nullptr;
+     const char * incomplete = nullptr;
++    int invalid_start = 0, invalid_end = 0;
++    bool invalid_mtp = false;
++    std::vector<std::string> stage_texts;
+     int n_tok_t2 = 64;
+     std::vector<int> cuts, three_stage_cuts;
+     bool all_three = false;
+@@ -858,7 +1085,13 @@ int main(int argc, char ** argv) {
+         }
+         file = argv[ai++];
+         incomplete = argv[ai++];
+-    } else if (cmd != "full-range" && cmd != "split" && cmd != "memory" && cmd != "batch" &&
++    } else if (cmd == "partial-invalid") {
++        if (ai + 1 >= argc || !parse_int(argv[ai], invalid_start) || !parse_int(argv[ai + 1], invalid_end)) {
++            fprintf(stderr, "partial-invalid requires START and END\n");
++            return 2;
++        }
++        ai += 2;
++    } else if (cmd != "full-range" && cmd != "n-layer" && cmd != "partial-chain" && cmd != "split" && cmd != "memory" && cmd != "batch" &&
+             cmd != "all" && cmd != "recurrent" && cmd != "rollback" && cmd != "invalid-ranges" &&
+             cmd != "batch-diagnostics") {
+         fprintf(stderr, "unknown command: %s\n", cmd.c_str());
+@@ -890,6 +1123,8 @@ int main(int argc, char ** argv) {
+             }
+         }
+         else if (!strcmp(argv[ai], "-pad") && ai + 1 < argc) g_pad = atoi(argv[++ai]);
++        else if (!strcmp(argv[ai], "--stage") && ai + 1 < argc) stage_texts.push_back(argv[++ai]);
++        else if (!strcmp(argv[ai], "--mtp")) invalid_mtp = true;
+         else if (!strcmp(argv[ai], "-v")) g_verbose = true;
+         else {
+             fprintf(stderr, "invalid option: %s\n", argv[ai]);
+@@ -911,6 +1146,26 @@ int main(int argc, char ** argv) {
+     llama_log_set(log_cb, nullptr);
+     llama_backend_init();
+     int fails = 0;
++    if (cmd == "partial-invalid") {
++        // The file is expected to be unusable as a full model, so the reference is not loaded.
++        fails = partial_invalid(path, invalid_start, invalid_end, invalid_mtp);
++        llama_backend_free();
++        printf("%s\n", fails ? "FAIL" : "PASS");
++        return fails ? 1 : 0;
++    }
++    if (cmd == "n-layer") {
++        llama_model_params mp = llama_model_default_params();
++        // Runs the hyperparameter loading, including the per-architecture rules, without allocating weights.
++        mp.no_alloc = true;
++        mp.load_mode = LLAMA_LOAD_MODE_NONE;
++        mp.n_gpu_layers = 0;
++        llama_model * m = load_model(path, mp);
++        if (!m) { fprintf(stderr, "could not read the model header\n"); llama_backend_free(); return 1; }
++        printf("%d\n", llama_model_n_layer(m));
++        llama_model_free(m);
++        llama_backend_free();
++        return 0;
++    }
+     const int N1 = 33; // Capture the first output after prefill and the next 32 decode steps.
+ 
+     // Establish the reference with a full layer range.
+@@ -992,6 +1247,22 @@ int main(int argc, char ** argv) {
+         printf("%s\n", fails ? "FAIL" : "PASS");
+         return fails ? 1 : 0;
+     }
++    if (cmd == "partial-chain") {
++        std::vector<StageSpec> specs(stage_texts.size());
++        for (size_t i = 0; i < stage_texts.size(); ++i) {
++            if (!parse_stage_spec(stage_texts[i], specs[i])) {
++                fprintf(stderr, "invalid --stage: %s (expected PATH:START:END[:SHARD])\n", stage_texts[i].c_str());
++                free_chain(ref);
++                llama_backend_free();
++                return 2;
++            }
++        }
++        fails = partial_chain_suite(path, ref, n_layer, is_qwen4, specs, std::min(n_tok_t2, 32));
++        free_chain(ref);
++        llama_backend_free();
++        printf("%s\n", fails ? "FAIL" : "PASS");
++        return fails ? 1 : 0;
++    }
+     if (cmd == "missing-ple") {
+         fails = missing_ple_suite(path, file, incomplete, ref, n_layer, first_cut, std::min(n_tok_t2, 32));
+         free_chain(ref);

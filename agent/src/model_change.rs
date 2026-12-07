@@ -43,6 +43,7 @@ enum Phase {
     Downloading,
     Verifying,
     Switching(Instant),
+    Deferred,
     Failed,
     Committing,
     Committed,
@@ -51,6 +52,7 @@ enum Phase {
 #[derive(Clone, Debug)]
 pub struct Change {
     ticket: u64,
+    automatic: bool,
     model: &'static Model,
     phase: Phase,
     bytes: u64,
@@ -59,11 +61,11 @@ pub struct Change {
 
 #[derive(Serialize, Clone, PartialEq)]
 pub struct DownloadView {
-    id: String,
-    state: &'static str,
-    bytes: u64,
-    total_bytes: u64,
-    error: Option<String>,
+    pub id: String,
+    pub state: &'static str,
+    pub bytes: u64,
+    pub total_bytes: u64,
+    pub error: Option<String>,
 }
 
 pub struct Changes {
@@ -84,6 +86,15 @@ impl Default for Changes {
 }
 
 impl Change {
+    pub fn automatic(&self) -> bool {
+        self.automatic
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_for_test(&self) -> bool {
+        self.phase == Phase::Deferred
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         match self.phase {
             Phase::Switching(deadline) => Some(deadline),
@@ -99,6 +110,18 @@ impl Changes {
 
     pub fn switching(&self) -> Option<Change> {
         self.state.borrow().as_ref().filter(|c| c.deadline().is_some()).cloned()
+    }
+
+    pub fn defer_saved_switch(&self, chain_active: bool) {
+        self.state.send_if_modified(|state| {
+            let Some(change) = state.as_mut().filter(|change| change.automatic) else { return false };
+            change.phase = match (chain_active, change.phase) {
+                (true, Phase::Switching(_)) => Phase::Deferred,
+                (false, Phase::Deferred) => Phase::Switching(Instant::now() + DRAIN_TIMEOUT),
+                _ => return false,
+            };
+            true
+        });
     }
 
     pub async fn wait_switch(&self) -> Change {
@@ -212,7 +235,18 @@ impl Changes {
         model: &'static Model,
         reply: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<(bool, u64)> {
-        let (ticket, installed, missing) = self.begin(live, store, model)?;
+        self.request_with_origin(live, store, model, reply, false)
+    }
+
+    pub fn request_saved(&self, live: &Arc<Live>, store: &Arc<Store>, model: &'static Model) -> Result<(bool, u64)> {
+        self.request_with_origin(live, store, model, None, true)
+    }
+
+    fn request_with_origin(
+        &self, live: &Arc<Live>, store: &Arc<Store>, model: &'static Model,
+        reply: Option<tokio::sync::oneshot::Receiver<()>>, automatic: bool,
+    ) -> Result<(bool, u64)> {
+        let (ticket, installed, missing) = self.begin_with_origin(live, store, model, automatic)?;
         let (live, store) = (live.clone(), store.clone());
         tokio::spawn(async move {
             // A switch of already verified weights can otherwise close the socket first.
@@ -224,7 +258,12 @@ impl Changes {
         Ok((installed, missing))
     }
 
+    #[cfg(test)]
     fn begin(&self, live: &Live, store: &Store, model: &'static Model) -> Result<(u64, bool, u64)> {
+        self.begin_with_origin(live, store, model, false)
+    }
+
+    fn begin_with_origin(&self, live: &Live, store: &Store, model: &'static Model, automatic: bool) -> Result<(u64, bool, u64)> {
         let mut missing = model.total_bytes();
         let plan = (|| -> Result<bool> {
             let Some(bytes) = store.download_size(model)? else {
@@ -232,12 +271,13 @@ impl Changes {
                 return Ok(true);
             };
             missing = bytes;
-            store.space(missing)?;
+            store.check_download_space(missing, live.disk_reservations.reserved_for_standard())?;
             Ok(false)
         })();
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
         let change = Change {
             ticket,
+            automatic,
             model,
             bytes: model.total_bytes() - missing,
             phase: if plan.is_err() {
@@ -382,10 +422,10 @@ async fn fetch_weights(
     for file in &pending {
         missing += store.missing_bytes(file)?;
     }
-    store.space(missing)?;
+    let mut reservation = store.reserve_download_space(missing, &live.disk_reservations)?;
     let mut done = model.total_bytes() - pending.iter().map(|file| file.bytes).sum::<u64>();
     for file in &pending {
-        fetch_file(live, store, ticket, file, done, client).await?;
+        fetch_file(live, store, ticket, file, done, client, &mut reservation).await?;
         done += file.bytes;
     }
     // Every file is verified: install them together, so an interruption leaves no half-installed set.
@@ -400,6 +440,7 @@ async fn fetch_file(
     file: &'static ModelFile,
     done: u64,
     client: &impl Fn() -> Result<reqwest::Client>,
+    reservation: &mut crate::custom_cache::ReservationGuard,
 ) -> Result<()> {
     let mut state = live.changes.subscribe();
     let replaced = state.wait_for(|s| s.as_ref().is_none_or(|c| c.ticket != ticket));
@@ -430,10 +471,12 @@ async fn fetch_file(
             }
         };
         let start = response_start(response.status(), response.headers(), offset, file.bytes)?;
+        let reclaimed_prefix = if start == 0 { offset } else { 0 };
+        let mut reclaimed = None;
         if start == 0 && offset > 0 {
             // A server can ignore Range. The old prefix is no longer part of this response.
             part.set_len(0).await?;
-            store.space(file.bytes)?;
+            reclaimed = Some(store.reserve_download_space(offset, &live.disk_reservations)?);
             offset = 0;
             report(live, ticket, Phase::Downloading, done);
         }
@@ -459,10 +502,17 @@ async fn fetch_file(
             part.write_all(&chunk).await.context("write model partial")?;
             // Complete the write before exposing its size or handing the file to another worker.
             part.flush().await?;
+            let written = chunk.len() as u64;
+            let rewrote = reclaimed_prefix.saturating_sub(offset).min(written);
+            if let Some(reclaimed) = &mut reclaimed {
+                reclaimed.shrink_by(rewrote);
+            }
+            reservation.shrink_by(written - rewrote);
             offset = next;
             report(live, ticket, Phase::Downloading, done + offset);
             stalled.as_mut().reset(Instant::now() + DOWNLOAD_STALL_TIMEOUT);
         }
+        drop(reclaimed);
     }
     if offset != file.bytes {
         return Err(anyhow::anyhow!("incomplete model download ({offset}/{} bytes)", file.bytes).context(RetryDownload));
@@ -637,6 +687,22 @@ mod tests {
         server.await.unwrap();
         let request = received.borrow().to_ascii_lowercase();
         (live, store, model, request)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saved_switch_deadline_restarts_after_the_chain_releases() {
+        let store = models::tests::fixture_store("saved-switch-deferral");
+        let model = models::find("qwen4-35b-a3b", None).unwrap();
+        models::tests::cached_weights(&store, model);
+        let live = Live::new();
+        live.changes.request_saved(&live, &store, model).unwrap();
+        assert!(live.changes.wait_switch().await.automatic());
+        live.changes.defer_saved_switch(true);
+        tokio::time::advance(DRAIN_TIMEOUT * 2).await;
+        assert!(live.changes.switching().is_none());
+        live.changes.defer_saved_switch(false);
+        let resumed = live.changes.switching().unwrap();
+        assert_eq!(resumed.deadline().unwrap(), Instant::now() + DRAIN_TIMEOUT);
     }
 
     #[tokio::test]
@@ -1022,6 +1088,93 @@ mod tests {
         assert!(requests[0].starts_with("get /g2 "));
         assert!(live.changes.switching().is_some());
         assert!(store.installed(retry).unwrap());
+    }
+
+    #[test]
+    fn repeat_use_ignores_only_the_standard_reservation_it_replaces() {
+        let store = fixture_store("repeat-use-reservations");
+        let available = store.free_disk_space().unwrap();
+        let size = available - (768 << 20);
+        assert!(available > size + (512 << 20) && available < size * 2);
+        let mut model = fixture_model("repeat-use-reservations", WEIGHTS);
+        model.files[0].bytes = size;
+        let model = Box::leak(Box::new(model));
+        let live = Live::new();
+        let (first, _, _) = live.changes.begin(&live, &store, model).unwrap();
+        let standard = store
+            .reserve_download_space(size, &live.disk_reservations)
+            .unwrap();
+        let (replacement, installed, missing) = live.changes.begin(&live, &store, model).unwrap();
+        assert_ne!(replacement, first);
+        assert!(!installed);
+        assert_eq!(missing, size);
+        assert_eq!(live.changes.view().unwrap().state, "downloading");
+        drop(standard);
+
+        let _custom = live
+            .disk_reservations
+            .reserve_custom(384 << 20, || Ok(available))
+            .unwrap()
+            .unwrap();
+        assert!(live.changes.begin(&live, &store, model).is_err());
+        assert_eq!(live.changes.view().unwrap().state, "failed");
+    }
+
+    #[tokio::test]
+    async fn repeated_use_replaces_an_inflight_download_with_tight_disk_space() {
+        let store = fixture_store("repeat-use-tight-space");
+        let available = store.free_disk_space().unwrap();
+        let size = available - (768 << 20);
+        assert!(available > size + (512 << 20) && available < size * 2);
+        let full = leak(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\na"
+        ));
+        let partial = leak(format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 1-{}/{size}\r\nConnection: close\r\n\r\nb", size - 1, size - 1));
+        let (client, base, mut received, _, server) = https_server(&[full, partial], true).await;
+        let mut model = fixture_model("repeat-use-tight-space", WEIGHTS);
+        model.files[0].bytes = size;
+        model.files[0].url = format!("{base}/weights");
+        let model = Box::leak(Box::new(model));
+        let live = Live::new();
+        let (first, _, _) = live.changes.begin(&live, &store, model).unwrap();
+        let worker = tokio::spawn(prepare(live.clone(), store.clone(), first, model, {
+            let client = client.clone();
+            move || Ok(client.clone())
+        }));
+        timeout(Duration::from_secs(5), async {
+            while live.changes.view().unwrap().bytes != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(live.disk_reservations.reserved_bytes(), size - 1);
+        let (replacement, installed, missing) = live.changes.begin(&live, &store, model).unwrap();
+        assert!(!installed && replacement != first);
+        assert_eq!(missing, size - 1);
+        assert_eq!(live.changes.view().unwrap().state, "downloading");
+        let replacement_worker = tokio::spawn(prepare(
+            live.clone(),
+            store.clone(),
+            replacement,
+            model,
+            move || Ok(client.clone()),
+        ));
+        timeout(
+            Duration::from_secs(5),
+            received.wait_for(|request| request.to_ascii_lowercase().contains("range: bytes=1-")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        live.changes.cancel();
+        worker.await.unwrap();
+        replacement_worker.await.unwrap();
+        assert_eq!(live.disk_reservations.reserved_bytes(), 0);
     }
 
     #[tokio::test]

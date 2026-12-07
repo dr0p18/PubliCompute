@@ -3,6 +3,8 @@
 
 use serde::Deserialize;
 
+use crate::chat::terminal::single_line;
+
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Preference {
     #[serde(default)]
@@ -21,6 +23,10 @@ pub struct Gpu {
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Contribution {
+    #[serde(default)]
+    pub effective_mode: String,
+    #[serde(default)]
+    pub room_id: Option<String>,
     #[serde(default)]
     pub serving: Option<String>,
     #[serde(default)]
@@ -62,6 +68,37 @@ pub struct Download {
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct CustomDownload {
+    pub model_id: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub room_id: String,
+    pub bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct CacheEntry {
+    pub model_fp: String,
+    pub model_id: String,
+    pub repo: String,
+    pub room_id: String,
+    pub layer_start: u32,
+    pub layer_end: u32,
+    pub bytes: u64,
+    pub status: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub recorded: bool,
+}
+
+pub(crate) fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Status {
     pub connected: bool,
     pub update_required: Option<String>,
@@ -79,6 +116,10 @@ pub struct Status {
     pub weights_quant: Option<String>,
     pub weights_sha256: Option<String>,
     pub download: Option<Download>,
+    #[serde(default)]
+    pub custom_download: Option<CustomDownload>,
+    #[serde(default)]
+    pub pending_custom_cleanup: Vec<CacheEntry>,
     pub model_error: Option<String>,
     #[serde(default)]
     pub active_leases: u32,
@@ -92,21 +133,46 @@ pub struct Status {
 }
 
 impl Status {
+    pub fn in_custom_room(&self) -> bool {
+        self.contribution.as_ref().is_some_and(|c| c.effective_mode == "custom")
+    }
+
     pub fn update_message(&self) -> Option<String> {
-        self.update_required.as_ref().map(|reason| format!("Update required: {reason} — run the installer again"))
+        self.update_required.as_ref().map(|reason| format!("Update required: {} — run the installer again", single_line(reason)))
     }
 
     pub fn download_line(&self) -> Option<String> {
         let d = self.download.as_ref()?;
-        let gib = |bytes| bytes as f64 / (1u64 << 30) as f64;
+        let id = single_line(&d.id);
         Some(match d.state.as_str() {
-            "failed" => format!("! download: {} failed: {}", d.id, d.error.as_deref().unwrap_or("unknown error")),
-            "switching" => format!("switching to {} after current work finishes", d.id),
+            "failed" => format!("! download: {id} failed: {}", single_line(d.error.as_deref().unwrap_or("unknown error"))),
+            "switching" => format!("switching to {id} after current work finishes"),
             _ => {
                 let verification = if d.state == "verifying" { " (verifying)" } else { "" };
-                format!("download: {} {:.1}/{:.1} GiB{verification}", d.id, gib(d.bytes), gib(d.total_bytes))
+                format!("download: {id} {}{verification}", download_progress(d.bytes, d.total_bytes))
             }
         })
+    }
+
+    fn custom_download_line(&self) -> Option<String> {
+        let d = self.custom_download.as_ref()?;
+        Some(format!("custom download: {} {}", single_line(&d.model_id), download_progress(d.bytes, d.total_bytes)))
+    }
+
+    pub fn mirrors_custom_download(&self) -> bool {
+        self.download.as_ref().zip(self.custom_download.as_ref()).is_some_and(|(standard, custom)| {
+            standard.state == "downloading" && standard.id == custom.model_id
+                && standard.bytes == custom.bytes && standard.total_bytes == custom.total_bytes
+        })
+    }
+
+}
+
+fn download_progress(bytes: u64, total_bytes: u64) -> String {
+    if total_bytes == 0 {
+        format!("{:.1} GiB downloaded (total unknown)", gib(bytes))
+    } else {
+        format!("{:.1}/{:.1} GiB", gib(bytes), gib(total_bytes))
     }
 }
 
@@ -126,12 +192,20 @@ pub const GPU_LOST: &str = "GPU not available: check the driver, then sudo syste
 pub fn status_text(status: &Status, now: u64) -> String {
     let (line, tone) = status_line(status);
     let mut text = if tone == Tone::Warn { format!("! {line}") } else { line };
-    if let Some(detail) = status.download_line() {
+    if let Some(detail) = status.download_line().filter(|_| !status.mirrors_custom_download()) {
+        text.push('\n');
+        text.push_str(&detail);
+    }
+    if let Some(detail) = status.custom_download_line() {
         text.push('\n');
         text.push_str(&detail);
     }
     if let Some(error) = &status.model_error {
-        text.push_str(&format!("\n! {error}"));
+        text.push_str(&format!("\n! {}", single_line(error)));
+    }
+    let pending = status.pending_custom_cleanup.len();
+    if pending > 0 {
+        text.push_str(&format!("\ncustom files awaiting cleanup: {pending}. Run publicompute custom clean"));
     }
     let Some(network) = &status.network else { return text };
     let rate = |bits: u64| {
@@ -156,8 +230,8 @@ pub fn status_line(s: &Status) -> (String, Tone) {
     if let Some(message) = s.update_message() {
         return (message, Warn);
     }
-    let loaded = s.loaded_model.clone().unwrap_or_else(|| "the model".into());
-    let chosen = s.preference.model.clone().unwrap_or_else(|| loaded.clone());
+    let loaded = single_line(s.loaded_model.as_deref().unwrap_or("the model"));
+    let chosen = s.preference.model.as_deref().map_or_else(|| loaded.clone(), single_line);
     if s.gpu_lost {
         return (GPU_LOST.into(), Warn);
     }
@@ -188,13 +262,27 @@ pub fn status_line(s: &Status) -> (String, Tone) {
         }
         return (format!("Serving {loaded}"), Plain);
     };
-    let serving = c.serving.clone().unwrap_or_else(|| loaded.clone());
+    let serving = c.serving.as_deref().map_or_else(|| loaded.clone(), single_line);
     let reason = c.reason.strip_prefix("FREE_SEAT_REASON_").unwrap_or(&c.reason);
     if reason == "BUSY" {
         return match s.gpu.as_ref().map(|g| g.temperature_celsius) {
             Some(t) if t >= HOT_CELSIUS => (format!("Card hot ({t} °C) — it resumes by itself"), Warn),
             _ => ("Card busy with another program — the free seat is suspended".into(), Warn),
         };
+    }
+    if s.in_custom_room() {
+        let room = c.room_id.as_deref().filter(|s| !s.is_empty()).map(single_line);
+        let label = room.map_or_else(|| "Custom room".to_owned(), |id| format!("Custom room {id}"));
+        let available = c.free_seat;
+        let fallback = if available { format!("Serving {serving}") } else { "Waiting for a private chain".into() };
+        let tone = if matches!(reason, "DISK_TOO_SMALL" | "VRAM_TOO_SMALL" | "INSUFFICIENT_RAM" | "NAT_BLOCKED") {
+            Warn
+        } else if available {
+            Good
+        } else {
+            Plain
+        };
+        return (format!("{label} — {}", detail_or(&c.detail, fallback)), tone);
     }
     if c.free_seat {
         let chain = if c.in_chain { " (in chain)" } else { "" };
@@ -203,7 +291,7 @@ pub fn status_line(s: &Status) -> (String, Tone) {
     match reason {
         "WARMING_UP" => (format!("Starting {serving} — free seat shortly"), Plain),
         "MODE_FREE" if s.preference.mode == "free" => match c.serving.as_deref() {
-            Some(model) => (format!("Free card — serving {model}"), Good),
+            Some(model) => (format!("Free card — serving {}", single_line(model)), Good),
             None => ("Free card — waiting for work".into(), Plain),
         },
         "MODE_FREE" => (format!("Free card (automatic) — back to use at the next chat on {chosen}"), Plain),
@@ -241,7 +329,56 @@ pub fn status_line(s: &Status) -> (String, Tone) {
 fn detail_or(detail: &str, fallback: String) -> String {
     let mut chars = detail.trim().chars();
     match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
+        Some(first) => single_line(&first.to_uppercase().chain(chars).collect::<String>()).into_owned(),
         None => fallback,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn custom_room_status_warns_for_stage_and_network_limits() {
+        let mut status: Status = serde_json::from_value(json!({
+            "connected": true, "paused": false,
+            "contribution": {
+                "effective_mode": "custom", "room_id": "cr_test", "serving": "custom-1",
+                "detail": "waiting for peers"
+            }
+        })).unwrap();
+        assert_eq!(status_line(&status), ("Custom room cr_test — Waiting for peers".into(), Tone::Plain));
+        for reason in ["DISK_TOO_SMALL", "VRAM_TOO_SMALL", "INSUFFICIENT_RAM", "NAT_BLOCKED"] {
+            let contribution = status.contribution.as_mut().unwrap();
+            contribution.reason = format!("FREE_SEAT_REASON_{reason}");
+            contribution.detail = "check the agent\nfor details".into();
+            assert_eq!(status_line(&status), ("Custom room cr_test — Check the agent\\nfor details".into(), Tone::Warn));
+        }
+    }
+
+    #[test]
+    fn custom_progress_is_indeterminate_and_only_rendered_once_when_mirrored() {
+        let mut status: Status = serde_json::from_value(json!({
+            "connected": true, "paused": false,
+            "download": {"id":"custom-1", "state":"downloading", "bytes":1073741824, "total_bytes":0},
+            "custom_download": {"model_id":"custom-1", "bytes":1073741824, "total_bytes":0},
+            "pending_custom_cleanup": [{
+                "model_fp":"1234567890abcdef", "model_id":"custom-1", "repo":"org/repo",
+                "room_id":"cr_test", "layer_start":0, "layer_end":8, "bytes":1073741824, "status":"pending"
+            }]
+        })).unwrap();
+        let text = status_text(&status, 0);
+        assert_eq!(text.matches("download:").count(), 1);
+        assert!(text.contains("custom download: custom-1 1.0 GiB downloaded (total unknown)"));
+        assert!(text.contains("custom files awaiting cleanup: 1. Run publicompute custom clean"));
+
+        let standard = status.download.as_mut().unwrap();
+        standard.id = "qwen4-35b-a3b".into();
+        standard.total_bytes = 8 << 30;
+        let text = status_text(&status, 0);
+        assert_eq!(text.matches("download:").count(), 2);
+        assert!(text.contains("download: qwen4-35b-a3b 1.0/8.0 GiB"));
     }
 }

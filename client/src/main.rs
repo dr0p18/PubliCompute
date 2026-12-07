@@ -2,6 +2,7 @@
 //! Agent commands return a status line and chat streams the answer directly.
 
 mod chat;
+mod custom;
 mod render;
 mod sock;
 mod status;
@@ -21,12 +22,15 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use serde_json::{json, Value};
 
-use sock::Socket;
+use sock::{RequestError, Socket};
 use status::Status;
 
 const CHAT_URL: &str = "https://publicompute.com/chat";
-const USAGE: &str = "usage: publicompute [--data-dir DIR | --socket FILE] [--version | version | status [--json] | use <model> [--quant Q] [--weights-sha256 SHA] | free | pause | start | uninstall [--keep-models | --remove-models] | login | logout | chat [-v] [--model ID] [--api URL] [\"question\"]]";
+const USE_IN_ROOM: &str = "In a custom room. Run publicompute use <model>.";
+const FREE_IN_ROOM: &str = "In a custom room. Run publicompute free.";
+const USAGE: &str = "usage: publicompute [--data-dir DIR | --socket FILE] [--version | version | status [--json] | use <model> [--quant Q] [--weights-sha256 SHA] [--api URL] [--yes] | free [--api URL] [--yes] | custom [--help] | pause | start | uninstall [--keep-models | --remove-models] | login [--api URL] | logout [--api URL] | chat [-v] [--model ID] [--api URL] [\"question\"]]";
 const UNINSTALLER: &str = "/opt/publicompute-agent/uninstall.sh";
 
 fn main() {
@@ -53,8 +57,8 @@ fn run(args: Vec<String>) -> i32 {
         };
     }
     let result = match rest.first().map(String::as_str) {
-        Some("login") if rest.len() == 1 => chat::login(),
-        Some("logout") if rest.len() == 1 => chat::logout(),
+        Some("login") => chat::login(&rest[1..]),
+        Some("logout") => chat::logout(&rest[1..]),
         Some("chat") => chat::run(&socket, &rest[1..]),
         _ => command(&socket, &rest).map(|out| {
             if !out.is_empty() {
@@ -115,12 +119,9 @@ fn command_with_uninstaller(
             let v = sock::request(socket, &serde_json::json!({"op": "status"}))?;
             Ok(v["status"].to_string())
         }
-        ["free"] => free_card(socket),
-        ["use", model] => use_model(socket, model, None, None),
-        ["use", model, "--quant", q] => use_model(socket, model, Some(q), None),
-        ["use", model, "--weights-sha256", sha] => use_model(socket, model, None, Some(sha)),
-        ["use", model, "--quant", q, "--weights-sha256", sha]
-        | ["use", model, "--weights-sha256", sha, "--quant", q] => use_model(socket, model, Some(q), Some(sha)),
+        ["free", ..] => custom::preference(socket, false, &args[1..]),
+        ["use", ..] => custom::preference(socket, true, &args[1..]),
+        ["custom", ..] => custom::run(socket, &args[1..]),
         ["pause"] => switch_pause(socket, true),
         ["start"] => switch_pause(socket, false),
         ["uninstall"] | ["uninstall", "--keep-models" | "--remove-models"] => {
@@ -187,11 +188,6 @@ fn version(socket: &Socket) -> String {
     text
 }
 
-fn use_model(socket: &Socket, model: &str, quant: Option<&str>, weights_sha256: Option<&str>) -> Result<String, String> {
-    let reply = sock::set_preference(socket, Some(model), quant, weights_sha256)?;
-    Ok(use_reply_text(&reply, model))
-}
-
 fn free_card(socket: &Socket) -> Result<String, String> {
     sock::set_preference(socket, None, None, None)?;
     Ok("Free card: set".into())
@@ -221,9 +217,193 @@ fn clear_finished_switch(status: &Status, pending: &mut Option<sock::LocalModel>
 
 enum Msg {
     Status(Status),
+    Refreshed(u64, Status),
     Down(String),
     Key(KeyEvent),
     Resize,
+    Cleaned(Cleanup, Result<Value, RequestError>),
+}
+
+#[derive(Clone, Copy)]
+enum Cleanup {
+    Delete,
+    Keep,
+}
+
+#[derive(Default)]
+struct Tui {
+    status: Option<Status>,
+    status_generation: u64,
+    notice: String,
+    pending_switch: Option<sock::LocalModel>,
+    picking: Vec<sock::LocalModel>,
+    cleaning: Option<String>,
+}
+
+impl Tui {
+    fn set_status(&mut self, status: Status) {
+        self.status_generation += 1;
+        clear_finished_switch(&status, &mut self.pending_switch, &mut self.notice);
+        self.status = Some(status);
+    }
+
+    fn clear_status(&mut self) {
+        self.status = None;
+        self.status_generation += 1;
+        self.picking.clear();
+        self.pending_switch = None;
+    }
+
+    fn picker_notice(&self) -> String {
+        let list: Vec<String> = self.picking.iter().enumerate().map(|(i, model)| {
+            let key = if i == 0 { "1/Enter".into() } else { (i + 1).to_string() };
+            let mut label = format!("[{key}] {} {}", model.id, model.quant);
+            if self.picking.iter().filter(|other| other.id == model.id && other.quant == model.quant).nth(1).is_some() {
+                if let Some(sha) = model.weights_sha256.as_deref().and_then(|h| h.get(..8)) {
+                    label.push_str(&format!(" ({sha})"));
+                }
+            }
+            label
+        }).collect();
+        format!("Use which model?  {}  (any other key cancels)", list.join("  "))
+    }
+
+    fn key(&mut self, socket: &Socket, tx: &mpsc::Sender<Msg>, key: KeyEvent, cleanup_model_fp: Option<&str>) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && quit_key(key) {
+            return true;
+        }
+        let cleanup = match key.code {
+            KeyCode::Char('y' | 'Y') => Some(Cleanup::Delete),
+            KeyCode::Char('k' | 'K') => Some(Cleanup::Keep),
+            _ => None,
+        };
+        if let Some(cleanup) = cleanup {
+            if let Some(fp) = cleanup_model_fp.filter(|_| {
+                self.picking.is_empty() && self.cleaning.is_none()
+                    && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+            }) {
+                self.start_cleanup(socket, tx, cleanup, fp);
+            }
+            return false;
+        }
+
+        let in_room = self.status.as_ref().is_some_and(Status::in_custom_room);
+        let room_notice = match key.code {
+            KeyCode::Char('u' | 'U') if in_room => Some(USE_IN_ROOM),
+            KeyCode::Char('f' | 'F') if in_room => Some(FREE_IN_ROOM),
+            _ => None,
+        };
+        if let Some(notice) = room_notice {
+            self.picking.clear();
+            self.pending_switch = None;
+            self.notice = notice.into();
+            return false;
+        }
+        if self.status.is_some() && !self.picking.is_empty() {
+            let index = match key.code {
+                KeyCode::Enter => Some(0),
+                KeyCode::Char(c) => c.to_digit(10).and_then(|digit| digit.checked_sub(1)).map(|digit| digit as usize),
+                _ => None,
+            };
+            if let Some(model) = index.and_then(|i| self.picking.get(i)) {
+                self.notice = if in_room {
+                    USE_IN_ROOM.into()
+                } else {
+                    match sock::set_preference(socket, Some(&model.id), Some(&model.quant), model.weights_sha256.as_deref()) {
+                        Ok(reply) => {
+                            if matches!(reply["state"].as_str(), Some("switching" | "downloading")) {
+                                self.pending_switch = Some(model.clone());
+                            }
+                            use_reply_text(&reply, &model.id)
+                        }
+                        Err(e) => format!("! {e}"),
+                    }
+                };
+            }
+            self.picking.clear();
+            return false;
+        }
+
+        self.notice.clear();
+        self.pending_switch = None;
+        match key.code {
+            _ if quit_key(key) => return true,
+            KeyCode::Char('u' | 'U') if self.status.is_some() => {
+                if let Some(message) = self.status.as_ref().and_then(Status::update_message) {
+                    self.notice = format!("! {message}");
+                } else {
+                    match sock::get_models(socket) {
+                        Ok(models) if models.is_empty() => self.notice = "no models installed".into(),
+                        Ok(models) => self.picking = models,
+                        Err(e) => self.notice = format!("! {e}"),
+                    }
+                }
+            }
+            KeyCode::Char('f' | 'F') if self.status.is_some() => {
+                self.notice = free_card(socket).unwrap_or_else(|e| format!("! {e}"));
+            }
+            KeyCode::Char('p' | 'P') => {
+                if let Some(s) = &self.status {
+                    if let Err(e) = sock::set_pause(socket, !s.paused) {
+                        self.notice = format!("! {e}");
+                    }
+                }
+            }
+            KeyCode::Char('c' | 'C') => self.notice = format!("Chat: {CHAT_URL}"),
+            _ => {}
+        }
+        false
+    }
+
+    fn start_cleanup(&mut self, socket: &Socket, tx: &mpsc::Sender<Msg>, cleanup: Cleanup, model_fp: &str) {
+        let (action, timeout, notice) = match cleanup {
+            Cleanup::Delete => ("delete", Duration::from_secs(60), "Deleting custom files…"),
+            Cleanup::Keep => ("keep", sock::REQUEST_TIMEOUT, "Keeping custom files…"),
+        };
+        self.pending_switch = None;
+        self.cleaning = Some(model_fp.to_owned());
+        self.notice = notice.into();
+        let request = json!({"op": "custom_clean", "action": action, "model_fp": model_fp});
+        let socket = socket.clone();
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let result = sock::request_within(&socket, &request, timeout);
+            let _ = tx.send(Msg::Cleaned(cleanup, result));
+        });
+    }
+
+    fn cleaned(&mut self, socket: &Socket, tx: &mpsc::Sender<Msg>, cleanup: Cleanup, result: Result<Value, RequestError>) {
+        let model_fp = self.cleaning.take();
+        self.pending_switch = None;
+        self.notice = match result {
+            Ok(reply) => {
+                // Retire the answered prompt while the fresh status is on its way.
+                if let (Some(status), Some(fp)) = (&mut self.status, model_fp) {
+                    status.pending_custom_cleanup.retain(|entry| entry.model_fp != fp);
+                }
+                match cleanup {
+                    Cleanup::Delete => {
+                        let freed = status::gib(reply["freed_bytes"].as_u64().unwrap_or_default());
+                        format!("Deleted custom files. Freed {freed:.1} GiB.")
+                    }
+                    Cleanup::Keep => "Kept custom files.".into(),
+                }
+            }
+            Err(RequestError::Timeout) if matches!(cleanup, Cleanup::Delete) => {
+                "! Deletion outcome is uncertain: the agent request timed out after 60 s. Run publicompute custom clean list to check.".into()
+            }
+            Err(error) => format!("! {error}"),
+        };
+        let socket = socket.clone();
+        let tx = tx.clone();
+        self.status_generation += 1;
+        let generation = self.status_generation;
+        thread::spawn(move || {
+            if let Ok(status) = sock::get_status(&socket) {
+                let _ = tx.send(Msg::Refreshed(generation, status));
+            }
+        });
+    }
 }
 
 /// Restore the terminal on return and during panic unwinding. In raw mode
@@ -324,7 +504,7 @@ fn interactive(socket: &Socket) -> std::io::Result<()> {
         return Ok(());
     }
     // The key reader can remain blocked until process exit. It needs no join on shutdown.
-    let t = tx;
+    let t = tx.clone();
     thread::spawn(move || loop {
         let msg = match event::read() {
             Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => Msg::Key(k),
@@ -337,93 +517,48 @@ fn interactive(socket: &Socket) -> std::io::Result<()> {
         }
     });
 
-    let mut status: Option<Status> = None;
+    let mut tui = Tui::default();
     let mut down = String::new();
-    let mut notice = String::new();
-    let mut pending_switch = None;
-    let mut picking: Vec<sock::LocalModel> = Vec::new();
 
     loop {
         let (w, h) = terminal::size().unwrap_or((80, 24));
-        let frame = match &status {
-            Some(s) => render::render(s, w, h, now_unix(), &notice, color),
-            None if down.is_empty() => render::render_logo(if h < 6 { w.min(39) } else { w }, color),
-            None => render::render_down(w, &down, color),
+        let cleanup_model_fp = if let Some(status) = &tui.status {
+            let picker_notice;
+            let notice = if tui.picking.is_empty() {
+                &tui.notice
+            } else {
+                picker_notice = tui.picker_notice();
+                &picker_notice
+            };
+            let frame = render::render_dashboard(status, w, h, now_unix(), notice, color);
+            draw(&frame.rows, h)?;
+            frame.cleanup_model_fp
+        } else {
+            let frame = if down.is_empty() {
+                render::render_logo(if h < 6 { w.min(39) } else { w }, color)
+            } else {
+                render::render_down(w, &down, color)
+            };
+            draw(&frame, h)?;
+            None
         };
-        draw(&frame, h)?;
 
         match rx.recv() {
-            Ok(Msg::Status(s)) => {
-                clear_finished_switch(&s, &mut pending_switch, &mut notice);
-                status = Some(s);
-            }
+            Ok(Msg::Status(s)) => tui.set_status(s),
             Ok(Msg::Down(why)) => {
-                status = None;
+                tui.clear_status();
                 down = why;
             }
+            // A one-shot reply may arrive after a newer subscription snapshot.
+            Ok(Msg::Refreshed(generation, s)) if generation == tui.status_generation => tui.set_status(s),
+            Ok(Msg::Refreshed(..)) => {}
             Ok(Msg::Resize) => write!(std::io::stdout(), "\x1b[2J")?,
+            Ok(Msg::Cleaned(cleanup, result)) => tui.cleaned(socket, &tx, cleanup, result),
             Ok(Msg::Key(k)) => {
-                if k.modifiers.contains(KeyModifiers::CONTROL) && quit_key(k) {
+                // A resize can hide the prompt before its event reaches the loop.
+                let fp = cleanup_model_fp.filter(|_| terminal::size().unwrap_or((80, 24)) == (w, h)).map(str::to_owned);
+                if tui.key(socket, &tx, k, fp.as_deref()) {
                     return Ok(());
-                }
-                if !picking.is_empty() {
-                    notice = match k.code {
-                        KeyCode::Char(c) => match c.to_digit(10).filter(|d| *d >= 1 && *d as usize <= picking.len()) {
-                            Some(d) => {
-                                let m = &picking[d as usize - 1];
-                                match sock::set_preference(socket, Some(&m.id), Some(&m.quant), m.weights_sha256.as_deref()) {
-                                    Ok(reply) => {
-                                        if matches!(reply["state"].as_str(), Some("switching" | "downloading")) {
-                                            pending_switch = Some(m.clone());
-                                        }
-                                        use_reply_text(&reply, &m.id)
-                                    }
-                                    Err(e) => format!("! {e}"),
-                                }
-                            }
-                            None => String::new(),
-                        },
-                        _ => String::new(),
-                    };
-                    picking.clear();
-                    continue;
-                }
-                notice.clear();
-                pending_switch = None;
-                match k.code {
-                    _ if quit_key(k) => return Ok(()),
-                    KeyCode::Char('u') | KeyCode::Char('U') if status.as_ref().and_then(|s| s.update_message()).is_some() => {
-                        notice = format!("! {}", status.as_ref().and_then(|s| s.update_message()).unwrap_or_default());
-                    }
-                    KeyCode::Char('u') | KeyCode::Char('U') if status.is_some() => match sock::get_models(socket) {
-                        Ok(m) if m.is_empty() => notice = "no models installed".into(),
-                        Ok(m) => {
-                            let list: Vec<String> = m.iter().enumerate().map(|(i, x)| {
-                                let mut label = format!("[{}] {} {}", i + 1, x.id, x.quant);
-                                if m.iter().filter(|other| other.id == x.id && other.quant == x.quant).nth(1).is_some() {
-                                    if let Some(sha) = x.weights_sha256.as_deref().and_then(|h| h.get(..8)) {
-                                        label.push_str(&format!(" ({sha})"));
-                                    }
-                                }
-                                label
-                            }).collect();
-                            notice = format!("Use which model?  {}  (any other key cancels)", list.join("  "));
-                            picking = m;
-                        }
-                        Err(e) => notice = format!("! {e}"),
-                    },
-                    KeyCode::Char('f') | KeyCode::Char('F') if status.is_some() => {
-                        notice = free_card(socket).unwrap_or_else(|e| format!("! {e}"));
-                    }
-                    KeyCode::Char('p') | KeyCode::Char('P') => {
-                        if let Some(s) = &status {
-                            if let Err(e) = sock::set_pause(socket, !s.paused) {
-                                notice = format!("! {e}");
-                            }
-                        }
-                    }
-                    KeyCode::Char('c') | KeyCode::Char('C') => notice = format!("Chat: {CHAT_URL}"),
-                    _ => {}
                 }
             }
             Err(_) => return Ok(()),

@@ -31,7 +31,23 @@ fn main() {
     let role = args.first().cloned().unwrap_or_default();
     let val = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     eprintln!("[fake-stage] {role} args: {}", args.join(" "));
+    if let Ok(devices) = std::env::var("CUDA_VISIBLE_DEVICES") {
+        eprintln!("[fake-stage] CUDA_VISIBLE_DEVICES={devices}");
+    }
+    let oom = std::env::var("FAKE_STAGE_OOM").as_deref() == Ok("1");
+    if oom {
+        eprintln!("CUDA error: out of memory");
+    }
+    if let Ok(line) = std::env::var("FAKE_STAGE_STDERR_LINE") {
+        eprintln!("{line}");
+    }
     std::thread::sleep(env_ms("FAKE_STAGE_START_DELAY_MS"));
+    if oom {
+        std::process::exit(1);
+    }
+    if std::env::var_os("FAKE_STAGE_EXIT_BEFORE_READY").is_some() {
+        return;
+    }
     let exit_ms = env_ms("FAKE_STAGE_EXIT_AFTER_MS");
     if !exit_ms.is_zero() {
         std::thread::spawn(move || {

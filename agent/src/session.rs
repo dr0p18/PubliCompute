@@ -51,6 +51,7 @@ pub struct NodeConfig {
     pub model: ModelRef,
     pub costs: Option<HostCosts>,
     pub hardware: publicompute_proto::node::HardwareProfile,
+    pub disk_dir: std::path::PathBuf,
     /// Engine health and execution reservation.
     pub sup: Arc<Supervisor>,
     /// Stage process manager, when this agent runs a stage.
@@ -142,7 +143,11 @@ fn inventory(cfg: &NodeConfig, engine: &Engine) -> ModelInventory {
     if let Some(transfer) = cfg.live.changes.inventory() {
         models.push(transfer);
     }
-    ModelInventory { models }
+    let cached_custom_stages = cfg
+        .stages
+        .as_ref()
+        .map_or_else(Vec::new, |stages| stages.cached_custom_stages());
+    ModelInventory { models, cached_custom_stages }
 }
 
 fn single_loaded(cfg: &NodeConfig) -> bool {
@@ -151,10 +156,13 @@ fn single_loaded(cfg: &NodeConfig) -> bool {
 
 fn features(cfg: &NodeConfig) -> Vec<i32> {
     let mut features = vec![AgentFeature::Contribution as i32];
-    if cfg.stages.is_some() {
+    if let Some(stages) = &cfg.stages {
         features.push(AgentFeature::Stages as i32);
         // The stage binary shipped with the agent applies the assigned engine profile.
         features.push(AgentFeature::StageEngineProfile as i32);
+        if stages.custom_cache().is_some() {
+            features.push(AgentFeature::CustomPartialDownload as i32);
+        }
     }
     if cfg.stage_engine.is_some() {
         features.push(AgentFeature::EngineSwitch as i32);
@@ -328,10 +336,14 @@ async fn run_inner(
     } else {
         session_availability(cfg, cfg.sup.state(), waiting_for_single)
     };
+    let mut reconnect_rx = cfg.live.reconnect_rx();
+    let hello_generation = *reconnect_rx.borrow_and_update();
+    let mut hardware = cfg.hardware.clone();
+    hardware.models_free_disk_bytes = crate::hardware::disco_libero(&cfg.disk_dir);
     out.send(node_message::Body::Hello(Hello {
         protocol_version: Some(PROTOCOL_VERSION),
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
-        hardware: Some(cfg.hardware.clone()),
+        hardware: Some(hardware),
         models: Some(inv_iniziale.clone()),
         availability: last_avail as i32,
         region: cfg.region.clone(),
@@ -408,6 +420,10 @@ async fn run_inner(
     state_rx.mark_changed();
     let mut pause_rx = cfg.live.pause_rx();
     pause_rx.mark_changed();
+    let mut custom_inventory_rx = cfg.stages.as_ref().and_then(|s| s.inventory_rx());
+    if let Some(rx) = &mut custom_inventory_rx {
+        rx.mark_unchanged();
+    }
     let mut model_rx = cfg.live.changes.subscribe();
     // Subscribe to preference changes only when the peer supports updates.
     let mut pref_rx = cfg.contribution.subscribe();
@@ -444,9 +460,15 @@ async fn run_inner(
     // queue can suspend any branch, including heartbeats and inventory updates.
     let run_control = async {
         loop {
-            let change = cfg.live.changes.switching();
             let chain_active = cfg.stages.as_ref().is_some_and(|s| s.has_chain());
+            cfg.live.changes.defer_saved_switch(chain_active);
+            let change = cfg.live.changes.switching().filter(|change| !change.automatic() || !chain_active);
             let idle = lease.is_empty() && !chain_active;
+            if idle && output.is_none() && model_departure.is_none() && change.is_none()
+                && *reconnect_rx.borrow_and_update() != hello_generation
+            {
+                break Ok(SessionEnd::Reconnect);
+            }
             if let Some(change) = change {
                 if model_departure.is_none() && output.is_none() {
                     let deadline = change.deadline().unwrap();
@@ -626,6 +648,9 @@ async fn run_inner(
                         Some(coordinator_message::Body::ContributionStatus(st)) => {
                             let new = cfg.contribution.receive_status(st.clone());
                             if new {
+                                if let Some(cache) = cfg.stages.as_ref().and_then(|stages| stages.custom_cache()) {
+                                    cache.set_room((!st.room_id.is_empty()).then(|| st.room_id.clone()));
+                                }
                                 cfg.live.notify();
                             }
                             if new && ultimo_stato.as_ref() != Some(&st) {
@@ -732,7 +757,18 @@ async fn run_inner(
                 }
                 _ = state_rx.changed() => {}
                 _ = pause_rx.changed() => {}
+                _ = async {
+                    match &mut custom_inventory_rx {
+                        Some(rx) => {
+                            if rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 _ = model_rx.changed() => {}
+                _ = reconnect_rx.changed() => {}
                 _ = async {
                     if let Some(deadline) = model_departure {
                         tokio::time::sleep_until(deadline).await;
@@ -777,6 +813,10 @@ async fn run_inner(
             tokio::select! {
                 biased;
                 change = cfg.live.changes.wait_deadline() => {
+                    if change.automatic() && cfg.stages.as_ref().is_some_and(|s| s.has_chain()) {
+                        cfg.live.changes.defer_saved_switch(true);
+                        continue;
+                    }
                     if cfg.live.changes.claim(&change).await {
                         warn!("model switch deadline reached; releasing active work");
                         break Ok(SessionEnd::SwitchModel(change));
@@ -1182,7 +1222,9 @@ async fn handle_offer(
         info!(lease = %lease_id, ?reason, detail, "lease offer rejected");
         node_message::Body::LeaseReject(LeaseReject { lease_id: lease_id.clone(), reason: reason as i32, detail: detail.to_string() })
     };
-    if cfg.live.changes.switching().is_some() {
+    if cfg.live.changes.switching().is_some_and(|change| {
+        !change.automatic() || !cfg.stages.as_ref().is_some_and(|stages| stages.has_chain())
+    }) {
         return out.send(reject(LeaseRejectReason::HostBusy, "agent is changing models")).await;
     }
     if cfg.live.is_paused() || cfg.gpu.unavailable() || cfg.gpu_profile_missing() {
@@ -1216,13 +1258,18 @@ async fn handle_offer(
             return out.send(reject(reason, r.detail)).await;
         }
     }
+    let stage_model = match &**engine {
+        Engine::Stages(engine) => engine.stages.active_model(),
+        _ => None,
+    };
+    let serving_model = if stage { stage_model.as_ref() } else { Some(&cfg.model) };
+    if serving_model.is_none() || offer.model.as_ref() != serving_model {
+        return out.send(reject(LeaseRejectReason::ModelNotReady, "requested model does not match the loaded model")).await;
+    }
     if let Engine::Stages(e) = &**engine {
         if !e.pronto() {
             return out.send(reject(LeaseRejectReason::HostBusy, "chain not ready; no head in service")).await;
         }
-    }
-    if offer.model.as_ref() != Some(&cfg.model) {
-        return out.send(reject(LeaseRejectReason::ModelNotReady, "requested model does not match the loaded model")).await;
     }
     let logic = offer.logic.unwrap_or_default();
     if !logic::is_supported(logic.format_version) {
@@ -1614,6 +1661,7 @@ async fn run_verify(send: &mut quinn::SendStream, r: &mut FrameReader, engine: &
 
 #[cfg(test)]
 mod tests {
+    mod custom_tests;
     use std::sync::atomic::Ordering;
 
     use super::*;
@@ -1672,7 +1720,7 @@ mod tests {
             progress,
         );
         sup.start().await.unwrap();
-        let cfg = NodeConfig { model: ModelRef::default(), costs: None, hardware: Default::default(), sup, stages: None, stage_engine: None, region: String::new(), nat_class: String::new(), iroh_node_id: String::new(), slots: 1, contribution: contributo_prova("nodo"), gpu: Default::default(), model_paths: None, output: watch::channel(false).1, live: crate::control::Live::new(), model_store: None };
+        let cfg = NodeConfig { model: ModelRef::default(), costs: None, hardware: Default::default(), disk_dir: ".".into(), sup, stages: None, stage_engine: None, region: String::new(), nat_class: String::new(), iroh_node_id: String::new(), slots: 1, contribution: contributo_prova("nodo"), gpu: Default::default(), model_paths: None, output: watch::channel(false).1, live: crate::control::Live::new(), model_store: None };
         (f, cfg)
     }
 
@@ -1923,7 +1971,7 @@ mod tests {
         );
         sup.start().await.unwrap();
         let model = ModelRef { model_id: "m".into(), quantization: "q".into(), weights_sha256: vec![7; 32] };
-        (NodeConfig { model, costs: None, hardware: Default::default(), sup, stages: Some(stages.clone()), stage_engine: None, region: String::new(), nat_class: String::new(), iroh_node_id: String::new(), slots: 1, contribution: contributo_prova(name), gpu: Default::default(), model_paths: None, output: watch::channel(false).1, live: crate::control::Live::new(), model_store: None }, engine, stages)
+        (NodeConfig { model, costs: None, hardware: Default::default(), disk_dir: ".".into(), sup, stages: Some(stages.clone()), stage_engine: None, region: String::new(), nat_class: String::new(), iroh_node_id: String::new(), slots: 1, contribution: contributo_prova(name), gpu: Default::default(), model_paths: None, output: watch::channel(false).1, live: crate::control::Live::new(), model_store: None }, engine, stages)
     }
 
     fn offerta_chat(cfg: &NodeConfig, request_id: &str, text: &str, max_tokens: u32) -> WorkOffer {
@@ -1994,7 +2042,7 @@ mod tests {
     #[tokio::test]
     async fn chain_head_chat_streams_deltas_and_result() {
         let (cfg, engine, stages) = nodo_testa("chat-lease", vec![]).await;
-        assert_eq!(features(&cfg), vec![AgentFeature::Contribution as i32, AgentFeature::Stages as i32, AgentFeature::StageEngineProfile as i32]);
+        assert_eq!(features(&cfg), vec![AgentFeature::Contribution as i32, AgentFeature::Stages as i32, AgentFeature::StageEngineProfile as i32, AgentFeature::CustomPartialDownload as i32]);
         let (client, server) = loopback().await;
         let coord = tokio::spawn(coordinatore(server, "r1".into(), None));
         let mut offerta = offerta_chat(&cfg, "r1", "cached-ciao", 50);
@@ -2381,7 +2429,7 @@ mod tests {
         batch.task = Some(work_offer::Task::Batch(publicompute_proto::node::BatchTask { requests: vec![] }));
         assert_eq!(esito_offerta(&cfg, &engine, &client, batch).await, Some(LeaseRejectReason::HostBusy));
         stages.stop_all().await;
-        assert_eq!(esito_offerta(&cfg, &engine, &client, offerta_chat(&cfg, "r", "x", 5)).await, Some(LeaseRejectReason::HostBusy));
+        assert_eq!(esito_offerta(&cfg, &engine, &client, offerta_chat(&cfg, "r", "x", 5)).await, Some(LeaseRejectReason::ModelNotReady));
         let (_f, single) = node(400).await;
         let engine1 = single.sup.engine.clone();
         let mut single = single;
@@ -2674,7 +2722,7 @@ mod tests {
     async fn dual_node(name: &str, stage_env: &[(&str, &str)], llama_args: &[&str]) -> (NodeConfig, std::path::PathBuf, u16) {
         let dir = tempdir(name);
         let config = cfg_test(&dir);
-        let model_path = config.model.model.clone();
+        let model_path = config.model.as_ref().unwrap().model.clone();
         let stages = Stages::new(StagesConfig {
             env: stage_env.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(),
             ..config
@@ -2722,7 +2770,7 @@ mod tests {
         let mut hardware = publicompute_proto::node::HardwareProfile::default();
         hardware.gpus.push(Default::default());
         (NodeConfig {
-            model, hardware, costs: None, sup, stages: Some(stages), stage_engine: Some(stage_engine), slots: 2,
+            model, hardware, disk_dir: dir.clone(), costs: None, sup, stages: Some(stages), stage_engine: Some(stage_engine), slots: 2,
             region: "EU".into(), nat_class: String::new(), iroh_node_id: String::new(),
             contribution: contributo_prova(name), gpu, model_paths: Some(ModelPaths::single(model_path)), output: watch::channel(false).1,
             live: crate::control::Live::new(),
@@ -2773,7 +2821,7 @@ mod tests {
         let pid = sup.child_pid_for_test().await;
         let stages = cfg.stages.clone().unwrap();
         let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 100)).await;
-        assert_eq!(peer.hello.features, vec![AgentFeature::Contribution as i32, AgentFeature::Stages as i32, AgentFeature::StageEngineProfile as i32, AgentFeature::EngineSwitch as i32]);
+        assert_eq!(peer.hello.features, vec![AgentFeature::Contribution as i32, AgentFeature::Stages as i32, AgentFeature::StageEngineProfile as i32, AgentFeature::CustomPartialDownload as i32, AgentFeature::EngineSwitch as i32]);
 
         let mut a = assignment("ad", 1, 1, 2, 0);
         peer.accept_chat(offer.clone()).await;
@@ -3203,7 +3251,7 @@ mod tests {
         use publicompute_proto::common::{Error, ErrorCode};
 
         let (_f, cfg) = nodo_con_modello("reject-release").await;
-        let message = "the coordinator requires agent version 0.2.0";
+        let message = "the coordinator requires agent version 0.3.0";
         let error = Error { code: ErrorCode::AgentTooOld as i32, message: message.into(), ..Default::default() };
         let (fin, _) = Finta::start_reply(cfg, coordinator_message::Body::Error(error), None).await;
         assert!(matches!(fin.done().await, SessionEnd::IncompatibleRelease(error) if error.0 == message));

@@ -74,9 +74,13 @@ impl ReadFailure {
 }
 
 async fn query(fields: &str, selector: Option<&str>, limit: Duration) -> Result<String, ReadFailure> {
+    run_query(&format!("--query-gpu={fields}"), selector, limit).await
+}
+
+async fn run_query(query: &str, selector: Option<&str>, limit: Duration) -> Result<String, ReadFailure> {
     let mut command = Command::new("nvidia-smi");
     command
-        .args([&format!("--query-gpu={fields}"), "--format=csv,noheader,nounits"])
+        .args([query, "--format=csv,noheader,nounits"])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -121,6 +125,91 @@ pub async fn read(uuid: Option<&str>) -> Result<Vec<Lettura>, ReadFailure> {
         return Err(ReadFailure::Error);
     }
     Ok(readings)
+}
+
+pub fn interpreta_processi(output: &str, pid: u32) -> Option<u64> {
+    let bytes = output
+        .lines()
+        .filter_map(|line| {
+            let (row_pid, memory) = line.split_once(',')?;
+            if row_pid.trim().parse::<u32>().ok()? != pid {
+                return None;
+            }
+            memory.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
+        })
+        .try_fold(0u64, u64::checked_add)?;
+    (bytes > 0).then_some(bytes)
+}
+
+pub async fn process_vram_bytes(pid: u32, uuid: Option<&str>) -> Option<u64> {
+    let output = run_query(
+        "--query-compute-apps=pid,used_gpu_memory",
+        uuid,
+        Duration::from_secs(3),
+    )
+    .await
+    .ok()?;
+    interpreta_processi(&output, pid)
+}
+
+pub async fn stable_vram_baseline(uuid: Option<&str>) -> Option<u64> {
+    async fn sample(uuid: Option<&str>) -> Option<u64> {
+        let output = query("memory.used,uuid", uuid, Duration::from_secs(3))
+            .await
+            .ok()?;
+        let mut samples = output.lines().filter_map(|line| {
+            let (memory, id) = line.split_once(',')?;
+            if uuid.is_some_and(|uuid| uuid != id.trim()) || !id.trim().starts_with("GPU-") {
+                return None;
+            }
+            memory.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
+        });
+        let first = samples.next()?;
+        samples.try_fold(first, u64::checked_add)
+    }
+
+    let mut previous = sample(uuid).await?;
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let current = sample(uuid).await?;
+        if current.abs_diff(previous) <= 64 << 20 {
+            return Some(current);
+        }
+        previous = current;
+    }
+    None
+}
+
+pub fn select_stage_vram(
+    per_pid: Option<u64>,
+    baseline: Option<u64>,
+    after: Option<u64>,
+    min_expected_gpu_bytes: u64,
+) -> u64 {
+    if let Some(bytes) = per_pid.filter(|bytes| *bytes > 0) {
+        return bytes;
+    }
+    after.zip(baseline)
+        .and_then(|(after, baseline)| after.checked_sub(baseline))
+        .filter(|bytes| *bytes >= min_expected_gpu_bytes)
+        .unwrap_or(0)
+}
+
+pub fn is_oom_stderr_line(line: &str) -> bool {
+    let line = line.trim().to_ascii_lowercase();
+    if ["cuda_host", "pinned memory", "std::bad_alloc"]
+        .iter()
+        .any(|text| line.contains(text))
+    {
+        return false;
+    }
+    line == "out of memory"
+        || (line.contains("out of memory") && (line.contains("cuda") || line.contains("ggml")))
+        || line.contains("cudaerrormemoryallocation")
+        || line.contains("cuda_error_out_of_memory")
+        || line.contains("cudamalloc failed")
+        || (line.contains("ggml_backend_cuda_buffer_type_alloc_buffer") && line.contains("failed"))
+        || line.contains("failed to allocate cuda")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -395,5 +484,47 @@ mod tests {
         let g = t.gpus();
         assert_eq!(g.len(), 2);
         assert_eq!(g[1].index, 1);
+    }
+
+    #[test]
+    fn process_memory_ignores_unavailable_and_malformed_rows() {
+        let rows = "42, 18\n41, 90\n42, [N/A]\n42, Not Supported\n42, 0\n42, 3, 5\n42, 6\ninvalid\n";
+        assert_eq!(interpreta_processi(rows, 42), Some(24 << 20));
+        assert_eq!(interpreta_processi(rows, 43), None);
+        assert_eq!(interpreta_processi("42, 0", 42), None);
+    }
+
+    #[test]
+    fn stage_memory_prefers_pid_and_checks_fallback_floor() {
+        assert_eq!(select_stage_vram(Some(3), Some(10), Some(20), 8), 3);
+        assert_eq!(select_stage_vram(Some(0), Some(10), Some(20), 10), 10);
+        assert_eq!(select_stage_vram(None, Some(10), Some(20), 11), 0);
+        assert_eq!(select_stage_vram(None, Some(20), Some(10), 0), 0);
+        assert_eq!(select_stage_vram(None, None, Some(20), 10), 0);
+    }
+
+    #[test]
+    fn detects_only_cuda_and_ggml_oom_lines() {
+        for line in [
+            "out of memory",
+            "CUDA error: Out Of Memory",
+            "cudaErrorMemoryAllocation",
+            "CUDA_ERROR_OUT_OF_MEMORY",
+            "cudaMalloc failed",
+            "ggml_backend_cuda_buffer_type_alloc_buffer: 12 MiB failed",
+            "failed to allocate CUDA0 buffer",
+        ] {
+            assert!(is_oom_stderr_line(line), "{line}");
+        }
+        for line in [
+            "std::bad_alloc",
+            "cannot load model",
+            "CPU out of memory",
+            "failed to allocate CUDA_Host buffer: out of memory",
+            "CUDA error allocating pinned memory: out of memory",
+            "ggml_backend_cuda_buffer_type_alloc_buffer: 12 MiB",
+        ] {
+            assert!(!is_oom_stderr_line(line), "{line}");
+        }
     }
 }

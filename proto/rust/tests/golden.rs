@@ -132,6 +132,7 @@ fn chain_messages_round_trip() {
             error: String::new(),
             port: 7001,
             load_seconds: 12.5,
+            ..Default::default()
         })),
     };
     let mut buf = BytesMut::new();
@@ -241,4 +242,58 @@ fn hello_ignores_unknown_fields_and_defaults_missing_fields() {
     let welcome = node::Welcome::decode(&b""[..]).unwrap();
     assert!(welcome.protocol_version.is_none());
     assert!(!welcome.peer_probes);
+}
+
+/// Legacy ModelInventory schema without cached_custom_stages (wire 0.4 before field 2).
+#[derive(Clone, PartialEq, prost::Message)]
+struct LegacyModelInventory {
+    #[prost(message, repeated, tag = "1")]
+    models: Vec<node::InstalledModel>,
+}
+
+#[test]
+fn model_inventory_cached_custom_stages_round_trip_and_wire_compat() {
+    use prost::Message;
+
+    let installed = node::InstalledModel {
+        model: Some(common::ModelRef {
+            model_id: "qwen4-35b-a3b".into(),
+            quantization: "Q4_K".into(),
+            weights_sha256: vec![0xaa; 32],
+        }),
+        status: node::ModelStatus::Ready as i32,
+        loaded: true,
+        size_bytes: 16 << 30,
+        slots: 2,
+        downloaded_bytes: 0,
+    };
+    let stage = node::CachedCustomStage {
+        weights_sha256: vec![0xbb; 32],
+        layer_start: 0,
+        layer_end: 18,
+        is_head: true,
+        is_tail: false,
+        has_ple: true,
+        commit_sha: "a".repeat(40),
+        header_sha256: "b".repeat(64),
+    };
+    let inv = node::ModelInventory {
+        models: vec![installed.clone()],
+        cached_custom_stages: vec![stage.clone()],
+    };
+    check_round_trip(inv.clone());
+    check_round_trip(node::NodeMessage {
+        seq: 42,
+        body: Some(node::node_message::Body::ModelInventory(inv.clone())),
+    });
+
+    // Legacy decoders that only know field 1 skip cached_custom_stages cleanly.
+    let bytes = inv.encode_to_vec();
+    let legacy = LegacyModelInventory::decode(bytes.as_slice()).unwrap();
+    assert_eq!(legacy.models, vec![installed.clone()]);
+
+    // Legacy payloads omitting field 2 decode with an empty cached_custom_stages list.
+    let from_legacy = node::ModelInventory::decode(legacy.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(from_legacy.models, vec![installed]);
+    assert!(from_legacy.cached_custom_stages.is_empty());
 }

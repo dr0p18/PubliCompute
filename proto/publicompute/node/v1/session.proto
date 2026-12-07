@@ -157,6 +157,18 @@ message AvailabilityUpdate {
 
 message ModelInventory {
   repeated InstalledModel models = 1;
+  repeated CachedCustomStage cached_custom_stages = 2;
+}
+
+message CachedCustomStage {
+  bytes weights_sha256 = 1;
+  uint32 layer_start = 2;
+  uint32 layer_end = 3;
+  bool is_head = 4;
+  bool is_tail = 5;
+  bool has_ple = 6;
+  string commit_sha = 7;
+  string header_sha256 = 8;
 }
 
 message InstalledModel {
@@ -281,12 +293,14 @@ enum AgentFeature {
   // The agent and its stage binary apply StageAssign.engine_profile. A node without it only receives the profile
   // f16/f16/auto/none/0, which is what such a node already does.
   AGENT_FEATURE_STAGE_ENGINE_PROFILE = 9;
+  AGENT_FEATURE_CUSTOM_PARTIAL_DOWNLOAD = 10;
 }
 
 enum ContributionMode {
   CONTRIBUTION_MODE_UNSPECIFIED = 0; // Unspecified is interpreted as FREE.
   CONTRIBUTION_MODE_USE = 1;         
-  CONTRIBUTION_MODE_FREE = 2;        
+  CONTRIBUTION_MODE_FREE = 2;
+  CONTRIBUTION_MODE_CUSTOM = 3; // Set by the coordinator from room membership.
 }
 
 // Send in Hello and whenever the member changes the card preference.
@@ -315,6 +329,7 @@ enum FreeSeatReason {
   FREE_SEAT_REASON_VRAM_TOO_SMALL = 14;         // The card cannot hold any stage of the model.
   FREE_SEAT_REASON_NAT_BLOCKED = 15;            // The router blocks incoming connections, so the card cannot join a chain.
   FREE_SEAT_REASON_INSUFFICIENT_RAM = 16;       // The machine has too little usable RAM to run the head stage of the model.
+  FREE_SEAT_REASON_DISK_TOO_SMALL = 17;         // The machine cannot store the files for its assigned stage.
 }
 
 // Reports what the card is serving and whether the member earns a slot. Sent on change.
@@ -329,6 +344,7 @@ message ContributionStatus {
   // Short English explanation, shown as is. Fixed texts or rounded numbers only: the coordinator sends this
   // message again whenever it changes, so it must not change on every pass.
   string detail = 8;
+  string room_id = 9;
 }
 
 enum ModelRole {

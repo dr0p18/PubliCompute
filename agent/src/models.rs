@@ -174,7 +174,7 @@ pub struct ActiveModel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     bytes: u64,
     mtime_ns: i128,
     inode: u64,
@@ -184,7 +184,7 @@ struct FileStamp {
 
 impl FileStamp {
     #[cfg(unix)]
-    fn read(meta: &Metadata) -> Result<Self> {
+    pub(crate) fn read(meta: &Metadata) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
             bytes: meta.len(),
@@ -196,7 +196,7 @@ impl FileStamp {
     }
 
     #[cfg(not(unix))]
-    fn read(meta: &Metadata) -> Result<Self> {
+    pub(crate) fn read(meta: &Metadata) -> Result<Self> {
         Ok(Self {
             bytes: meta.len(),
             mtime_ns: meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos() as i128,
@@ -221,6 +221,8 @@ pub struct Store {
     rejected: Mutex<HashMap<String, FileStamp>>,
     // Partials whose hash matched, keyed by file name: they are renamed only while their stamp is unchanged.
     checked: Mutex<HashMap<String, FileStamp>>,
+    #[cfg(test)]
+    space_checker: Option<std::sync::Arc<dyn crate::gguf_partial::SpaceChecker>>,
 }
 
 impl Store {
@@ -231,7 +233,18 @@ impl Store {
             cache: Default::default(),
             rejected: Default::default(),
             checked: Default::default(),
+            #[cfg(test)]
+            space_checker: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_space_checker(
+        mut self,
+        checker: std::sync::Arc<dyn crate::gguf_partial::SpaceChecker>,
+    ) -> Self {
+        self.space_checker = Some(checker);
+        self
     }
 
     fn dir(&self) -> PathBuf {
@@ -326,17 +339,42 @@ impl Store {
     }
 
     pub fn space(&self, missing: u64) -> Result<()> {
+        self.check_download_space(missing, 0)
+    }
+
+    pub(crate) fn free_disk_space(&self) -> Result<u64> {
+        use crate::gguf_partial::{DiskSpace, SpaceChecker};
+
         self.check_dir()?;
-        #[cfg(unix)]
-        {
-            let fs = rustix::fs::statvfs(self.dir()).context("check free model disk space")?;
-            check_space(missing, fs.f_bavail.saturating_mul(fs.f_frsize))
+        #[cfg(test)]
+        if let Some(checker) = &self.space_checker {
+            return checker
+                .available_bytes(&self.dir())
+                .context("check free model disk space");
         }
-        #[cfg(not(unix))]
-        {
-            let _ = missing;
-            Ok(())
-        }
+        DiskSpace.available_bytes(&self.dir()).context("check free model disk space")
+    }
+
+    pub fn check_download_space(&self, missing: u64, reserved: u64) -> Result<()> {
+        check_space(missing, self.free_disk_space()?.saturating_sub(reserved))
+    }
+
+    pub fn reserve_download_space(
+        &self, missing: u64, reservations: &crate::custom_cache::DiskReservations,
+    ) -> Result<crate::custom_cache::ReservationGuard> {
+        let mut available = 0;
+        reservations
+            .reserve_standard(missing, || {
+                available = self.free_disk_space().map_err(std::io::Error::other)?;
+                Ok(available.saturating_sub(RESERVE))
+            })?
+            .with_context(|| {
+                format!(
+                    "insufficient free disk space (need {:.1} GiB, have {:.1} GiB)",
+                    gib(missing.saturating_add(RESERVE)),
+                    gib(available.saturating_sub(reservations.reserved_bytes()))
+                )
+            })
     }
 
     pub fn active(&self, accept: impl FnOnce(&Model, &ActiveModel) -> bool) -> Result<Option<(&'static Model, ActiveModel)>> {
@@ -502,7 +540,6 @@ fn verify_hash(file: &mut File, entry: &ModelFile, stamp: &FileStamp, current: i
     Ok(hex::encode(hash.finalize()).eq_ignore_ascii_case(&entry.sha256))
 }
 
-#[cfg(unix)]
 fn check_space(missing: u64, available: u64) -> Result<()> {
     let required = missing.saturating_add(RESERVE);
     ensure!(

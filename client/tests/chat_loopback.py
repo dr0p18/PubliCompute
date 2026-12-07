@@ -71,6 +71,15 @@ class ChatLoopback(unittest.TestCase):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.session = self.directory / "publicompute/session"
         self.server = FAKE.crea_server(port=0, fast=True)
+
+        def get_with_membership(handler):
+            if handler.path == "/v1/custom":
+                if not handler._sessione():
+                    return handler._errore(401, "Session missing.", "unauthorized")
+                return handler._json(200, {"room": None})
+            return FAKE.Handler.do_GET(handler)
+
+        self.enterContext(patch.object(self.server.RequestHandlerClass, "do_GET", get_with_membership))
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
@@ -232,28 +241,30 @@ class ChatLoopback(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, self.answer_for("hello"))
         self.assertNotIn(b"contribution seat not used", result.stderr)
-        self.assertEqual(self.server.stato.utenti[EMAIL]["saldo"], 2345)
 
-    def test_paid_chat_reports_updated_balance(self):
+    def test_chat_without_contribution_seat_reports_speed(self):
         self.authenticate()
         env = dict(self.env, PUBLICOMPUTE_API="http://invalid.example.test")
         result = self.command("chat", "--model", MODEL, "--api", self.api, "hello", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, self.answer_for("hello"))
-        balance = self.server.stato.utenti[EMAIL]["saldo"]
-        self.assertLess(balance, 2345)
-        self.assertIn(f"contribution seat not used, balance {balance / 1000:.3f} credits".encode(), result.stderr)
+        self.assertIn(b"contribution seat not used", result.stderr)
         self.assertIn(b"tok/s", result.stderr)
 
     def test_chat_401(self):
         self.authenticate()
         with self.server.stato.lock:
             self.server.stato.sessioni.clear()
-        self.assert_error(self.chat("hello"), b"session expired, run publicompute login")
+        self.assert_error(self.chat("hello"), b"not logged in, run publicompute login")
 
-    def test_chat_402(self):
+    def test_chat_without_a_credit_balance(self):
         self.authenticate()
-        self.assert_error(self.chat("/402"), b"insufficient_credits")
+        token = json.loads(self.session.read_text())["token"]
+        status, body = self.request("GET", "/v1/me", cookie=f"pc_session={token}")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["credits"]["balance"], 0)
+        result = self.chat("hello")
+        self.assertEqual((result.returncode, result.stdout), (0, self.answer_for("hello")))
 
     def test_chat_model_and_admission_errors(self):
         self.authenticate()
@@ -387,6 +398,15 @@ class ChatLoopback(unittest.TestCase):
         self.assertFalse(self.session.exists())
         self.assertEqual(self.request("GET", "/v1/me", cookie=f"pc_session={token}")[0], 401)
 
+    def test_logout_checks_explicit_api_before_removing_session(self):
+        self.authenticate()
+        result = self.command("logout", "--api", f"http://localhost:{self.port}")
+        self.assert_error(result, b"session belongs to a different API")
+        self.assertTrue(self.session.exists())
+        result = self.command("logout", "--api", self.api)
+        self.assertEqual((result.returncode, result.stderr), (0, b"Logged out.\n"))
+        self.assertFalse(self.session.exists())
+
     def test_logout_removes_session_when_revocation_fails(self):
         self.authenticate()
         self.server.shutdown()
@@ -396,6 +416,55 @@ class ChatLoopback(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertIn(b"server revocation could not be confirmed", result.stderr)
         self.assertFalse(self.session.exists())
+
+    def test_custom_join_hides_code_and_confirms_account_and_room(self):
+        self.authenticate()
+        code = b"PC-ABCD-EFGH"
+        model = {
+            "id": "custom-1",
+            "kind": "custom",
+            "display_name": "Fixture model",
+            "repo": "org/repo",
+            "architecture": "qwen4exp",
+            "quantization": "Q4_K",
+            "license": "Apache 2.0",
+            "total_bytes": 2048,
+        }
+        paths = []
+
+        def post(handler):
+            paths.append(handler.path)
+            self.assertEqual(handler._corpo_json(), {"code": code.decode()})
+            if handler.path == "/v1/custom/join/preview":
+                return handler._json(200, {
+                    "room_id": "cr_fixture",
+                    "model": model,
+                    "estimated_stage_bytes": [1024, 1024],
+                    "ctx_per_slot": 32768,
+                    "member_count": 1,
+                    "responsibility": "Members are responsible for complying with the license.",
+                })
+            self.assertEqual(handler.path, "/v1/custom/join")
+            return handler._json(200, {
+                "id": "cr_fixture", "model": model, "ctx_per_slot": 32768,
+                "role": "member", "members": [],
+            })
+
+        with patch.object(FAKE.Handler, "do_POST", post):
+            for answer, expected in [(b"\n", 1), (b"y\n", 0)]:
+                with self.tty_command("custom", "join") as (child, master, slave):
+                    read_until(master, b"Invite code: ")
+                    self.assertFalse(termios.tcgetattr(slave)[3] & termios.ECHO)
+                    os.write(master, code + b"\n")
+                    prompt = read_until(child.stderr.fileno(), b"[y/N] ")
+                    self.assertIn(b"room cr_fixture", prompt)
+                    self.assertIn(EMAIL.encode(), prompt)
+                    self.assertTrue(termios.tcgetattr(slave)[3] & termios.ECHO)
+                    os.write(master, answer)
+                    out, err = child.communicate(timeout=6)
+                    self.assertEqual(child.returncode, expected, err)
+                    self.assertNotIn(code, read_available(master) + prompt + out + err)
+        self.assertEqual(paths, ["/v1/custom/join/preview", "/v1/custom/join/preview", "/v1/custom/join"])
 
     def test_interactive_ctrl_c_stops_answer_and_keeps_conversation(self):
         self.authenticate()

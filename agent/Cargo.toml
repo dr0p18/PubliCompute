@@ -1,6 +1,6 @@
 [package]
 name = "publicompute-agent"
-version = "0.2.0"
+version = "0.3.0"
 description = "Registers a node and runs inference assignments"
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,11 @@ rust-version.workspace = true
 [[bin]]
 name = "publicompute-agent"
 path = "src/main.rs"
+
+# Local partial GGUF slicer for engine parity tests. Keep it out of release packages.
+[[bin]]
+name = "gguf-slice"
+path = "src/bin/gguf_slice.rs"
 
 # Standalone engine fixture for managed-mode tests. Keep it out of release packages.
 [[bin]]

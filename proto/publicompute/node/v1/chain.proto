@@ -39,6 +39,23 @@ message StageAssign {
   // Zero disables parking. Both settings are fixed for the assignment epoch.
   uint32 park_ttl_s = 22;
   uint32 park_grace_s = 23;
+  string room_id = 24;
+  CustomStageSource custom_source = 25;
+}
+
+message CustomStageSource {
+  string repo = 1;
+  string commit_sha = 2;
+  string header_sha256 = 3;
+  repeated CustomStageFile files = 4;
+}
+
+message CustomStageFile {
+  string url = 1;
+  string sha256 = 2;
+  uint64 size = 3;
+  string role = 4;
+  string local_name = 5;
 }
 
 // KV cache types, flash attention and speculative drafting for one chain, as declared by the model catalogue.
@@ -70,11 +87,17 @@ message StageStatus {
     RUNNING = 3;
     FAILED = 4;
     STOPPED = 5;
+    DOWNLOADING = 6;
   }
   State state = 3;
   string error = 4;
   uint32 port = 5;               // Port bound by a downstream stage.
   double load_seconds = 6;
+  uint64 downloaded_bytes = 7;
+  uint64 download_total_bytes = 8;
+  uint64 vram_used_bytes = 9;
+  uint64 ram_used_bytes = 10;
+  bool load_oom = 11;
 }
 
 // The signed capability binds node identities and layer ranges to a chain.

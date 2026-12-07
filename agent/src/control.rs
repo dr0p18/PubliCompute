@@ -28,7 +28,8 @@ use tokio::sync::watch;
 use pause_file::PauseFile;
 
 use crate::{
-    contribution::{Contribution, PreferenceMode, ModelSelection},
+    contribution::{Contribution, ModelSelection, PreferenceMode},
+    custom_cache::{CleanError, CustomCacheEntry, CustomCacheView, DiskReservations},
     engine::supervisor::EngineState,
     gpu::Telemetria,
     models::{ModelPaths, Store},
@@ -55,6 +56,8 @@ pub struct Live {
     after_rename: Mutex<Option<Box<dyn FnOnce() -> Result<()> + Send>>>,
     tick: watch::Sender<u64>,
     pub changes: crate::model_change::Changes,
+    pub disk_reservations: Arc<DiskReservations>,
+    reconnect: watch::Sender<u64>,
 }
 
 impl Live {
@@ -96,6 +99,8 @@ impl Live {
             after_rename: Mutex::new(None),
             tick: watch::channel(0).0,
             changes: Default::default(),
+            disk_reservations: Arc::default(),
+            reconnect: watch::channel(0).0,
         }
     }
 
@@ -127,6 +132,15 @@ impl Live {
 
     pub fn has_chain(&self) -> bool {
         self.chain.lock().unwrap().is_some()
+    }
+
+    pub fn reconnect_rx(&self) -> watch::Receiver<u64> {
+        self.reconnect.subscribe()
+    }
+
+    #[cfg(unix)]
+    fn refresh_disk_space(&self) {
+        self.reconnect.send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     pub fn is_paused(&self) -> bool {
@@ -294,6 +308,8 @@ enum Request {
     Preference { mode: String, model: Option<String>, quant: Option<String>, weights_sha256: Option<String> },
     Pause { active: bool },
     Models,
+    #[serde(rename = "custom_clean")]
+    CustomClean { action: String, model_fp: Option<String> },
 }
 
 #[derive(Serialize, Clone, PartialEq)]
@@ -317,6 +333,7 @@ struct GpuView {
 struct ContributionView {
     effective_mode: &'static str,
     serving: Option<String>,
+    room_id: Option<String>,
     in_chain: bool,
     free_seat: bool,
     reason: String,
@@ -352,6 +369,9 @@ struct Status {
     loaded_model: Option<String>,
     loaded_quant: Option<String>,
     download: Option<crate::model_change::DownloadView>,
+    custom_download: Option<crate::stages::CustomDownloadView>,
+    pending_custom_cleanup: Vec<CustomCacheEntry>,
+    custom_cache: Vec<CustomCacheView>,
     model_error: Option<String>,
     active_leases: u32,
     chain_id: Option<String>,
@@ -397,6 +417,26 @@ struct ModelState {
     needs_repair: bool,
 }
 
+fn status_download(
+    standard: Option<crate::model_change::DownloadView>,
+    custom: Option<&crate::stages::CustomDownloadView>,
+) -> Option<crate::model_change::DownloadView> {
+    if let Some(custom) = custom.filter(|_| {
+        !standard
+            .as_ref()
+            .is_some_and(|view| matches!(view.state, "downloading" | "verifying"))
+    }) {
+        return Some(crate::model_change::DownloadView {
+            id: custom.model_id.clone(),
+            state: "downloading",
+            bytes: custom.bytes,
+            total_bytes: custom.total_bytes,
+            error: None,
+        });
+    }
+    standard
+}
+
 fn mode_name(m: PreferenceMode) -> &'static str {
     match m {
         PreferenceMode::Usage => "use",
@@ -420,9 +460,11 @@ fn contribution_view(s: &ContributionStatus) -> ContributionView {
     ContributionView {
         effective_mode: match s.effective_mode() {
             publicompute_proto::node::ContributionMode::Free => "free",
+            publicompute_proto::node::ContributionMode::Custom => "custom",
             _ => "use",
         },
         serving: s.serving.as_ref().map(|m| m.model_id.clone()).filter(|id| !id.is_empty()),
+        room_id: (!s.room_id.is_empty()).then(|| s.room_id.clone()),
         in_chain: s.in_chain,
         free_seat: s.free_seat,
         reason: s.reason().as_str_name().to_string(),
@@ -513,7 +555,7 @@ impl Control {
             .filter(|_| preference.modo == PreferenceMode::Usage)
             .and_then(ModelSelection::manifest_entry) else { return };
         let download = self.store.as_ref().context("the model store is unavailable")
-            .and_then(|store| self.live.changes.request(&self.live, store, model, None));
+            .and_then(|store| self.live.changes.request_saved(&self.live, store, model));
         if let Err(err) = download {
             tracing::warn!(model = %model.id, "cannot prepare selected weights: {err:#}");
         }
@@ -555,7 +597,7 @@ impl Control {
             return false;
         }
         (!self.stage_only && matches!(engine, EngineState::Ready | EngineState::Busy | EngineState::Settling))
-            || self.stages.get().is_some_and(|stages| stages.model_loaded())
+            || self.stages.get().and_then(|stages| stages.active_model()).as_ref() == Some(&model.reference)
     }
 
     fn status(&self) -> Status {
@@ -570,7 +612,15 @@ impl Control {
         });
         let gpu_loss = self.gpu.loss();
         let update_required = self.update_required.get();
-        let loaded = update_required.is_none() && self.model_loaded(&model, engine, !self.gpu.unavailable());
+        let stages = self.stages.get();
+        let cache = stages.and_then(|stages| stages.custom_cache());
+        let custom_download = stages.and_then(|stages| stages.custom_download());
+        let loaded = if update_required.is_none() && !self.gpu.unavailable() {
+            stages.and_then(|stages| stages.active_model())
+                .or_else(|| self.model_loaded(&model, engine, true).then(|| model.reference.clone()))
+        } else {
+            None
+        };
         let weights_ready = model.weights_ready();
         Status {
             version: env!("CARGO_PKG_VERSION"),
@@ -588,9 +638,12 @@ impl Control {
             weights_model: weights_ready.then(|| model.reference.model_id.clone()),
             weights_quant: weights_ready.then(|| model.reference.quantization.clone()),
             weights_sha256: weights_ready.then(|| hex::encode(&model.reference.weights_sha256)).filter(|h| !h.is_empty()),
-            loaded_model: loaded.then(|| model.reference.model_id.clone()),
-            loaded_quant: loaded.then(|| model.reference.quantization.clone()),
-            download: self.live.changes.view(),
+            loaded_model: loaded.as_ref().map(|model| model.model_id.clone()),
+            loaded_quant: loaded.map(|model| model.quantization),
+            download: status_download(self.live.changes.view(), custom_download.as_ref()),
+            custom_download,
+            pending_custom_cleanup: cache.map_or_else(Vec::new, |cache| cache.pending_entries()),
+            custom_cache: cache.map_or_else(Vec::new, |cache| cache.entries()),
             model_error: model.error.clone(),
             active_leases: self.live.leases.load(Ordering::Relaxed),
             chain_id: self.live.chain.lock().unwrap().clone(),
@@ -652,6 +705,60 @@ impl Control {
         Ok(json!({"ok": true, "revision": p.revision, "text": text}))
     }
 
+    #[cfg(unix)]
+    async fn custom_clean(&self, action: &str, model_fp: Option<&str>) -> Result<Value, Refusal> {
+        if !matches!(action, "list" | "keep" | "delete") {
+            return Err(Refusal(
+                "bad_request",
+                CleanError::InvalidAction.to_string(),
+            ));
+        }
+        if action != "list"
+            && model_fp.is_some_and(|fp| {
+                !(crate::gguf_partial::is_hex(fp, 16) || crate::gguf_partial::is_hex(fp, 64))
+            })
+        {
+            return Err(Refusal(
+                "bad_request",
+                CleanError::InvalidFingerprint.to_string(),
+            ));
+        }
+        let Some(cache) = self.stages.get().and_then(|stages| stages.custom_cache()) else {
+            return match (action, model_fp) {
+                ("list", _) => Ok(json!({"ok": true, "entries": []})),
+                ("keep", None) => Ok(json!({"ok": true, "kept": []})),
+                ("delete", None) => Ok(json!({"ok": true, "deleted": [], "freed_bytes": 0, "skipped_active": []})),
+                _ => Err(Refusal("not_found", "custom model cache entry not found".into())),
+            };
+        };
+        let result = cache.clean(action, model_fp).await.map_err(|error| {
+            let code = match error {
+                CleanError::StageActive => "stage_active",
+                CleanError::NotFound => "not_found",
+                CleanError::InvalidFingerprint
+                | CleanError::AmbiguousFingerprint
+                | CleanError::InvalidAction => "bad_request",
+                CleanError::Io(_) => "internal",
+            };
+            Refusal(code, error.to_string())
+        })?;
+        match action {
+            "list" => Ok(json!({"ok": true, "entries": result.entries})),
+            "keep" => Ok(json!({"ok": true, "kept": result.entries})),
+            "delete" => {
+                if !result.deleted_fps.is_empty() {
+                    self.live.notify();
+                }
+                if result.freed_bytes > 0 {
+                    self.live.refresh_disk_space();
+                }
+                Ok(json!({"ok": true, "deleted": result.deleted_fps, "freed_bytes": result.freed_bytes,
+                    "skipped_active": result.skipped_active}))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     /// Handle requests that complete with a single reply.
     #[cfg(unix)]
     async fn handle(self: &Arc<Self>, req: Request, reply: Option<tokio::sync::oneshot::Receiver<()>>) -> Value {
@@ -671,6 +778,7 @@ impl Control {
             Request::Preference { mode, model, quant, weights_sha256 } => {
                 self.set_preference(&mode, model, quant, weights_sha256, reply).await.unwrap_or_else(refused)
             }
+            Request::CustomClean { action, model_fp } => self.custom_clean(&action, model_fp.as_deref()).await.unwrap_or_else(refused),
             Request::Follow => unreachable!("follow is served by `follow`"),
         }
     }
@@ -958,6 +1066,39 @@ mod tests {
         let model = ModelRef { model_id: "qwen".into(), quantization: "Q4_K_M".into(), weights_sha256: vec![] };
         let control = Arc::new(Control::new(contribution, Arc::new(Telemetria::default()), Live::new(), engine_rx, model, Some(ModelPaths::single(dir.join("model.gguf")))));
         (control, engine_tx)
+    }
+
+    #[test]
+    fn status_prefers_custom_download_over_failed_and_deferred_standard_changes() {
+        let custom = crate::stages::CustomDownloadView {
+            model_id: "custom".into(),
+            repo: "owner/model".into(),
+            room_id: "room".into(),
+            layer_start: 0,
+            layer_end: Some(12),
+            bytes: 42,
+            total_bytes: 100,
+        };
+        for state in ["downloading", "verifying", "failed", "switching"] {
+            let standard = crate::model_change::DownloadView {
+                id: "qwen4".into(),
+                state,
+                bytes: 1,
+                total_bytes: 123,
+                error: (state == "failed").then(|| "disk space".into()),
+            };
+            assert!(status_download(Some(standard.clone()), None).unwrap() == standard);
+            let visible = status_download(Some(standard), Some(&custom)).unwrap();
+            let standard_busy = matches!(state, "downloading" | "verifying");
+            assert_eq!(
+                (visible.id.as_str(), visible.state, visible.bytes),
+                if standard_busy {
+                    ("qwen4", state, 1)
+                } else {
+                    ("custom", "downloading", 42)
+                },
+            );
+        }
     }
 
     #[test]

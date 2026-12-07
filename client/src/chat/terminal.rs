@@ -236,7 +236,40 @@ impl NoEcho {
     }
 }
 
-pub(super) fn escape_controls(text: &str, multiline: bool) -> Cow<'_, str> {
+pub(crate) fn secret(prompt: &str) -> Result<String, String> {
+    let mut tty = File::from(
+        open("/dev/tty", OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|_| "a terminal is required, pass the code with --code-stdin")?,
+    );
+    let restored = Arc::new(AtomicBool::new(false));
+    for signal in LOGIN_SIGNALS {
+        flag::register_conditional_default(signal, restored.clone())
+            .map_err(|e| format!("cannot handle terminal signals: {e}"))?;
+    }
+    let interrupt = Interrupt::for_signals(&LOGIN_SIGNALS).map_err(|e| format!("cannot handle terminal signals: {e}"))?;
+    let result = (|| {
+        let _no_echo = NoEcho::enter(&tty).map_err(|_| "cannot disable terminal echo")?;
+        write!(tty, "{prompt}").map_err(|_| "cannot write to the terminal")?;
+        match read_tty(&mut tty, &interrupt, || Ok(())) {
+            Ok(Input::Line(line)) => Ok(line),
+            Ok(Input::Interrupted) => Err("cancelled"),
+            _ => Err("cannot read the code from the terminal"),
+        }
+    })();
+    restored.store(true, Ordering::SeqCst);
+    let _ = writeln!(tty);
+    if interrupt.take() {
+        Err("cancelled".into())
+    } else {
+        result.map_err(str::to_owned)
+    }
+}
+
+pub(crate) fn single_line(text: &str) -> Cow<'_, str> {
+    escape_controls(text, false)
+}
+
+pub(crate) fn escape_controls(text: &str, multiline: bool) -> Cow<'_, str> {
     let escape = |c: char| c.is_control() && !(multiline && matches!(c, '\n' | '\t'));
     if !text.chars().any(escape) {
         return Cow::Borrowed(text);

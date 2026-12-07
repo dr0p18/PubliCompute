@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::status::{status_line, Status, Tone};
+use crate::{
+    chat::terminal::single_line,
+    status::{status_line, CacheEntry, Status, Tone},
+};
 
 const NAME: &str = "PubliCompute";
 const KEYS: [&str; 5] = ["[U] use a model", "[F] free card", "[P] pause/resume", "[C] chat link", "[Q] quit"];
@@ -188,8 +191,47 @@ fn wrap_groups<'a>(groups: impl IntoIterator<Item = &'a str>, separator: &str, w
 }
 
 fn message(text: &str, width: u16, style: Style, color: bool) -> Vec<String> {
-    let rows = wrap_groups(text.split_whitespace(), " ", usize::from(width).saturating_sub(2));
+    grouped_message(text.split_whitespace(), width, style, color)
+}
+
+fn grouped_message<'a>(
+    groups: impl IntoIterator<Item = &'a str>, width: u16, style: Style, color: bool,
+) -> Vec<String> {
+    let rows = wrap_groups(groups, " ", usize::from(width).saturating_sub(2));
     finish(rows.into_iter().map(|line| Row(format!("  {line}"), style)).collect(), width, color)
+}
+
+fn custom_rows(s: &Status, width: u16, color: bool) -> Vec<String> {
+    let contribution = s.contribution.as_ref();
+    let download = s.custom_download.as_ref();
+    let room = contribution.and_then(|c| c.room_id.as_deref()).filter(|id| !id.is_empty())
+        .or_else(|| download.map(|d| d.room_id.as_str()).filter(|id| !id.is_empty()));
+    let model = download.map(|d| if d.repo.is_empty() { &d.model_id } else { &d.repo })
+        .or_else(|| contribution.and_then(|c| c.serving.as_ref()).filter(|s| !s.is_empty()));
+    let mut rows = vec![section("CUSTOM", width, color)];
+    rows.extend(finish(vec![
+        field("Room", single_line(room.unwrap_or("unknown"))),
+        field("Model", single_line(model.map_or("unknown", String::as_str))),
+    ], width, color));
+    if let Some(d) = download {
+        let (bar, progress) = if d.total_bytes == 0 {
+            (None, format!("{} GiB (total unknown)", gib(d.bytes)))
+        } else {
+            let percent = 100.0 * d.bytes.min(d.total_bytes) as f64 / d.total_bytes as f64;
+            (Some(vram_bar(d.bytes, d.total_bytes)),
+                format!("{percent:.0}% {}/{} GiB", gib(d.bytes), gib(d.total_bytes)))
+        };
+        let value = bar.as_ref().map_or_else(|| progress.clone(), |bar| format!("{bar} {progress}"));
+        let row = field("Download", value);
+        if cells(&row.0) <= usize::from(width) {
+            rows.extend(finish(vec![row], width, color));
+        } else {
+            let groups = ["Download"].into_iter().chain(bar.as_deref()).chain([progress.as_str()]);
+            rows.extend(grouped_message(groups, width, Style::Plain, color));
+        }
+    }
+    rows.extend(message("members: publicompute custom", width, Style::Dim, color));
+    rows
 }
 
 fn status_rows(s: &Status, width: u16, now: i64, color: bool) -> Vec<String> {
@@ -213,23 +255,27 @@ fn status_rows(s: &Status, width: u16, now: i64, color: bool) -> Vec<String> {
         Tone::Plain => rows.extend(message(&line, width, Style::Plain, color)),
         Tone::Warn => rows.extend(message(&format!("! {line}"), width, Style::Warn, color)),
     }
-    if let Some(detail) = s.download_line() {
+    if let Some(detail) = s.download_line().filter(|_| !s.mirrors_custom_download()) {
         let style = if detail.starts_with('!') { Style::Warn } else { Style::Plain };
         rows.extend(message(&detail, width, style, color));
     }
     if let Some(error) = &s.model_error {
-        rows.extend(message(&format!("! {error}"), width, Style::Warn, color));
+        rows.extend(message(&format!("! {}", single_line(error)), width, Style::Warn, color));
     }
     if let Some(until) = s.contribution.as_ref().and_then(|c| c.stable_until).filter(|u| *u > now) {
         rows.extend(message(&format!("change pending until {} UTC", hhmm_utc(until)), width, Style::Dim, color));
     }
 
     rows.push(String::new());
+    if s.in_custom_room() || s.custom_download.is_some() {
+        rows.extend(custom_rows(s, width, color));
+        rows.push(String::new());
+    }
     rows.push(section("CARD", width, color));
     let mut card = Vec::new();
     match &s.gpu {
         Some(g) => {
-            card.push(field("GPU", &g.name));
+            card.push(field("GPU", single_line(&g.name)));
             let used = format!("{} / {} GiB", gib(g.vram_used_bytes), gib(g.vram_total_bytes));
             let bar = vram_bar(g.vram_used_bytes, g.vram_total_bytes);
             let vram = if cells(&used) + cells(&bar) + 15 <= usize::from(width) {
@@ -242,14 +288,14 @@ fn status_rows(s: &Status, width: u16, now: i64, color: bool) -> Vec<String> {
         }
         None => card.push(field("GPU", "not reported")),
     }
-    card.push(field("Model", s.loaded_model.as_deref().unwrap_or("none loaded")));
+    card.push(field("Model", single_line(s.loaded_model.as_deref().unwrap_or("none loaded"))));
     let chats = match s.active_leases {
         0 => "none".into(),
         n => format!("{n} in progress"),
     };
     card.push(field("Chats", chats));
     let chain = match &s.chain_id {
-        Some(id) => format!("yes ({id})"),
+        Some(id) => format!("yes ({})", single_line(id)),
         None => "no".into(),
     };
     card.push(field("Chain", chain));
@@ -270,36 +316,69 @@ fn status_rows(s: &Status, width: u16, now: i64, color: bool) -> Vec<String> {
     rows
 }
 
-/// Reserve space for command replies and the keys when the status is tall.
-pub fn render(s: &Status, width: u16, height: u16, now: i64, notice: &str, color: bool) -> Vec<String> {
+fn cleanup_banner(entries: &[CacheEntry], width: u16, color: bool) -> Option<(Vec<String>, &str)> {
+    const ACTIONS: &str = "[Y] delete [K] keep";
+    let (entry, more) = entries.split_first()?;
+    let inner = usize::from(width).saturating_sub(2);
+    if inner < cells(ACTIONS) || entry.model_fp.len() != 64 || !entry.model_fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let name = single_line(if entry.repo.is_empty() { &entry.model_id } else { &entry.repo });
+    let question = format!("{}?", fit(&name, inner - 1));
+    let prompt = format!("Custom chain ended. Delete {} GiB downloaded for", gib(entry.bytes));
+    let extra = format!("(+{} more)", more.len());
+    let groups = prompt.split_whitespace().chain([question.as_str(), ACTIONS])
+        .chain((!more.is_empty()).then_some(extra.as_str()));
+    Some((grouped_message(groups, width, Style::Warn, color), &entry.model_fp))
+}
+
+pub struct Dashboard<'a> {
+    pub rows: Vec<String>,
+    /// Present only when the entire banner is visible.
+    pub cleanup_model_fp: Option<&'a str>,
+}
+
+pub fn render_dashboard<'a>(
+    s: &'a Status, width: u16, height: u16, now: i64, notice: &str, color: bool,
+) -> Dashboard<'a> {
     let mut rows = status_rows(s, width, now, color);
     let style = if notice.starts_with('!') { Style::Warn } else { Style::Plain };
-    let mut notices = message(notice, width, style, color);
+    let mut notices = message(&single_line(notice), width, style, color);
     let mut keys = finish(
         wrap_groups(KEYS, "  ", width.into()).into_iter().map(|s| Row(s, Style::Dim)).collect(),
         width, color,
     );
+    let available = usize::from(height).saturating_sub(keys.len());
+    let (banner, cleanup_model_fp) = cleanup_banner(&s.pending_custom_cleanup, width, color)
+        .filter(|(banner, _)| banner.len() <= available)
+        .map_or_else(|| (Vec::new(), None), |(banner, fp)| (banner, Some(fp)));
     if height > 0 {
         let height = usize::from(height);
         if keys.len() > height {
             keys.drain(..keys.len() - height);
         }
-        let available = height - keys.len();
+        let available = available - banner.len();
         notices.truncate(available);
         rows.truncate(available - notices.len());
     }
-    if height == 0 || rows.len() + notices.len() + keys.len() < usize::from(height) {
+    if height == 0 || rows.len() + notices.len() + banner.len() + keys.len() < usize::from(height) {
         rows.push(String::new());
     }
     rows.extend(notices);
+    rows.extend(banner);
     rows.extend(keys);
-    rows
+    Dashboard { rows, cleanup_model_fp }
+}
+
+#[cfg(test)]
+pub fn render(s: &Status, width: u16, height: u16, now: i64, notice: &str, color: bool) -> Vec<String> {
+    render_dashboard(s, width, height, now, notice, color).rows
 }
 
 pub fn render_down(width: u16, notice: &str, color: bool) -> Vec<String> {
     let detail = if notice.is_empty() { crate::sock::START } else { notice };
     let mut rows = vec![paint(&fit(NAME, width.into()), Style::Plain, color), rule(width, color)];
-    rows.extend(message(&format!("! {detail}"), width, Style::Warn, color));
+    rows.extend(message(&format!("! {}", single_line(detail)), width, Style::Warn, color));
     rows.extend(message("Retrying every 2 s.", width, Style::Dim, color));
     rows.push(String::new());
     rows.push(section("[Q] quit", width, color));

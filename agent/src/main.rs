@@ -17,6 +17,8 @@ mod bridge;
 #[cfg(test)]
 mod fake_llama;
 mod framed;
+mod custom_cache;
+pub mod gguf_partial;
 mod gpu;
 mod hardware;
 mod identity;
@@ -448,6 +450,27 @@ async fn check_stage_release(bin: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn open_custom_cache(
+    data_dir: &Path,
+    models_dir: &Path,
+    live: Arc<control::Live>,
+) -> Option<custom_cache::CustomCache> {
+    match custom_cache::CustomCache::open(
+        data_dir,
+        models_dir,
+        custom_cache::DEFAULT_GRACE,
+        move || live.notify(),
+    )
+    .await
+    {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            warn!(%error, "custom model cache unavailable, custom downloads disabled");
+            None
+        }
+    }
+}
+
 async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Live>) -> Result<i32> {
     // An externally managed engine can keep serving its old weights after this agent restarts.
     let can_switch = cfg!(unix) && !matches!((args.engine, args.llama_mode), (EngineArg::Llama, LlamaMode::External));
@@ -530,15 +553,16 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
     let configured_path = args.model_path.clone();
     let restore = store.is_some();
     let requested = from_store.then(|| startup_preference.clone());
+    let verify_weights = weights.clone();
     let verify = async {
         tokio::select! {
-            verified = tokio::task::spawn_blocking(move || verify_startup_weights(&weights, restore, configured, configured_path, requested.as_ref())) => {
+            verified = tokio::task::spawn_blocking(move || verify_startup_weights(&verify_weights, restore, configured, configured_path, requested.as_ref())) => {
                 verified?.map(Some)
             }
             _ = uscita_rx.wait_for(|stop| *stop) => Ok(None),
         }
     };
-    let StartupWeights { model, paths, restored, error, needs_repair } =
+    let StartupWeights { mut model, mut paths, restored, error, needs_repair } =
         match while_offline(&live, store.as_ref(), &contribution, verify).await {
             None => return Ok(MODEL_SWITCH_EXIT_CODE),
             Some(Ok(None)) => return Ok(0),
@@ -571,7 +595,8 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
         control.model_verified(model.clone(), paths.clone(), model_error, needs_repair);
         control.resume_saved_model();
     }
-    if needs_repair {
+    let managed_gpu = matches!((args.engine, args.llama_mode), (EngineArg::Llama, LlamaMode::Managed));
+    if needs_repair && !(args.stage_bin.is_some() && (stage_only || managed_gpu)) {
         // Keep the socket available for a repair or another model choice.
         let stop = uscita_rx.wait_for(|stop| *stop);
         return Ok(if while_offline(&live, store.as_ref(), &contribution, stop).await.is_none() {
@@ -586,23 +611,29 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
         t = coordinator_transport(&args) => t?,
         _ = uscita_rx.wait_for(|stop| *stop) => return Ok(0),
     };
+    if needs_repair {
+        model = ModelRef::default();
+        paths = None;
+        args.model_path = None;
+    }
     let cuda_devices = std::env::var_os("CUDA_VISIBLE_DEVICES");
     let gpu_index = args.gpu.as_deref().filter(|gpu| gpu.parse::<u32>().is_ok());
     let selector = args.gpu_uuid.as_deref().or(args.gpu.as_deref()).or_else(|| {
         cuda_devices.as_deref().map(|v| v.to_str().unwrap_or(""))
     });
-    let managed_gpu = matches!((args.engine, args.llama_mode), (EngineArg::Llama, LlamaMode::Managed));
     let gpu_uuid = match selector {
         Some(value) if value.len() == 40 && value.starts_with("GPU-") => Some(value.to_owned()),
         Some(value) if value.parse::<u32>().is_ok() => gpu::resolve_index(value).await,
         _ => None,
     };
-    let track_gpu = (managed_gpu && selector.is_none()) || ((managed_gpu || stage_only) && gpu_uuid.is_some());
+    let first = gpu::read(gpu_uuid.as_deref()).await;
+    let track_gpu = (managed_gpu && selector.is_none())
+        || ((managed_gpu || stage_only) && gpu_uuid.is_some())
+        || (stage_only && selector.is_none() && first.as_ref().is_ok_and(|cards| !cards.is_empty()));
     let unresolved_index = gpu_index.is_some() && gpu_uuid.is_none();
     if managed_gpu && !track_gpu {
         warn!("cannot resolve a single NVIDIA GPU UUID; GPU loss monitoring is disabled");
     }
-    let first = gpu::read(gpu_uuid.as_deref()).await;
     let detected = first.as_deref().unwrap_or_default().to_vec();
     gpu::avvia_campionatore(telemetria_gpu.clone(), first, track_gpu, gpu_uuid.clone()).await;
     if track_gpu && identity::load(&args.data_dir)?.is_none() {
@@ -673,18 +704,51 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
     if stage_only && matches!(args.llama_mode, LlamaMode::Managed) {
         bail!("--llama-mode managed requires a llama engine");
     }
+    let managed = match (args.engine, args.llama_mode) {
+        (EngineArg::Llama, LlamaMode::Managed) if has_model => Some(engine::managed::ManagedCfg {
+            bin: args.llama_bin.clone().context("--llama-mode managed requires --llama-bin")?,
+            model_path: args.model_path.clone().context("--llama-mode managed requires --model-path")?,
+            port: engine::managed::port_from_url(&args.llama_url)?,
+            gpu_index: gpu_index.map(str::to_owned),
+            extra_args: engine::managed::args_con_posti(&args.llama_args, args.slots)?,
+            log_path: args.data_dir.join("llama-server.log"),
+            stop_grace: secs(args.stop_grace_secs),
+            kill_wait: secs(args.kill_wait_secs),
+        }),
+        (EngineArg::Mock, LlamaMode::Managed) => bail!("--llama-mode managed requires --engine llama"),
+        _ => None,
+    };
+    let can_switch_engine = managed.is_some();
+    let models_dir = args.data_dir.join("models");
     let stages = match args.stage_bin.as_ref() {
-        Some(_) if (stage_only || managed_gpu) && !has_model => None,
         Some(bin) if stage_only || managed_gpu => {
+            weights.prepare()?;
+            let custom_cache = open_custom_cache(&args.data_dir, &models_dir, live.clone()).await;
+            let env = gpu_uuid
+                .clone()
+                .or_else(|| cuda_devices.map(|value| value.to_string_lossy().into_owned()))
+                .map(|value| ("CUDA_VISIBLE_DEVICES".into(), value))
+                .into_iter()
+                .collect();
             Some(stages::Stages::new(stages::StagesConfig {
                 stage_bin: bin.clone(),
-                model: paths.clone().or_else(|| args.model_path.clone().map(ModelPaths::single)).context("--stage-bin requires --model-path pointing to the full GGUF")?,
-                weights_sha256: model.weights_sha256.clone(),
+                model: paths.clone(),
+                weights_sha256: paths.as_ref().map_or_else(Vec::new, |_| model.weights_sha256.clone()),
+                models_dir: models_dir.clone(),
+                custom_cache,
+                disk_reservations: live.disk_reservations.clone(),
+                live_notify: Some(live.clone()),
+                custom_load_timeout: stages::CUSTOM_LOAD_TIMEOUT,
+                gpu_device: Some(telemetria_gpu.device_rx()),
+                http_client: None,
+                space_checker: Arc::new(gguf_partial::DiskSpace),
+                vram_probe: None,
+                ram_probe: None,
                 log_dir: args.stage_log_dir.clone().unwrap_or_else(|| args.data_dir.join("stadi")),
                 threads: args.stage_threads,
                 ngl: args.stage_ngl,
                 extra_args: args.stage_args.clone(),
-                env: gpu_uuid.map(|uuid| ("CUDA_VISIBLE_DEVICES".into(), uuid)).into_iter().collect(),
+                env,
                 load_timeout: secs(args.stage_load_timeout_secs),
                 stop_grace: secs(args.stop_grace_secs),
                 kill_wait: secs(args.kill_wait_secs),
@@ -705,36 +769,26 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
         attive: Default::default(),
         limits: limits.clone(),
         // Stage chats track their own progress while llama-server is parked.
-        progress: if stage_only { progress.clone() } else { Default::default() },
+        progress: if can_switch_engine { Default::default() } else { progress.clone() },
     })));
-    let engine = match args.engine {
-        EngineArg::Mock | EngineArg::Stages => stage_engine.clone().unwrap_or_else(|| Arc::new(engine::Engine::Mock(engine::mock::MockEngine {
-            per_token_delay: Duration::from_millis(args.mock_delay_ms),
-            cheat: args.mock_cheat,
-            hang: std::sync::atomic::AtomicU32::new(args.mock_hang),
-            limits: limits.clone(),
-            progress: progress.clone(),
-        }))),
-        EngineArg::Llama => Arc::new(engine::Engine::Llama(engine::llama::LlamaEngine::new(
-            args.llama_url.clone(),
-            limits.clone(),
-            progress.clone(),
-            args.llama_stream,
-        )?)),
-    };
-    let managed = match (args.engine, args.llama_mode) {
-        (EngineArg::Llama, LlamaMode::Managed) if has_model => Some(engine::managed::ManagedCfg {
-            bin: args.llama_bin.clone().context("--llama-mode managed requires --llama-bin")?,
-            model_path: args.model_path.clone().context("--llama-mode managed requires --model-path")?,
-            port: engine::managed::port_from_url(&args.llama_url)?,
-            gpu_index: gpu_index.map(str::to_owned),
-            extra_args: engine::managed::args_con_posti(&args.llama_args, args.slots)?,
-            log_path: args.data_dir.join("llama-server.log"),
-            stop_grace: secs(args.stop_grace_secs),
-            kill_wait: secs(args.kill_wait_secs),
-        }),
-        (EngineArg::Mock, LlamaMode::Managed) => bail!("--llama-mode managed requires --engine llama"),
-        _ => None,
+    let engine = if let Some(stage) = stage_engine.as_ref().filter(|_| !can_switch_engine) {
+        stage.clone()
+    } else {
+        match args.engine {
+            EngineArg::Mock | EngineArg::Stages => Arc::new(engine::Engine::Mock(engine::mock::MockEngine {
+                per_token_delay: Duration::from_millis(args.mock_delay_ms),
+                cheat: args.mock_cheat,
+                hang: std::sync::atomic::AtomicU32::new(args.mock_hang),
+                limits: limits.clone(),
+                progress: progress.clone(),
+            })),
+            EngineArg::Llama => Arc::new(engine::Engine::Llama(engine::llama::LlamaEngine::new(
+                args.llama_url.clone(),
+                limits.clone(),
+                progress.clone(),
+                args.llama_stream,
+            )?)),
+        }
     };
     if !has_model {
         engine_state.send_replace(engine::supervisor::EngineState::Parked);
@@ -826,8 +880,9 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
         costs,
         hardware: hw,
         sup: sup.clone(),
+        disk_dir: if stages.is_some() { models_dir } else { cartella_modelli },
         stages,
-        stage_engine: stage_engine.filter(|_| !stage_only),
+        stage_engine: stage_engine.filter(|_| can_switch_engine),
         region: args.region.clone(),
         nat_class: nat_class.as_str().to_string(),
         iroh_node_id: bridge.as_ref().map(|p| p.id()).unwrap_or_default(),
@@ -888,7 +943,9 @@ async fn connect_loop(
             }
         }
         backoff = Duration::from_secs(1);
-        match session::run(conn, &cfg, engine.clone(), shared.clone(), stop_rx.clone()).await {
+        let end = session::run(conn, &cfg, engine.clone(), shared.clone(), stop_rx.clone()).await;
+        live.changes.defer_saved_switch(cfg.stages.as_ref().is_some_and(|stages| stages.has_chain()));
+        match end {
             session::SessionEnd::Shutdown => return Ok(()),
             session::SessionEnd::Reconnect => continue,
             session::SessionEnd::SwitchModel(change) => {

@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -24,10 +24,12 @@ use std::{
 use anyhow::{bail, Context, Result};
 use bytes::BytesMut;
 use publicompute_proto::{
-    node::{stage_status::State, StageAssign, StageRelease, StageStatus},
+    common::ModelRef,
+    node::{stage_status::State, CustomStageSource, StageAssign, StageRelease, StageStatus},
     service as pb,
     wire,
 };
+use serde::Serialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
@@ -35,7 +37,17 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use crate::models::ModelPaths;
+use crate::{
+    control::Live,
+    custom_cache::{CleanupStatus, CustomCache, CustomCacheEntry, DiskReservations},
+    gguf_partial::{self, HttpDownloadClient, RecomposeError, SpaceChecker, ValidatedCustomSource},
+    gpu, hardware,
+    models::ModelPaths,
+};
+
+mod custom;
+
+pub const CUSTOM_LOAD_TIMEOUT: Duration = Duration::from_secs(80 * 60);
 use crate::engine::{
     managed,
     output::{self, OutputSender, OutputSize, Queued},
@@ -43,12 +55,22 @@ use crate::engine::{
 };
 
 /// Configuration shared by stage assignments on this agent.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StagesConfig {
     /// Stage process executable.
     pub stage_bin: PathBuf,
     /// GGUF files of the model by role. Each stage loads its assigned layers from the files its role uses.
-    pub model: ModelPaths,
+    pub model: Option<ModelPaths>,
+    pub models_dir: PathBuf,
+    pub custom_cache: Option<CustomCache>,
+    pub disk_reservations: Arc<DiskReservations>,
+    pub live_notify: Option<Arc<Live>>,
+    pub custom_load_timeout: Duration,
+    pub gpu_device: Option<watch::Receiver<gpu::DeviceState>>,
+    pub http_client: Option<HttpDownloadClient>,
+    pub space_checker: Arc<dyn SpaceChecker>,
+    pub vram_probe: Option<fn(u32) -> u64>,
+    pub ram_probe: Option<fn(u32) -> u64>,
     /// Required weights fingerprint. Reject assignments that name different weights.
     pub weights_sha256: Vec<u8>,
     /// Directory for the per-chain and per-epoch stderr logs.
@@ -243,6 +265,27 @@ fn stage_files<'a>(model: &'a ModelPaths, a: &StageAssign, role: Role, mtp: bool
     files
 }
 
+fn stage_gpu_weight_bytes(model: &ModelPaths, layer_start: u32, layer_end: Option<u32>) -> u64 {
+    let trunk: Vec<&Path> = std::iter::once(&model.model)
+        .chain(&model.trunk_shards)
+        .map(PathBuf::as_path)
+        .collect();
+    let spec = gguf_partial::StageSliceSpec {
+        layer_start,
+        layer_end,
+        external_ple: true,
+        drop_tensors: Vec::new(),
+        expected_header_sha256: None,
+    };
+    gguf_partial::standard_stage_gpu_bytes(&trunk, &spec).unwrap_or_else(|_| {
+        trunk
+            .iter()
+            .filter_map(|path| path.metadata().ok())
+            .map(|metadata| metadata.len())
+            .sum()
+    })
+}
+
 /// Fail before starting the child when a file the stage needs is missing.
 fn check_stage_files(model: &ModelPaths, a: &StageAssign, role: Role, mtp: bool) -> Result<()> {
     for file in stage_files(model, a, role, mtp) {
@@ -254,21 +297,26 @@ fn check_stage_files(model: &ModelPaths, a: &StageAssign, role: Role, mtp: bool)
 }
 
 /// Build stage command arguments for the local child.
-pub fn arguments(cfg: &StagesConfig, a: &StageAssign) -> Result<Vec<String>> {
+#[cfg(test)]
+fn arguments(cfg: &StagesConfig, a: &StageAssign) -> Result<Vec<String>> {
+    arguments_with_model(cfg, a, cfg.model.as_ref().context("no verified model weights")?, cfg.load_timeout)
+}
+
+fn arguments_with_model(cfg: &StagesConfig, a: &StageAssign, model: &ModelPaths, timeout: Duration) -> Result<Vec<String>> {
     let (role, profile) = validate(cfg, a)?;
     let format = if a.state_format.is_empty() { "fp32" } else { a.state_format.as_str() };
-    let timeout = cfg.load_timeout.as_secs().max(1);
+    let timeout = timeout.as_secs().max(1);
     let mut v: Vec<String> = vec![role.comando().into()];
     let mut op = |k: &str, val: String| {
         v.push(k.to_string());
         v.push(val);
     };
-    op("--model", cfg.model.model.to_string_lossy().into_owned());
-    for shard in &cfg.model.trunk_shards {
+    op("--model", model.model.to_string_lossy().into_owned());
+    for shard in &model.trunk_shards {
         op("--shard", shard.to_string_lossy().into_owned());
     }
     if a.layer_start == 0 {
-        for shard in &cfg.model.head_shards {
+        for shard in &model.head_shards {
             op("--shard", shard.to_string_lossy().into_owned());
         }
     }
@@ -322,7 +370,7 @@ pub fn arguments(cfg: &StagesConfig, a: &StageAssign) -> Result<Vec<String>> {
     // The tail loads a draft block only when the profile drafts with MTP; a separate
     // block replaces the one fused into the trunk.
     if role == Role::Tail && profile.mtp {
-        match &cfg.model.tail_mtp {
+        match &model.tail_mtp {
             Some(draft) => {
                 v.push("--mtp-model".into());
                 v.push(draft.to_string_lossy().into_owned());
@@ -336,7 +384,7 @@ pub fn arguments(cfg: &StagesConfig, a: &StageAssign) -> Result<Vec<String>> {
 
 /// Construct a lifecycle update for the coordinator.
 fn status_message(a: &StageAssign, state: State, error: &str, port: u32, load_seconds: f64) -> StageStatus {
-    StageStatus { chain_id: a.chain_id.clone(), assign_epoch: a.assign_epoch, state: state as i32, error: error.to_string(), port, load_seconds }
+    StageStatus { chain_id: a.chain_id.clone(), assign_epoch: a.assign_epoch, state: state as i32, error: error.to_string(), port, load_seconds, ..Default::default() }
 }
 
 // Head service connection and request routing.
@@ -532,19 +580,52 @@ enum Cmd {
     FermaTutto(oneshot::Sender<()>),
 }
 
+#[derive(Clone, PartialEq, Serialize)]
+pub struct CustomDownloadView {
+    pub model_id: String,
+    pub repo: String,
+    pub room_id: String,
+    pub layer_start: u32,
+    pub layer_end: Option<u32>,
+    pub bytes: u64,
+    pub total_bytes: u64,
+}
+
 struct Attivo {
     chain_id: String,
     role: Role,
     /// Maximum concurrent conversations served by the head of this chain.
     slots: u32,
     epoch: u64,
-    engine_profile: EngineProfile,
+    engine_profile: Option<publicompute_proto::node::StageEngineProfile>,
+    parking: (u32, u32),
+    model: Option<ModelRef>,
+    room_id: String,
+    layer_start: u32,
+    layer_end: i32,
+    custom_source: Option<CustomStageSource>,
+    custom_download: Option<CustomDownloadView>,
+    download_sent: Option<(u64, Instant)>,
     /// Ask the stage task to stop and pass along the reason.
     ferma: Option<oneshot::Sender<String>>,
     /// Completion means the child has exited and its final state was reported.
     finito: watch::Receiver<bool>,
     last: StageStatus,
     closing: bool,
+}
+
+impl Attivo {
+    fn download_update_due(&self) -> bool {
+        self.download_sent.is_some_and(|(bytes, last)| {
+            self.last.downloaded_bytes > bytes
+                && self.last.downloaded_bytes < self.last.download_total_bytes
+                && last.elapsed() >= Duration::from_secs(1)
+        })
+    }
+
+    fn download_sent(&mut self) {
+        self.download_sent = Some((self.last.downloaded_bytes, Instant::now()));
+    }
 }
 
 struct EngineSwitch {
@@ -615,7 +696,7 @@ impl Stages {
                     Cmd::Assegna(a, sup) => {
                         s2.assign(a, sup).await;
                     }
-                    Cmd::Renew(a) => s2.renew_switch(&a).await,
+                    Cmd::Renew(a) => s2.renew(&a).await,
                     Cmd::Rilascia(r) => s2.release(r).await,
                     Cmd::FermaTutto(fatto) => {
                         s2.stop_active("session closed").await;
@@ -724,10 +805,12 @@ impl Stages {
     }
 
     /// Write the signed assignment bytes to the path the stage reloads.
-    fn write_capability(&self, a: &StageAssign) -> Result<PathBuf> {
-        let path = self.cfg.tls_dir.join(format!("capability-{}-{}.bin", nome_file(&a.chain_id), a.assign_epoch));
-        write_atomic(&path, &a.capability, 0o600)?;
-        Ok(path)
+    fn capability_path(&self, a: &StageAssign) -> PathBuf {
+        self.cfg.tls_dir.join(format!("capability-{}-{}.bin", nome_file(&a.chain_id), a.assign_epoch))
+    }
+
+    fn write_capability(&self, a: &StageAssign) -> Result<()> {
+        write_atomic(&self.capability_path(a), &a.capability, 0o600)
     }
 
     /// An unsigned assignment has no TLS arguments. A signed assignment
@@ -742,7 +825,7 @@ impl Stages {
         let cert = f.cert.context("signed chains require a node certificate")?;
         let key = f.key.context("signed chains require a node key")?;
         let cap_pub = f.cap_pub.context("signed chains require the signing key from Welcome")?;
-        let cap = self.write_capability(a)?;
+        let cap = self.capability_path(a);
         let scarto = self.clock_offset();
         let p = |x: PathBuf| x.to_string_lossy().into_owned();
         Ok(vec![
@@ -777,10 +860,35 @@ impl Stages {
         i.pending_assignments > 0 || i.attivo.is_some() || i.switching.as_ref().is_some_and(|s| s.parked.is_some())
     }
 
-    pub fn model_loaded(&self) -> bool {
-        self.interno.lock().unwrap().attivo.as_ref().is_some_and(|a| {
-            !a.closing && matches!(a.last.state(), State::Ready | State::Running)
-        })
+    pub fn active_model(&self) -> Option<ModelRef> {
+        self.interno.lock().unwrap().attivo.as_ref()
+            .filter(|a| !a.closing && matches!(a.last.state(), State::Ready | State::Running))
+            .and_then(|a| a.model.clone())
+    }
+
+    pub fn custom_download(&self) -> Option<CustomDownloadView> {
+        self.interno.lock().unwrap().attivo.as_ref().and_then(|a| a.custom_download.clone())
+    }
+
+    pub fn custom_cache(&self) -> Option<&CustomCache> {
+        self.cfg.custom_cache.as_ref()
+    }
+
+    pub fn cached_custom_stages(&self) -> Vec<publicompute_proto::node::CachedCustomStage> {
+        self.cfg
+            .custom_cache
+            .as_ref()
+            .map_or_else(Vec::new, CustomCache::cached_stages_for_inventory)
+    }
+
+    pub fn inventory_rx(&self) -> Option<watch::Receiver<u64>> {
+        self.cfg.custom_cache.as_ref().map(CustomCache::inventory_rx)
+    }
+
+    fn notify(&self) {
+        if let Some(live) = &self.cfg.live_notify {
+            live.notify();
+        }
     }
 
     /// Return the active stage role while a chain assignment is live.
@@ -800,10 +908,6 @@ impl Stages {
         if i.closed.contains(&key) {
             return Ok(());
         }
-        if let Err(e) = self.controlla(&a) {
-            i.closed.insert(key);
-            return Err(status_message(&a, State::Failed, &format!("{e:#}"), 0, 0.0));
-        }
         if let Some(s) = &i.switching {
             if s.matches(&a) {
                 if !s.closing {
@@ -811,6 +915,10 @@ impl Stages {
                 }
                 return Ok(());
             }
+        }
+        if let Err(e) = self.controlla(&a) {
+            i.closed.insert(key);
+            return Err(status_message(&a, State::Failed, &format!("{e:#}"), 0, 0.0));
         }
         let parked = if allow_new && i.switching.is_none() { sup.try_park() } else { None };
         let Some(parked) = parked else {
@@ -850,6 +958,14 @@ impl Stages {
     /// already be in flight on the control stream.
     pub fn queue_release(&self, r: StageRelease) -> bool {
         let matched = self.close_assignment(&r.chain_id, r.assign_epoch);
+        if let Some(active) = self.interno.lock().unwrap().attivo.as_mut()
+            .filter(|a| a.chain_id == r.chain_id && a.epoch <= r.assign_epoch)
+        {
+            if let Some(stop) = active.ferma.take() {
+                let reason = if r.reason.is_empty() { "released by the coordinator" } else { &r.reason };
+                let _ = stop.send(reason.to_owned());
+            }
+        }
         let _ = self.cmd.send(Cmd::Rilascia(r));
         matched
     }
@@ -907,21 +1023,19 @@ impl Stages {
     /// Publish RUNNING or READY when activity crosses zero. Ignore transitions
     /// until the child is ready to serve.
     pub fn attivita(&self, attive: bool) {
-        let (tx, st) = {
-            let mut i = self.interno.lock().unwrap();
-            let Some(a) = i.attivo.as_mut() else { return };
-            if a.closing || !matches!(a.last.state(), State::Ready | State::Running) {
-                return;
-            }
-            let new = if attive { State::Running } else { State::Ready };
-            if a.last.state() == new {
-                return;
-            }
-            a.last.state = new as i32;
-            (i.tx.clone(), i.attivo.as_ref().unwrap().last.clone())
-        };
+        let mut i = self.interno.lock().unwrap();
+        let tx = i.tx.clone();
+        let Some(a) = i.attivo.as_mut() else { return };
+        if a.closing || !matches!(a.last.state(), State::Ready | State::Running) {
+            return;
+        }
+        let new = if attive { State::Running } else { State::Ready };
+        if a.last.state() == new {
+            return;
+        }
+        a.last.state = new as i32;
         if let Some(tx) = tx {
-            let _ = tx.try_send(st);
+            let _ = tx.try_send(a.last.clone());
         }
     }
 
@@ -939,14 +1053,25 @@ impl Stages {
         }
     }
 
+    async fn status_slot(&self) -> Option<mpsc::OwnedPermit<StageStatus>> {
+        let tx = self.interno.lock().unwrap().tx.clone()?;
+        tx.reserve_owned().await.ok()
+    }
+
     async fn report(&self, s: StageStatus) {
+        info!(chain = %s.chain_id, epoch = s.assign_epoch, state = ?s.state(), error = %s.error, "stage status");
+        let slot = self.status_slot().await;
         {
             let mut i = self.interno.lock().unwrap();
             if let Some(a) = i.attivo.as_mut().filter(|a| a.chain_id == s.chain_id && a.epoch == s.assign_epoch) {
+                a.custom_download = None;
                 a.last = s.clone();
+                if let Some(slot) = slot {
+                    slot.send(s);
+                }
             }
         }
-        self.send_status(s).await;
+        self.notify();
     }
 
     async fn assign(self: &Arc<Self>, a: StageAssign, sup: Option<Arc<Supervisor>>) {
@@ -956,7 +1081,7 @@ impl Stages {
         }
         if let Some(status) = status {
             self.finish_assignment(&a);
-            self.report(status).await;
+            self.send_status(status).await;
         }
     }
 
@@ -968,8 +1093,27 @@ impl Stages {
         }
         let failed = |e: anyhow::Error| status_message(a, State::Failed, &format!("{e:#}"), 0, 0.0);
         let stopped = || status_message(a, State::Stopped, "assignment cancelled", 0, 0.0);
+        // An agent owns one active stage, so classify duplicates before launching another.
+        let previous = {
+            let i = self.interno.lock().unwrap();
+            i.attivo.as_ref().map(|p| (p.chain_id.clone(), p.epoch))
+        };
+        if let Some((chain, epoch)) = &previous {
+            if chain != &a.chain_id {
+                let m = format!("node already hosts a stage for chain {chain}");
+                return Some(status_message(a, State::Failed, &m, 0, 0.0));
+            }
+            if a.assign_epoch < *epoch {
+                warn!(chain = %chain, new = a.assign_epoch, current = epoch, "ignored stale assignment");
+                return None;
+            }
+            if a.assign_epoch == *epoch {
+                self.renew(a).await;
+                return None;
+            }
+        }
         // Validate the assignment before allocating child resources.
-        let (role, profile) = match self.controlla(a) {
+        let (role, source) = match self.controlla(a) {
             Ok(x) => x,
             Err(e) => return Some(failed(e)),
         };
@@ -984,38 +1128,28 @@ impl Stages {
             }
             s.parked.as_ref().unwrap().gpu.clone()
         } else { None };
-        // An agent owns one active stage, so classify duplicates before launching another.
-        let previous = {
-            let i = self.interno.lock().unwrap();
-            i.attivo.as_ref().map(|p| (p.chain_id.clone(), p.epoch, p.engine_profile, p.last.clone()))
-        };
-        if let Some((chain, epoch, active_profile, last)) = previous {
-            if chain != a.chain_id {
-                let m = format!("node already hosts a stage for chain {chain}");
-                return Some(status_message(a, State::Failed, &m, 0, 0.0));
-            }
-            if a.assign_epoch < epoch {
-                warn!(chain = %chain, new = a.assign_epoch, current = epoch, "ignored stale assignment");
-                return None;
-            }
-            if a.assign_epoch == epoch {
-                self.renew(a, active_profile, last).await;
-                return None;
-            }
+        if previous.is_some() {
             self.stop_active("stage reassigned").await;
         }
-        // Use the translated addresses so the child reaches bridged peers through loopback.
-        let (per_stadio, guard) = match self.connect_bridge(a, role).await {
-            Ok(x) => x,
-            Err(e) => return Some(failed(e)),
-        };
-        let args = match arguments(&self.cfg, &per_stadio).and_then(|mut v| {
-            v.extend(self.tls_arguments(a)?);
-            Ok(v)
+        let tls_args = match self.tls_arguments(a).and_then(|args| {
+            if !a.capability.is_empty() {
+                self.write_capability(a)?;
+            }
+            Ok(args)
         }) {
-            Ok(v) => v,
-            Err(e) => return Some(failed(e)),
+            Ok(args) => args,
+            Err(error) => return Some(failed(error)),
         };
+        let custom_download = source.as_ref().map(|source| CustomDownloadView {
+            model_id: a.model.as_ref().unwrap().model_id.clone(),
+            repo: source.source.repo.clone(),
+            room_id: a.room_id.clone(),
+            layer_start: a.layer_start,
+            layer_end: u32::try_from(a.layer_end).ok(),
+            bytes: 0,
+            total_bytes: 0,
+        });
+        let initial = if source.is_some() { State::Downloading } else { State::Loading };
         let (ferma_tx, ferma_rx) = oneshot::channel::<String>();
         let (fin_tx, fin_rx) = watch::channel(false);
         {
@@ -1028,18 +1162,27 @@ impl Stages {
                 role,
                 slots: a.slots,
                 epoch: a.assign_epoch,
-                engine_profile: profile,
+                engine_profile: a.engine_profile.clone(),
+                parking: (a.park_ttl_s, a.park_grace_s),
+                model: a.model.clone(),
+                room_id: a.room_id.clone(),
+                layer_start: a.layer_start,
+                layer_end: a.layer_end,
+                custom_source: a.custom_source.clone(),
+                custom_download,
+                download_sent: None,
                 ferma: Some(ferma_tx),
                 finito: fin_rx,
-                last: status_message(a, State::Loading, "", 0, 0.0),
+                last: status_message(a, initial, "", 0, 0.0),
                 closing: false,
             });
         }
         let s2 = self.clone();
         let a = a.clone();
         tokio::spawn(async move {
-            let status = s2.vita(&a, role, args, gpu.as_deref(), ferma_rx).await;
-            drop(guard);
+            let status = s2
+                .vita(&a, role, source, tls_args, gpu.as_deref(), ferma_rx)
+                .await;
             s2.finish_assignment(&a);
             s2.report_exit(&a, status).await;
             let _ = fin_tx.send(true);
@@ -1057,51 +1200,75 @@ impl Stages {
         }
     }
 
-    async fn renew_switch(&self, a: &StageAssign) {
-        let active = {
+    async fn renew(&self, a: &StageAssign) {
+        let unchanged = {
             let i = self.interno.lock().unwrap();
-            i.attivo.as_ref().filter(|s| s.chain_id == a.chain_id && s.epoch == a.assign_epoch && !s.closing)
-                .map(|s| (s.engine_profile, s.last.clone()))
+            let Some(active) = i.attivo.as_ref()
+                .filter(|active| active.chain_id == a.chain_id && active.epoch == a.assign_epoch && !active.closing)
+            else { return };
+            active.engine_profile == a.engine_profile
+                && active.parking == (a.park_ttl_s, a.park_grace_s)
+                && active.room_id == a.room_id
+                && active.model == a.model
+                && active.layer_start == a.layer_start
+                && active.layer_end == a.layer_end
+                && active.custom_source == a.custom_source
+                && (self.cfg.in_chiaro || !a.capability.is_empty())
         };
-        // A renewal queued during teardown must never resurrect the stage.
-        if let Some((active_profile, last)) = active {
-            self.renew(a, active_profile, last).await;
+        if !unchanged {
+            let message = "cannot change engine_profile or parking settings, room, model, layer range, custom source or TLS on renewal";
+            self.send_status(status_message(a, State::Failed, message, 0, 0.0)).await;
+            return;
         }
-    }
-
-    async fn renew(&self, a: &StageAssign, active_profile: EngineProfile, last: StageStatus) {
-        match engine_profile(a) {
-            Ok(p) if p == active_profile => {}
-            Ok(_) => {
-                let msg = format!(
-                    "cannot change engine_profile or parking settings on renewal for chain {} epoch {}",
-                    a.chain_id, a.assign_epoch
-                );
-                warn!(chain = %a.chain_id, epoch = a.assign_epoch, "{msg}");
-                self.send_status(status_message(a, State::Failed, &msg, 0, 0.0)).await;
-                return;
-            }
-            Err(e) => {
-                let msg = format!("invalid engine_profile on renewal: {e:#}");
-                warn!(chain = %a.chain_id, epoch = a.assign_epoch, "{msg}");
-                self.send_status(status_message(a, State::Failed, &msg, 0, 0.0)).await;
-                return;
-            }
-        }
-        // The stage reloads the capability file while continuing to serve.
         if !a.capability.is_empty() {
-            if let Err(e) = self.write_capability(a) {
-                warn!(chain = %a.chain_id, "could not write the renewed capability: {e:#}");
+            if let Err(error) = self.write_capability(a) {
+                warn!(chain = %a.chain_id, "could not write the renewed capability: {error:#}");
+                return;
             }
         }
-        self.report(last).await;
+        if let Some(slot) = self.status_slot().await {
+            let mut i = self.interno.lock().unwrap();
+            if let Some(active) = i.attivo.as_mut()
+                .filter(|active| active.chain_id == a.chain_id && active.epoch == a.assign_epoch && !active.closing)
+            {
+                if active.last.state() == State::Downloading {
+                    // Renewals share the download reporting budget.
+                    if !active.download_update_due() {
+                        return;
+                    }
+                    active.download_sent();
+                }
+                slot.send(active.last.clone());
+            }
+        }
     }
 
-    fn controlla(&self, a: &StageAssign) -> Result<(Role, EngineProfile)> {
-        let checked = validate(&self.cfg, a)?;
+    fn controlla(&self, a: &StageAssign) -> Result<(Role, Option<ValidatedCustomSource>)> {
+        let (role, profile) = validate(&self.cfg, a)?;
         if a.capability.is_empty() && !self.cfg.in_chiaro {
             bail!("Rejecting StageAssign without a signed capability; stage links must use TLS");
         }
+        if let Some(source) = &a.custom_source {
+            anyhow::ensure!(
+                self.custom_cache().is_some(),
+                "custom model cache is unavailable"
+            );
+            let source = gguf_partial::validate_custom_source(a.model.as_ref(), source)?;
+            if profile.mtp {
+                bail!("custom stages do not support MTP");
+            }
+            if self.cfg.extra_args.iter().any(|arg| arg.split('=').next() == Some("--timeout-s")) {
+                bail!("--timeout-s cannot override the custom stage startup deadline");
+            }
+            if !self.cfg.stage_bin.exists() {
+                bail!("publicompute-stage not found");
+            }
+            if a.layer_end < -1 || (a.layer_end < 0 && role != Role::Tail) || (a.layer_start == 0) != (role == Role::Head) {
+                bail!("invalid layer range for custom stage role");
+            }
+            return Ok((role, Some(source)));
+        }
+        let model = self.cfg.model.as_ref().context("no verified model weights")?;
         let impronta = a.model.as_ref().map(|m| m.weights_sha256.as_slice()).unwrap_or_default();
         if impronta != self.cfg.weights_sha256.as_slice() {
             bail!("local GGUF fingerprint does not match the assignment");
@@ -1109,8 +1276,8 @@ impl Stages {
         if !self.cfg.stage_bin.exists() {
             bail!("publicompute-stage not found: {}", self.cfg.stage_bin.display());
         }
-        check_stage_files(&self.cfg.model, a, checked.0, checked.1.mtp)?;
-        Ok(checked)
+        check_stage_files(model, a, role, profile.mtp)?;
+        Ok((role, None))
     }
 
     async fn release(&self, r: StageRelease) {
@@ -1141,11 +1308,143 @@ impl Stages {
         let _ = finito.wait_for(|f| *f).await;
     }
 
-    /// Drive one child from startup through its final lifecycle update.
-    async fn vita(&self, a: &StageAssign, role: Role, args: Vec<String>, gpu: Option<&str>, mut ferma: oneshot::Receiver<String>) -> StageStatus {
+    /// Prepare the weights and drive the child through its final lifecycle update.
+    async fn vita(
+        &self,
+        a: &StageAssign,
+        role: Role,
+        source: Option<ValidatedCustomSource>,
+        tls_args: Vec<String>,
+        parked_gpu: Option<&str>,
+        mut ferma: oneshot::Receiver<String>,
+    ) -> StageStatus {
         let t0 = Instant::now();
         let porta = if role == Role::Head { 0 } else { porta_di(&a.listen_addr, "listen_addr").unwrap_or(0) as u32 };
-        self.report(status_message(a, State::Loading, "", 0, 0.0)).await;
+        let load_timeout = if source.is_some() {
+            self.cfg.load_timeout.max(self.cfg.custom_load_timeout)
+        } else {
+            self.cfg.load_timeout
+        };
+        let deadline = tokio::time::Instant::now() + load_timeout;
+        let stopped = |reason: std::result::Result<String, oneshot::error::RecvError>| {
+            status_message(a, State::Stopped, &reason.unwrap_or_else(|_| "agent stopped".into()), 0, 0.0)
+        };
+        let failed = |message: &str| status_message(a, State::Failed, message, 0, t0.elapsed().as_secs_f64());
+        let timed_out = || failed(&format!("loading exceeded {} s", load_timeout.as_secs()));
+        // Keep the cache entry alive until the process has exited.
+        let (resolved_model, stage_gpu_weight_bytes, _active_guard) = if let Some(source) = source {
+            let entry = CustomCacheEntry {
+                model_fp: source.model_fp.clone(), model_id: a.model.as_ref().unwrap().model_id.clone(),
+                repo: source.source.repo.clone(), room_id: a.room_id.clone(),
+                layer_start: a.layer_start, layer_end: u32::try_from(a.layer_end).unwrap_or(0),
+                bytes: 0, ended_at: 0, status: CleanupStatus::Pending,
+            };
+            let guard = match self.custom_cache().unwrap().mark_active(entry) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    warn!(%error, "could not mark the custom stage active");
+                    return failed("could not open the custom model cache");
+                }
+            };
+            self.notify();
+            let progress = custom::Progress::new(self, a);
+            tokio::select! {
+                biased;
+                reason = &mut ferma => return stopped(reason),
+                _ = tokio::time::sleep_until(deadline) => return timed_out(),
+                _ = progress.start() => {}
+            }
+            let cancel = AtomicBool::new(false);
+            let result = {
+                let mut report = |done, total| progress.update(done, total);
+                let prepare = self.prepare_custom(a, role, &source, &cancel, &mut report);
+                tokio::pin!(prepare);
+                tokio::select! {
+                    biased;
+                    reason = &mut ferma => {
+                        cancel.store(true, Ordering::Relaxed);
+                        let _ = prepare.await;
+                        return stopped(reason);
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        let _ = prepare.await;
+                        return timed_out();
+                    }
+                    result = &mut prepare => result,
+                }
+            };
+            let prepared = match result {
+                Ok(prepared) => prepared,
+                Err(RecomposeError::Cancelled) => return status_message(a, State::Stopped, "model download cancelled", 0, 0.0),
+                Err(RecomposeError::Io(error)) => {
+                    warn!(%error, "custom model file operation failed");
+                    return failed("could not read or write the custom model cache");
+                }
+                Err(error) => return failed(&error.to_string()),
+            };
+            guard.set_prepared(prepared.layer_end);
+            self.notify();
+            tokio::select! {
+                biased;
+                reason = &mut ferma => return stopped(reason),
+                _ = tokio::time::sleep_until(deadline) => return timed_out(),
+                _ = progress.finish() => {}
+            }
+            (prepared.model, prepared.weight_bytes, Some(guard))
+        } else {
+            let model = self.cfg.model.as_ref().unwrap();
+            let weights = model.clone();
+            let start = a.layer_start;
+            let end = u32::try_from(a.layer_end).ok();
+            let bytes = tokio::select! {
+                biased;
+                reason = &mut ferma => return stopped(reason),
+                _ = tokio::time::sleep_until(deadline) => return timed_out(),
+                result = tokio::task::spawn_blocking(move || stage_gpu_weight_bytes(&weights, start, end)) => result.unwrap_or_default(),
+            };
+            (model.clone(), bytes, None)
+        };
+        let (per_stadio, _bridge_guard) = tokio::select! {
+            biased;
+            reason = &mut ferma => return stopped(reason),
+            _ = tokio::time::sleep_until(deadline) => return timed_out(),
+            result = self.connect_bridge(a, role) => match result {
+                Ok(bridge) => bridge,
+                Err(error) => return failed(&format!("{error:#}")),
+            }
+        };
+        let mut args = match arguments_with_model(&self.cfg, &per_stadio, &resolved_model, load_timeout) {
+            Ok(args) => args,
+            Err(error) => return failed(&format!("{error:#}")),
+        };
+        args.extend(tls_args);
+        let monitored_gpu = self.cfg.gpu_device.as_ref().and_then(|device| match &device.borrow().device {
+            gpu::Device::Ready(uuid) => Some(uuid.clone()),
+            _ => None,
+        });
+        let explicit_gpu = self.cfg.env.iter().find(|(name, _)| name == "CUDA_VISIBLE_DEVICES").map(|(_, value)| value.as_str());
+        let child_gpu = explicit_gpu.is_none().then(|| monitored_gpu.as_deref().or(parked_gpu)).flatten();
+        let gpu_uuid = explicit_gpu.filter(|value| value.starts_with("GPU-") && !value.contains(','))
+            .or(monitored_gpu.as_deref()).or(parked_gpu);
+        let vram_baseline = tokio::select! {
+            biased;
+            reason = &mut ferma => return stopped(reason),
+            _ = tokio::time::sleep_until(deadline) => return timed_out(),
+            baseline = async {
+                if self.cfg.vram_probe.is_none() && gpu_uuid.is_some() {
+                    gpu::stable_vram_baseline(gpu_uuid).await
+                } else {
+                    None
+                }
+            } => baseline,
+        };
+        tokio::select! {
+            biased;
+            reason = &mut ferma => return stopped(reason),
+            _ = tokio::time::sleep_until(deadline) => return timed_out(),
+            _ = self.report(status_message(a, State::Loading, "", 0, 0.0)) => {}
+        }
         let log_path = self.cfg.log_dir.join(format!("stage-{}-{}.log", nome_file(&a.chain_id), a.assign_epoch));
         let started = tokio::select! {
             biased;
@@ -1153,9 +1452,10 @@ impl Stages {
                 let reason = reason.unwrap_or_else(|_| "agent stopped".into());
                 return status_message(a, State::Stopped, &reason, 0, 0.0);
             }
-            result = start(&self.cfg, &args, &log_path, role == Role::Head, gpu) => result,
+            _ = tokio::time::sleep_until(deadline) => return timed_out(),
+            result = start(&self.cfg, &args, &log_path, role == Role::Head, child_gpu) => result,
         };
-        let (mut figlio, pronto_rx, ultime) = match started {
+        let StageProcess { process: mut figlio, ready: pronto_rx, recent_stderr: ultime, mut stderr_done, oom_detected } = match started {
             Ok(x) => x,
             Err(e) => {
                 return status_message(a, State::Failed, &format!("could not start publicompute-stage: {e:#}"), 0, 0.0);
@@ -1164,7 +1464,7 @@ impl Stages {
         // Waiting for child exit closes any stdin still owned by Child.
         let lifetime = if role == Role::Head { None } else { figlio.child.stdin.take() };
         info!(chain = %a.chain_id, role = role.comando(), epoch = a.assign_epoch, ctx_per_slot = a.ctx_per_slot, slots = a.slots, log = %log_path.display(), "stage started");
-        let scadenza = tokio::time::sleep(self.cfg.load_timeout);
+        let scadenza = tokio::time::sleep_until(deadline);
         tokio::pin!(scadenza);
         let esito: Outcome = {
             let pipes = if role == Role::Head {
@@ -1192,12 +1492,46 @@ impl Stages {
         };
         match esito {
             Outcome::Pronto(stream) => {
+                let pid = figlio.child.id().unwrap_or(0);
+                let usage = async {
+                    let ram = self.cfg.ram_probe.unwrap_or(hardware::process_ram_bytes)(pid);
+                    let vram = if let Some(probe) = self.cfg.vram_probe {
+                        probe(pid)
+                    } else if gpu_uuid.is_some() {
+                        let per_pid = gpu::process_vram_bytes(pid, gpu_uuid).await;
+                        let after = if per_pid.is_none() && vram_baseline.is_some() {
+                            gpu::stable_vram_baseline(gpu_uuid).await
+                        } else {
+                            None
+                        };
+                        gpu::select_stage_vram(per_pid, vram_baseline, after, stage_gpu_weight_bytes)
+                    } else {
+                        0
+                    };
+                    (vram, ram)
+                };
+                let (vram_used_bytes, ram_used_bytes) = tokio::select! {
+                    biased;
+                    reason = &mut ferma => {
+                        let status = stopped(reason);
+                        self.terminate(a, &mut figlio, lifetime, &status.error).await;
+                        return status;
+                    }
+                    status = figlio.child.wait() => {
+                        self.terminate(a, &mut figlio, lifetime, "stage launcher exited").await;
+                        return failed(&descrivi_uscita(status.map_err(|error| error.to_string()), &ultime));
+                    }
+                    usage = usage => usage,
+                };
                 let carico = t0.elapsed().as_secs_f64();
                 let link = stream.map(|(reader, writer, buf)| HeadConnection::from_io(reader, writer, buf));
                 if let Some(l) = &link {
                     self.interno.lock().unwrap().link = Some(l.clone());
                 }
-                self.report(status_message(a, State::Ready, "", porta, carico)).await;
+                let mut ready = status_message(a, State::Ready, "", porta, carico);
+                ready.vram_used_bytes = vram_used_bytes;
+                ready.ram_used_bytes = ram_used_bytes;
+                self.report(ready).await;
                 // Once ready, watch the process and stop request. For a head, loss of
                 // the service connection also ends the assignment.
                 let mut caduto = link.as_ref().map(|l| l.osserva_chiusura());
@@ -1235,20 +1569,26 @@ impl Stages {
             }
             Outcome::Invalid(error) => {
                 self.terminate(a, &mut figlio, lifetime, "invalid stage readiness signal").await;
+                let load_oom = load_failed_with_oom(&mut stderr_done, &oom_detected).await;
                 let message = format!("stage readiness failed: {error:#}; {}", ultime_righe(&ultime));
-                status_message(a, State::Failed, &message, 0, t0.elapsed().as_secs_f64())
+                StageStatus { load_oom, ..failed(&message) }
             }
             Outcome::Uscito(st) => {
                 self.terminate(a, &mut figlio, lifetime, "stage launcher exited during load").await;
+                let load_oom = load_failed_with_oom(&mut stderr_done, &oom_detected).await;
                 let m = descrivi_uscita(st, &ultime);
-                status_message(a, State::Failed, &format!("stage exited during load: {m}"), 0, t0.elapsed().as_secs_f64())
+                StageStatus { load_oom, ..failed(&format!("stage exited during load: {m}")) }
             }
             Outcome::Fermato(reason) => {
                 self.terminate(a, &mut figlio, lifetime, &reason).await;
-                status_message(a, State::Stopped, &reason, 0, t0.elapsed().as_secs_f64())
+                if load_failed_with_oom(&mut stderr_done, &oom_detected).await {
+                    StageStatus { load_oom: true, ..failed("CUDA out of memory while loading the stage") }
+                } else {
+                    stopped(Ok(reason))
+                }
             }
             Outcome::Scaduto => {
-                let m = format!("loading exceeded {} s: {}", self.cfg.load_timeout.as_secs(), ultime_righe(&ultime));
+                let m = format!("loading exceeded {} s: {}", load_timeout.as_secs(), ultime_righe(&ultime));
                 self.terminate(a, &mut figlio, lifetime, "stage load timed out").await;
                 status_message(a, State::Failed, &m, 0, t0.elapsed().as_secs_f64())
             }
@@ -1256,22 +1596,20 @@ impl Stages {
     }
 
     async fn report_exit(&self, a: &StageAssign, status: StageStatus) {
-        let tx = self.interno.lock().unwrap().tx.clone();
         info!(chain = %status.chain_id, epoch = status.assign_epoch, state = ?status.state(), error = %status.error, "stage status");
-        let slot = match tx {
-            Some(tx) => tx.reserve_owned().await.ok(),
-            None => None,
-        };
-        // Once the session sees the assignment is gone, its terminal status
-        // must already be in the reporting queue.
-        let mut i = self.interno.lock().unwrap();
-        if i.attivo.as_ref().is_some_and(|x| x.chain_id == a.chain_id && x.epoch == a.assign_epoch) {
-            i.attivo = None;
-            i.link = None;
+        let slot = self.status_slot().await;
+        {
+            // Publish the terminal status before the session can observe the assignment is gone.
+            let mut i = self.interno.lock().unwrap();
+            if i.attivo.as_ref().is_some_and(|x| x.chain_id == a.chain_id && x.epoch == a.assign_epoch) {
+                i.attivo = None;
+                i.link = None;
+            }
+            if let Some(slot) = slot {
+                slot.send(status);
+            }
         }
-        if let Some(slot) = slot {
-            slot.send(status);
-        }
+        self.notify();
     }
 
     /// Escalate to SIGKILL after the grace period and reap before reporting exit.
@@ -1411,7 +1749,20 @@ pub(crate) fn porta_libera() -> Result<u16> {
 }
 
 /// Spawn the stage, retain recent stderr for diagnostics and watch for its readiness line.
-async fn start(cfg: &StagesConfig, args: &[String], log_path: &Path, use_pipes: bool, gpu: Option<&str>) -> Result<(managed::Process, oneshot::Receiver<()>, Arc<Mutex<VecDeque<String>>>)> {
+async fn load_failed_with_oom(stderr_done: &mut oneshot::Receiver<()>, oom: &AtomicBool) -> bool {
+    let _ = tokio::time::timeout(Duration::from_millis(500), stderr_done).await;
+    oom.load(Ordering::Acquire)
+}
+
+struct StageProcess {
+    process: managed::Process,
+    ready: oneshot::Receiver<()>,
+    recent_stderr: Arc<Mutex<VecDeque<String>>>,
+    stderr_done: oneshot::Receiver<()>,
+    oom_detected: Arc<AtomicBool>,
+}
+
+async fn start(cfg: &StagesConfig, args: &[String], log_path: &Path, use_pipes: bool, gpu: Option<&str>) -> Result<StageProcess> {
     tokio::fs::create_dir_all(&cfg.log_dir).await.with_context(|| format!("create {}", cfg.log_dir.display()))?;
     let mut log = tokio::fs::OpenOptions::new().create(true).append(true).open(log_path).await.with_context(|| format!("open {}", log_path.display()))?;
     let mut cmd = Command::new(&cfg.stage_bin);
@@ -1438,11 +1789,25 @@ async fn start(cfg: &StagesConfig, args: &[String], log_path: &Path, use_pipes: 
     let (pronto_tx, pronto_rx) = oneshot::channel();
     let ultime: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let u2 = ultime.clone();
+    let (stderr_tx, stderr_done) = oneshot::channel();
+    let oom_detected = Arc::new(AtomicBool::new(false));
+    let oom = oom_detected.clone();
     tokio::spawn(async move {
         let mut pronto = Some(pronto_tx);
-        let mut rows = BufReader::new(stderr).lines();
-        while let Ok(Some(r)) = rows.next_line().await {
-            let _ = log.write_all(format!("{r}\n").as_bytes()).await;
+        let mut rows = BufReader::new(stderr);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let Ok(size) = rows.read_until(b'\n', &mut line).await else { break };
+            if size == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&line);
+            let r = text.trim_end_matches(['\r', '\n']).to_owned();
+            if gpu::is_oom_stderr_line(&r) {
+                oom.store(true, Ordering::Release);
+            }
+            let _ = log.write_all(&line).await;
             if r.starts_with("[stage]") && r.contains(" ready on ") {
                 if let Some(p) = pronto.take() {
                     let _ = p.send(());
@@ -1454,8 +1819,9 @@ async fn start(cfg: &StagesConfig, args: &[String], log_path: &Path, use_pipes: 
             }
             v.push_back(r);
         }
+        let _ = stderr_tx.send(());
     });
-    Ok((figlio, pronto_rx, ultime))
+    Ok(StageProcess { process: figlio, ready: pronto_rx, recent_stderr: ultime, stderr_done, oom_detected })
 }
 
 #[cfg(test)]
@@ -1511,7 +1877,17 @@ pub(crate) mod tests {
         std::fs::write(&model, b"gguf finto").unwrap();
         StagesConfig {
             stage_bin: fake_stage(),
-            model: ModelPaths::single(model),
+            model: Some(ModelPaths::single(model)),
+            models_dir: dir.to_owned(),
+            custom_cache: Some(CustomCache::empty_for_test(dir)),
+            disk_reservations: Arc::default(),
+            live_notify: None,
+            custom_load_timeout: CUSTOM_LOAD_TIMEOUT,
+            gpu_device: None,
+            http_client: None,
+            space_checker: Arc::new(gguf_partial::DiskSpace),
+            vram_probe: None,
+            ram_probe: None,
             weights_sha256: vec![7; 32],
             log_dir: dir.join("log"),
             threads: 2,
@@ -1639,9 +2015,10 @@ pub(crate) mod tests {
         for name in ["b.gguf", "head.gguf", "draft.gguf"] {
             std::fs::write(d.join(name), b"gguf").unwrap();
         }
-        cfg.model.trunk_shards = vec![d.join("b.gguf")];
-        cfg.model.head_shards = vec![d.join("head.gguf")];
-        cfg.model.tail_mtp = Some(d.join("draft.gguf"));
+        let model = cfg.model.as_mut().unwrap();
+        model.trunk_shards = vec![d.join("b.gguf")];
+        model.head_shards = vec![d.join("head.gguf")];
+        model.tail_mtp = Some(d.join("draft.gguf"));
         cfg
     }
 
@@ -1673,7 +2050,7 @@ pub(crate) mod tests {
         assert!(!t.contains(&"--mtp".to_string()));
         // Without a separate block the fused one is used.
         let mut plain = cfg_test(&d);
-        plain.model.trunk_shards = cfg.model.trunk_shards.clone();
+        plain.model.as_mut().unwrap().trunk_shards = cfg.model.as_ref().unwrap().trunk_shards.clone();
         let t = arguments(&plain, &fused(3)).unwrap();
         assert!(t.contains(&"--mtp".to_string()) && flags(&t, "--mtp-model").is_empty());
         assert!(arguments(&plain, &assignment("c", 1, 3, 3, 7002)).unwrap().iter().all(|a| !a.starts_with("--mtp")));
@@ -1713,10 +2090,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn wsl2_vram_fallback_uses_only_gpu_tensors_in_the_assigned_layers() {
+        let dir = tempdir("stage-vram-fallback");
+        let (paths, head_bytes, middle_bytes) = gguf_partial::tests::vram_weight_fixture(&dir);
+        let baseline = 10_000;
+        for (start, end, expected) in [(0, 1, head_bytes), (1, 2, middle_bytes)] {
+            let threshold = stage_gpu_weight_bytes(&paths, start, Some(end));
+            assert_eq!(threshold, expected);
+            assert_eq!(
+                gpu::select_stage_vram(None, Some(baseline), Some(baseline + expected), threshold),
+                expected
+            );
+            assert_eq!(
+                gpu::select_stage_vram(
+                    None,
+                    Some(baseline),
+                    Some(baseline + expected - 1),
+                    threshold
+                ),
+                0
+            );
+        }
+
+        // Synthetic files used by fake-stage still get a threshold with host shards excluded.
+        std::fs::write(&paths.model, b"fake").unwrap();
+        let other_trunk_bytes = std::fs::metadata(&paths.trunk_shards[0]).unwrap().len();
+        assert_eq!(
+            stage_gpu_weight_bytes(&paths, 0, Some(1)),
+            4 + other_trunk_bytes
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stage_files_follow_the_role() {
         let d = tempdir("stage-files");
         let cfg = multi_file_config(&d);
-        let names = |a: &StageAssign, role, mtp| stage_files(&cfg.model, a, role, mtp).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let names = |a: &StageAssign, role, mtp| stage_files(cfg.model.as_ref().unwrap(), a, role, mtp).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!(names(&assignment("c", 1, 1, 3, 0), Role::Head, true), ["finto.gguf", "b.gguf", "head.gguf"]);
         assert_eq!(names(&assignment("c", 1, 2, 3, 7001), Role::Middle, true), ["finto.gguf", "b.gguf"]);
         assert_eq!(names(&assignment("c", 1, 3, 3, 7002), Role::Tail, true), ["finto.gguf", "b.gguf", "draft.gguf"]);
@@ -1733,13 +2143,13 @@ pub(crate) mod tests {
         let cfg = multi_file_config(&d);
         std::fs::remove_file(d.join("head.gguf")).unwrap();
         let head = assignment("c", 1, 1, 3, 0);
-        let error = check_stage_files(&cfg.model, &head, Role::Head, true).unwrap_err().to_string();
+        let error = check_stage_files(cfg.model.as_ref().unwrap(), &head, Role::Head, true).unwrap_err().to_string();
         assert!(error.starts_with("GGUF not found:") && error.ends_with("head.gguf"), "{error}");
-        check_stage_files(&cfg.model, &assignment("c", 1, 2, 3, 7001), Role::Middle, true).unwrap();
+        check_stage_files(cfg.model.as_ref().unwrap(), &assignment("c", 1, 2, 3, 7001), Role::Middle, true).unwrap();
         std::fs::remove_file(d.join("draft.gguf")).unwrap();
-        assert!(check_stage_files(&cfg.model, &assignment("c", 1, 3, 3, 7002), Role::Tail, true).is_err());
+        assert!(check_stage_files(cfg.model.as_ref().unwrap(), &assignment("c", 1, 3, 3, 7002), Role::Tail, true).is_err());
         std::fs::remove_file(d.join("b.gguf")).unwrap();
-        assert!(check_stage_files(&cfg.model, &assignment("c", 1, 2, 3, 7001), Role::Middle, true).is_err());
+        assert!(check_stage_files(cfg.model.as_ref().unwrap(), &assignment("c", 1, 2, 3, 7001), Role::Middle, true).is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -2130,7 +2540,7 @@ pub(crate) mod tests {
         };
         let assign = assignment("c", 1, 3, 3, porta_libera().unwrap());
         let args = arguments(&cfg, &assign).unwrap();
-        let (mut child, ready, _) = start(&cfg, &args, &cfg.log_dir.join("reap.log"), false, None).await.unwrap();
+        let StageProcess { process: mut child, ready, .. } = start(&cfg, &args, &cfg.log_dir.join("reap.log"), false, None).await.unwrap();
         let pid = child.child.id().unwrap();
         tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap().unwrap();
         let stages = Stages::new(cfg);
@@ -2293,7 +2703,7 @@ exec sleep 60
         let mut config = cfg_test(&dir);
         config.env.push(("FAKE_STAGE_CLOSE_STDOUT".into(), "1".into()));
         let args = arguments(&config, &assignment("c", 1, 1, 2, 0)).unwrap();
-        let (mut child, _, _) = start(&config, &args, &dir.join("head.log"), true, None).await.unwrap();
+        let StageProcess { process: mut child, .. } = start(&config, &args, &dir.join("head.log"), true, None).await.unwrap();
         let stdout = child.child.stdout.take().unwrap();
         let stdin = child.child.stdin.take().unwrap();
         let (reader, writer, buf) = head_ready(stdout, stdin).await.unwrap();
@@ -2428,7 +2838,7 @@ mod real_tests {
         let mk = |name: &str| {
             Stages::new(StagesConfig {
                 stage_bin: bin.clone(),
-                model: ModelPaths::single(model.clone()),
+                model: Some(ModelPaths::single(model.clone())),
                 weights_sha256: sha.clone(),
                 log_dir: d.join(name),
                 threads: 2,
@@ -2441,6 +2851,7 @@ mod real_tests {
                 ca_path: None,
                 tls_dir: d.join(format!("tls-{name}")),
                 in_chiaro: true,
+                ..tests::cfg_test(&d)
             })
         };
         let (tail, head) = (mk("tail"), mk("head"));
@@ -2539,7 +2950,7 @@ mod real_tests {
         let mk = |name: &str| {
             Stages::new(StagesConfig {
                 stage_bin: bin.clone(),
-                model: ModelPaths::single(model.clone()),
+                model: Some(ModelPaths::single(model.clone())),
                 weights_sha256: sha.clone(),
                 log_dir: d.join(name),
                 threads: 2,
@@ -2552,6 +2963,7 @@ mod real_tests {
                 ca_path: None,
                 tls_dir: d.join(format!("tls-{name}")),
                 in_chiaro: true,
+                ..tests::cfg_test(&d)
             })
         };
         let (tail, head) = (mk("tail"), mk("head"));
@@ -2665,7 +3077,7 @@ mod real_tests {
         let mk = |name: &str, cert: &PathBuf, key: &PathBuf| {
             let s = Stages::new(StagesConfig {
                 stage_bin: bin.clone(),
-                model: ModelPaths::single(model.clone()),
+                model: Some(ModelPaths::single(model.clone())),
                 weights_sha256: sha.clone(),
                 log_dir: d.join(name),
                 threads: 2,
@@ -2678,6 +3090,7 @@ mod real_tests {
                 ca_path: Some(ca_pem.clone()),
                 tls_dir: d.join(format!("tls-{name}")),
                 in_chiaro: true,
+                ..tests::cfg_test(&d)
             });
             s.set_tls_files(TlsFiles { cert: Some(cert.clone()), key: Some(key.clone()), cap_pub: Some(pub_file.clone()) });
             s

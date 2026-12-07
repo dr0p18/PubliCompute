@@ -275,10 +275,21 @@ impl SessionDir {
         result
     }
 
-    pub(super) fn take(self) -> io::Result<io::Result<Session>> {
+    pub(super) fn take(self, expected: Option<&Endpoint>) -> io::Result<io::Result<Session>> {
         // Remove the local credential before the network call so a concurrent login can save a new one.
         fs::flock(&self.0, FlockOperation::LockExclusive)?;
         let session = self.load();
+        if let Some(expected) = expected {
+            match &session {
+                Ok(session) if session.endpoint().as_ref().ok() != Some(expected) => {
+                    return Err(invalid("session belongs to a different API, run publicompute login for this API"));
+                }
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(io::Error::new(error.kind(), error.to_string()));
+                }
+                _ => {}
+            }
+        }
         match fs::unlinkat(&self.0, FILE, AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => Ok(session),
             Err(e) => Err(e.into()),

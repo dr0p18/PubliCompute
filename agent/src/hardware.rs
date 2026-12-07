@@ -61,6 +61,33 @@ pub fn disco_libero(temp_dir: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
+pub fn parse_proc_status_rss(text: &str) -> u64 {
+    text.lines()
+        .find_map(|line| {
+            let mut fields = line.strip_prefix("VmRSS:")?.split_ascii_whitespace();
+            let kib = fields.next()?.parse::<u64>().ok()?;
+            if fields.next() != Some("kB") || fields.next().is_some() {
+                return None;
+            }
+            kib.checked_mul(1024)
+        })
+        .unwrap_or(0)
+}
+
+pub fn process_ram_bytes(pid: u32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .map(|status| parse_proc_status_rss(&status))
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        0
+    }
+}
+
 /// Build the advertised inventory and measure storage at the weights directory.
 /// An empty accelerator list selects the CPU backend.
 pub fn profile(
@@ -161,5 +188,13 @@ mod tests {
     #[test]
     fn free_disk_space_works_for_missing_directory() {
         let _ = disco_libero(std::path::Path::new("/path/that/does/not/exist"));
+    }
+
+    #[test]
+    fn parses_linux_process_resident_memory() {
+        assert_eq!(parse_proc_status_rss("VmSize: 900 kB\nVmRSS:\t123 kB\n"), 123 * 1024);
+        for text in ["VmSize: 900 kB", "VmRSS: N/A kB", "VmRSS: 512 MB", "VmRSS: 18446744073709551615 kB"] {
+            assert_eq!(parse_proc_status_rss(text), 0);
+        }
     }
 }

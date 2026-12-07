@@ -10,7 +10,10 @@ use std::{
 use serde_json::{json, Value};
 use unicode_width::UnicodeWidthStr;
 
-use crate::{command, command_with_uninstaller, follow_updates, render, run_uninstaller, sock::{self, Socket}, status::*, Msg};
+use crate::{
+    command, command_with_uninstaller, follow_updates, render, run_uninstaller,
+    sock::{self, Socket}, status::*, Cleanup, KeyCode, KeyEvent, KeyModifiers, Msg, Tui,
+};
 
 /// Fixture shaped like the agent's JSON status reply.
 fn sample_json() -> Value {
@@ -35,7 +38,7 @@ fn sample() -> Status {
 fn tui_clears_the_switch_notice_only_after_the_requested_weights_are_loaded() {
     let mut status = sample_json();
     let mut pending = Some(sock::LocalModel {
-        id: "qwen3.6-35b-a3b".into(), quant: "UD-Q4_K_XL".into(), weights_sha256: Some("cc".repeat(32)), loaded: false,
+        id: "qwen3.6-35b-a3b".into(), quant: "UD-Q4_K_XL".into(), weights_sha256: Some("cc".repeat(32)), state: None, loaded: false,
     });
     let mut notice = "switching to qwen3.6-35b-a3b".to_string();
     crate::clear_finished_switch(&serde_json::from_value(status.clone()).unwrap(), &mut pending, &mut notice);
@@ -185,6 +188,197 @@ fn render_shows_usage_without_credits() {
     assert!(text.contains("Working    9 h"));
     assert!(!text.contains("credits"));
     assert!(!text.contains(" mc"));
+}
+
+#[test]
+fn custom_section_fits_and_only_shows_distinct_downloads() {
+    let download = json!({
+        "room_id": "download-room", "repo": "owner/private-model", "model_id": "custom-model",
+        "bytes": 1_u64 << 30, "total_bytes": 4_u64 << 30
+    });
+    for width in [40, 80, 120] {
+        let mut data = sample_json();
+        let standard = render::render(&sample(), width, 40, 0, "", false);
+        assert!(standard.iter().any(|row| row == "CARD"));
+        assert!(!standard.iter().any(|row| row == "CUSTOM" || row.contains("members:")));
+
+        data["contribution"]["effective_mode"] = json!("custom");
+        data["contribution"]["room_id"] = json!("current-room");
+        data["contribution"]["serving"] = json!("custom-model");
+        let assert_custom = |data: &Value| {
+            let status = serde_json::from_value(data.clone()).unwrap();
+            let rows = render::render(&status, width, 40, 0, "", false);
+            assert!(rows.iter().all(|row| visible(row) <= usize::from(width)), "{rows:?}");
+            let custom = rows.iter().position(|row| row == "CUSTOM").unwrap();
+            let card = rows.iter().position(|row| row == "CARD").unwrap();
+            assert!(custom < card);
+            assert!(rows[custom..card].iter().any(|row| row.trim() == "members: publicompute custom"));
+            rows.join("\n")
+        };
+        let room = assert_custom(&data);
+        assert!(room.contains("Room       current-room"));
+        assert!(room.contains("Model      custom-model"));
+        assert!(!room.contains("Download"));
+
+        data["custom_download"] = download.clone();
+        data["download"] = json!({
+            "id": "custom-model", "state": "downloading", "bytes": 1_u64 << 30, "total_bytes": 4_u64 << 30
+        });
+        let mirrored = assert_custom(&data);
+        assert!(mirrored.contains("Room       current-room"));
+        assert!(mirrored.contains("Model      owner/private-model"));
+        assert!(mirrored.contains("[███·······] 25% 1.0/4.0 GiB"), "{mirrored}");
+        assert_eq!(mirrored.matches("Download").count(), 1);
+        assert!(!mirrored.contains("download:"), "{mirrored}");
+
+        data["download"]["id"] = json!("standard-model");
+        let distinct = assert_custom(&data);
+        assert!(distinct.contains("download: standard-model 1.0/4.0 GiB"));
+        assert!(distinct.contains("[███·······] 25% 1.0/4.0 GiB"));
+
+        data["contribution"] = sample_json()["contribution"].clone();
+        data["custom_download"]["repo"] = json!("");
+        data["custom_download"]["total_bytes"] = json!(0);
+        data["download"] = json!({
+            "id": "custom-model", "state": "downloading", "bytes": 1_u64 << 30, "total_bytes": 0
+        });
+        let unknown = assert_custom(&data);
+        assert!(unknown.contains("Room       download-room"));
+        assert!(unknown.contains("Model      custom-model"));
+        assert!(unknown.contains("1.0 GiB (total unknown)"));
+        assert!(!unknown.contains('%') && !unknown.contains("download:"));
+
+        data["custom_download"] = Value::Null;
+        data["download"] = Value::Null;
+        let outside = serde_json::from_value(data).unwrap();
+        assert_eq!(render::render(&outside, width, 40, 0, "", false), standard);
+    }
+}
+
+#[test]
+fn custom_room_is_online_only_with_a_free_seat() {
+    let mut status = with_reason("NOT_PLACED", false);
+    let contribution = status.contribution.as_mut().unwrap();
+    contribution.effective_mode = "custom".into();
+    contribution.room_id = Some("private-room".into());
+    contribution.in_chain = true;
+    for detail in ["Downloading the room model.", "The custom chain is preparing the model."] {
+        status.contribution.as_mut().unwrap().detail = detail.into();
+        assert_eq!(status_line(&status).1, Tone::Plain);
+        let rows = render::render(&status, 80, 40, 0, "", false);
+        assert!(!rows.iter().any(|row| row.trim_start().starts_with("ONLINE")));
+    }
+
+    let contribution = status.contribution.as_mut().unwrap();
+    contribution.reason = "FREE_SEAT_REASON_OK".into();
+    contribution.free_seat = true;
+    contribution.detail = "Your card serves the room's model: you have a free seat.".into();
+    assert_eq!(status_line(&status).1, Tone::Good);
+    let rows = render::render(&status, 80, 40, 0, "", false);
+    assert!(rows.iter().any(|row| row.trim_start().starts_with("ONLINE Custom room")));
+}
+
+#[test]
+fn custom_room_uses_fallbacks_for_empty_room_and_model_names() {
+    let mut status = with_reason("NOT_PLACED", false);
+    let contribution = status.contribution.as_mut().unwrap();
+    contribution.effective_mode = "custom".into();
+    contribution.room_id = Some(String::new());
+    contribution.serving = Some(String::new());
+    assert_eq!(status_line(&status).0, "Custom room — Waiting for a private chain");
+    let rows = render::render(&status, 80, 40, 0, "", false);
+    assert!(rows.iter().any(|row| row.trim() == "Room       unknown"));
+    assert!(rows.iter().any(|row| row.trim() == "Model      unknown"));
+}
+
+#[test]
+fn dashboard_outside_a_room_keeps_the_standard_frame() {
+    let rows = render::render(&sample(), 80, 40, 0, "", false);
+    assert_eq!(rows, [
+        "PubliCompute",
+        &"─".repeat(80),
+        "  ONLINE Free seat active on qwen3.5-9b",
+        "",
+        "CARD",
+        "  GPU        NVIDIA GeForce RTX 2080 SUPER",
+        "  VRAM       6.0 / 8.0 GiB  [████████··]",
+        "  Temp       62 °C",
+        "  Model      qwen3.5-9b",
+        "  Chats      1 in progress",
+        "  Chain      no",
+        "",
+        "LAST 30 DAYS",
+        "  Free chats 86",
+        "  In service 71 h",
+        "  Working    9 h",
+        "",
+        "[U] use a model  [F] free card  [P] pause/resume  [C] chat link  [Q] quit",
+    ]);
+}
+
+fn cleanup_status() -> Status {
+    let mut data = sample_json();
+    data["pending_custom_cleanup"] = json!([
+        {
+            "model_fp": "a".repeat(64), "model_id": "custom-first", "repo": "owner/private-model",
+            "room_id": "room-first", "bytes": 3_u64 << 29, "layer_start": 0, "layer_end": 8, "status": "pending"
+        },
+        {
+            "model_fp": "b".repeat(64), "model_id": "custom-second", "repo": "",
+            "room_id": "room-second", "bytes": 1_u64 << 30, "layer_start": 8, "layer_end": 16, "status": "pending"
+        }
+    ]);
+    serde_json::from_value(data).unwrap()
+}
+
+#[test]
+fn cleanup_banner_reserves_space_and_reports_visibility() {
+    let status = cleanup_status();
+    for width in [40, 80, 120] {
+        let frame = render::render_dashboard(&status, width, 40, 0, "", false);
+        assert_eq!(frame.cleanup_model_fp, Some(status.pending_custom_cleanup[0].model_fp.as_str()));
+        assert!(frame.rows.iter().all(|row| visible(row) <= usize::from(width)));
+        let banner = frame.rows.iter().position(|row| row.contains("Custom chain ended.")).unwrap();
+        let keys = frame.rows.iter().position(|row| row.starts_with("[U]")).unwrap();
+        let prompt = frame.rows[banner..keys].iter().map(|row| row.trim()).collect::<Vec<_>>().join(" ");
+        assert_eq!(prompt, "Custom chain ended. Delete 1.5 GiB downloaded for owner/private-model? [Y] delete [K] keep (+1 more)");
+
+        let footer_height = (frame.rows.len() - banner) as u16;
+        let short = render::render_dashboard(&status, width, footer_height + 1, 0, "", false);
+        assert_eq!(short.cleanup_model_fp, frame.cleanup_model_fp);
+        assert_eq!(&short.rows[1..], &frame.rows[banner..]);
+        assert_eq!(short.rows[0], "PubliCompute");
+        for height in [0, 1, footer_height - 1] {
+            let hidden = render::render_dashboard(&status, width, height, 0, "", false);
+            assert_eq!(hidden.cleanup_model_fp, None);
+            assert!(!hidden.rows.iter().any(|row| row.contains("Custom chain ended.") || row.contains("[K] keep")));
+        }
+    }
+}
+
+#[test]
+fn dashboard_escapes_socket_text_and_banner_model_fallback() {
+    let mut status = cleanup_status();
+    let entry = &mut status.pending_custom_cleanup[0];
+    entry.repo.clear();
+    entry.model_id = "private\nmodel\x1b".into();
+    let contribution = status.contribution.as_mut().unwrap();
+    contribution.effective_mode = "custom".into();
+    contribution.detail = "waiting\nfor\tpeers".into();
+    contribution.room_id = Some("room\x1b[2J\rnext".into());
+    contribution.serving = Some("model\nnext".into());
+    status.model_error = Some("model error\x07".into());
+    status.gpu.as_mut().unwrap().name = "gpu\tname".into();
+    status.chain_id = Some("chain\rname".into());
+    let rows = render::render(&status, 120, 40, 0, "reply\ntext", false);
+    assert!(rows.iter().all(|row| !row.chars().any(char::is_control)));
+    let text = rows.join("\n");
+    for escaped in [
+        r"Waiting\nfor\tpeers", r"room\u{1b}[2J\rnext", r"model\nnext", r"private\nmodel\u{1b}?",
+        r"model error\u{7}", r"gpu\tname", r"chain\rname", r"reply\ntext",
+    ] {
+        assert!(text.contains(escaped), "{escaped:?} missing in {text}");
+    }
 }
 
 #[test]
@@ -537,8 +731,8 @@ fn blocked_agent_displays_update_reason_in_status_and_dashboard() {
     status["connected"] = json!(false);
     status["engine"] = json!("blocked");
     status["gpu_lost"] = json!(true);
-    status["update_required"] = json!("the coordinator requires agent version 0.2.0");
-    let expected = "Update required: the coordinator requires agent version 0.2.0 — run the installer again";
+    status["update_required"] = json!("the coordinator requires agent version 0.3.0");
+    let expected = "Update required: the coordinator requires agent version 0.3.0 — run the installer again";
     for (name, args) in [("blocked-default", vec![]), ("blocked-status", vec!["status".into()])] {
         let p = temp_socket(name);
         let rx = fake_agent(&p, json!({"ok": true, "status": status}));
@@ -554,40 +748,11 @@ fn blocked_agent_displays_update_reason_in_status_and_dashboard() {
 }
 
 #[test]
-fn command_use_sends_preference() {
-    let p = temp_socket("use");
-    let rx = fake_agent(&p, json!({"ok": true, "revision": 4}));
-    let out = command(&Socket::Explicit(p.clone()), &["use".into(), "qwen3.5-9b".into(), "--quant".into(), "Q4_K_M".into()]).unwrap();
-    assert_eq!(out, "using qwen3.5-9b");
-    assert_eq!(rx.recv().unwrap(), json!({"op": "preference", "mode": "use", "model": "qwen3.5-9b", "quant": "Q4_K_M"}));
-
-    let p = temp_socket("use-variant");
-    let rx = fake_agent(&p, json!({"ok": true, "revision": 5}));
-    let sha = "cc".repeat(32);
-    let args = ["use", "qwen3.6-35b-a3b", "--weights-sha256", &sha].map(str::to_owned);
-    command(&Socket::Explicit(p), &args).unwrap();
-    assert_eq!(rx.recv().unwrap(), json!({
-        "op": "preference", "mode": "use", "model": "qwen3.6-35b-a3b", "quant": null, "weights_sha256": sha,
-    }));
-}
-
-#[test]
-fn command_use_shows_agent_refusal() {
-    let p = temp_socket("refuse");
-    fake_agent(&p, json!({"ok": false, "error": "not_installed", "text": "model x is not installed on this machine"}));
-    let err = command(&Socket::Explicit(p.clone()), &["use".into(), "x".into()]).unwrap_err();
-    assert_eq!(err, "model x is not installed on this machine");
-}
-
-#[test]
-fn command_free_replaces_farm() {
-    let p = temp_socket("free");
-    let rx = fake_agent(&p, json!({"ok": true, "revision": 5}));
-    assert_eq!(command(&Socket::Explicit(p.clone()), &["free".into()]).unwrap(), "Free card: set");
-    assert_eq!(rx.recv().unwrap(), json!({"op": "preference", "mode": "free"}));
-    let err = command(&Socket::Explicit(p), &["farm".into()]).unwrap_err();
+fn command_rejects_farm() {
+    let path = temp_socket("farm");
+    let err = command(&Socket::Explicit(path), &["farm".into()]).unwrap_err();
     assert!(err.starts_with("unknown command"));
-    assert!(err.contains(" | free | "));
+    assert!(err.contains(" | free ["));
     assert!(!err.contains("farm"));
 }
 
@@ -606,6 +771,182 @@ fn fake_agent_seq(path: &PathBuf, replies: Vec<Value>) -> mpsc::Receiver<Value> 
         }
     });
     rx
+}
+
+#[test]
+fn cleanup_keys_ignore_hidden_banner_and_model_picker() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = Socket::Explicit(dir.path().join("agent.sock"));
+    let (tx, _) = mpsc::channel();
+    let status = cleanup_status();
+    let mut tui = Tui { status: Some(status.clone()), ..Tui::default() };
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    let hidden = render::render_dashboard(&status, 40, 1, 0, "", false);
+    for c in ['y', 'Y', 'k', 'K'] {
+        tui.key(&socket, &tx, key(c), hidden.cleanup_model_fp);
+    }
+    assert!(tui.cleaning.is_none());
+    assert!(tui.notice.is_empty());
+
+    tui.picking.push(sock::LocalModel {
+        id: "medium".into(), quant: "Q4_K_M".into(), weights_sha256: None, state: None, loaded: false,
+    });
+    let shown = render::render_dashboard(&status, 80, 24, 0, "", false);
+    assert!(shown.cleanup_model_fp.is_some());
+    for c in ['y', 'Y', 'k', 'K'] {
+        tui.key(&socket, &tx, key(c), shown.cleanup_model_fp);
+    }
+    assert!(tui.cleaning.is_none());
+    assert_eq!(tui.picking.len(), 1);
+    tui.picking.clear();
+    tui.key(&socket, &tx, KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL), shown.cleanup_model_fp);
+    assert!(tui.cleaning.is_none());
+}
+
+#[test]
+fn cleanup_keys_send_the_drawn_fingerprint_and_lock_through_completion() {
+    for (key, action, start, done) in [
+        ('Y', "delete", "Deleting custom files…", "Deleted custom files. Freed 1.5 GiB."),
+        ('k', "keep", "Keeping custom files…", "Kept custom files."),
+    ] {
+        let path = temp_socket(action);
+        let requests = fake_agent_seq(&path, vec![
+            json!({"ok": true, "freed_bytes": 3_u64 << 29}),
+            json!({"ok": true, "status": sample_json()}),
+        ]);
+        let socket = Socket::Explicit(path);
+        let (tx, events) = mpsc::channel();
+        let status = cleanup_status();
+        let shown = render::render_dashboard(&status, 80, 24, 0, "", false);
+        let fp = shown.cleanup_model_fp.unwrap();
+        let mut tui = Tui { status: Some(status.clone()), ..Tui::default() };
+        tui.key(&socket, &tx, KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE), Some(fp));
+        assert_eq!(tui.notice, start);
+        assert_eq!(tui.cleaning.as_deref(), Some(fp));
+        assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap(),
+            json!({"op":"custom_clean", "action":action, "model_fp":fp}));
+
+        let Msg::Cleaned(cleanup, result) = events.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("expected cleanup completion");
+        };
+        tui.status.as_mut().unwrap().pending_custom_cleanup.swap(0, 1);
+        let next_fp = &status.pending_custom_cleanup[1].model_fp;
+        for repeated in ['y', 'Y', 'k', 'K'] {
+            tui.key(&socket, &tx, KeyEvent::new(KeyCode::Char(repeated), KeyModifiers::NONE), Some(next_fp));
+        }
+        assert_eq!(tui.cleaning.as_deref(), Some(fp));
+        assert_eq!(tui.notice, start);
+        tui.cleaned(&socket, &tx, cleanup, result);
+        assert!(tui.cleaning.is_none());
+        assert_eq!(tui.notice, done);
+        let pending = &tui.status.as_ref().unwrap().pending_custom_cleanup;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(&pending[0].model_fp, next_fp);
+        assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap(), json!({"op":"status"}));
+        let Msg::Refreshed(generation, status) = events.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("expected a fresh status");
+        };
+        assert_eq!(generation, tui.status_generation);
+        tui.set_status(status);
+        assert!(tui.status.unwrap().pending_custom_cleanup.is_empty());
+        assert_eq!(tui.notice, done);
+    }
+}
+
+#[test]
+fn cleanup_completion_preserves_errors_and_marks_delete_timeout_uncertain() {
+    use sock::RequestError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = Socket::Explicit(dir.path().join("agent.sock"));
+    let (tx, _) = mpsc::channel();
+    for (action, error, expected) in [
+        (Cleanup::Delete, RequestError::Refused { code: "stage_active".into(), text: "stage is active".into() },
+            "! stage_active: stage is active"),
+        (Cleanup::Keep, RequestError::Refused { code: "not_found".into(), text: "entry not found".into() },
+            "! not_found: entry not found"),
+        (Cleanup::Delete, RequestError::Transport("the agent closed the connection".into()),
+            "! the agent closed the connection"),
+        (Cleanup::Delete, RequestError::Timeout,
+            "! Deletion outcome is uncertain: the agent request timed out after 60 s."),
+        (Cleanup::Keep, RequestError::Timeout, "! the agent request timed out"),
+    ] {
+        let status = cleanup_status();
+        let mut tui = Tui {
+            cleaning: Some(status.pending_custom_cleanup[0].model_fp.clone()),
+            status: Some(status),
+            ..Tui::default()
+        };
+        tui.cleaned(&socket, &tx, action, Err(error));
+        assert!(tui.cleaning.is_none());
+        assert!(tui.notice.starts_with(expected), "{}", tui.notice);
+        assert_eq!(tui.status.unwrap().pending_custom_cleanup.len(), 2);
+    }
+}
+
+#[test]
+fn disconnect_clears_the_picker_and_offline_keys_ignore_stale_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let socket = Socket::Explicit(path);
+    let (tx, _) = mpsc::channel();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let model = sock::LocalModel {
+        id: "medium".into(), quant: "Q4_K_M".into(), weights_sha256: None, state: None, loaded: false,
+    };
+    let mut tui = Tui {
+        status: Some(sample()),
+        status_generation: 1,
+        picking: vec![model.clone()],
+        pending_switch: Some(model.clone()),
+        ..Tui::default()
+    };
+    tui.clear_status();
+    assert!(tui.status.is_none());
+    assert_eq!(tui.status_generation, 2);
+    assert!(tui.picking.is_empty());
+    assert!(tui.pending_switch.is_none());
+
+    for code in [KeyCode::Enter, KeyCode::Char('1'), KeyCode::Char('Q')] {
+        tui.picking = vec![model.clone()];
+        assert_eq!(tui.key(&socket, &tx, key(code), None), code == KeyCode::Char('Q'));
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+}
+
+#[test]
+fn custom_room_blocks_preferences_and_an_open_model_picker() {
+    let path = temp_socket("room-picker");
+    let requests = fake_agent(&path, json!({"ok": true, "models": [{"id":"medium", "quant":"Q4_K_M"}]}));
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let (tx, _) = mpsc::channel();
+    let mut tui = Tui::default();
+    tui.set_status(sample());
+    tui.key(&Socket::Explicit(path), &tx, key(KeyCode::Char('u')), None);
+    assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap(), json!({"op":"models"}));
+    assert_eq!(tui.picking.len(), 1);
+    let models = tui.picking.clone();
+
+    let path = temp_socket("room-no-preference");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let socket = Socket::Explicit(path);
+    let mut status = sample();
+    status.contribution.as_mut().unwrap().effective_mode = "custom".into();
+    tui.set_status(status);
+    for code in [KeyCode::Enter, KeyCode::Char('1')] {
+        tui.picking = models.clone();
+        tui.key(&socket, &tx, key(code), None);
+        assert!(tui.picking.is_empty());
+        assert!(tui.notice.contains("publicompute use <model>"));
+    }
+    for (c, command) in [('u', "use <model>"), ('U', "use <model>"), ('f', "free"), ('F', "free")] {
+        tui.key(&socket, &tx, key(KeyCode::Char(c)), None);
+        assert!(tui.notice.contains(&format!("publicompute {command}")));
+    }
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }
 
 fn status_with_pause(paused: bool) -> Value {
@@ -716,18 +1057,6 @@ fn status_displays_network_and_checks_both_rates_and_age() {
     status.network.as_mut().unwrap().download_bits_per_sec = 100_000_000;
     status.network.as_mut().unwrap().upload_bits_per_sec = 99_999_999;
     assert!(status_text(&status, now).ends_with(warning));
-}
-
-#[test]
-fn use_prints_the_agent_message() {
-    for (state, text) in [
-        ("downloading", "downloading medium (20.8 GiB remaining), see publicompute status"),
-        ("switching", "switching to medium"),
-    ] {
-        let path = temp_socket(state);
-        fake_agent(&path, json!({"ok": true, "state": state, "text": text}));
-        assert_eq!(command(&Socket::Explicit(path), &["use".into(), "medium".into()]).unwrap(), text);
-    }
 }
 
 #[test]

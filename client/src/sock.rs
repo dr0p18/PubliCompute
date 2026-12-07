@@ -2,6 +2,7 @@
 //! command. A follow request leaves the read side open for status changes.
 
 use std::{
+    fmt,
     io::{self, BufRead, BufReader, ErrorKind, Read, Write},
     os::fd::AsFd,
     os::unix::net::UnixStream,
@@ -18,7 +19,7 @@ use rustix::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::status::Status;
+use crate::{chat::terminal::single_line, status::Status};
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct LocalModel {
@@ -26,13 +27,15 @@ pub struct LocalModel {
     pub quant: String,
     pub weights_sha256: Option<String>,
     #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
     pub loaded: bool,
 }
 
 pub const START: &str = "Agent not running. Run sudo systemctl start publicompute-agent";
 const INSTALL: &str = "Agent not installed. Run curl -fsSL https://publicompute.com/install.sh | sh";
 const PERMISSION: &str = "Permission denied. Join the publicompute-agent group, then log out and back in";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REPLY_LINE: usize = 64 * 1024;
 pub const FOLLOW_TIMEOUT: Duration = Duration::from_secs(75);
 
@@ -129,17 +132,48 @@ pub(crate) fn connect_error(socket: &Path, e: &io::Error, installed: bool) -> St
     }
 }
 
-/// Exchange one request and reply. Return the agent's message as an error when it refuses.
-pub fn request(socket: &Socket, req: &Value) -> Result<Value, String> {
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let mut s = socket.connect(deadline)?;
-    write_request(&mut s, req, deadline).map_err(|e| e.to_string())?;
-    let mut line = Vec::new();
-    if !read_reply(&mut BufReader::new(s), &mut line, deadline).map_err(|e| e.to_string())? {
-        return Err("the agent closed the connection".into());
+#[derive(Debug)]
+pub(crate) enum RequestError {
+    Timeout,
+    Transport(String),
+    Refused { code: String, text: String },
+}
+
+impl From<io::Error> for RequestError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::TimedOut => Self::Timeout,
+            _ => Self::Transport(error.to_string()),
+        }
     }
-    let v: Value = serde_json::from_slice(&line).map_err(|e| format!("bad reply from the agent: {e}"))?;
-    reply_ok(v)
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => out.write_str("the agent request timed out"),
+            Self::Transport(text) => out.write_str(text),
+            Self::Refused { code, text } if code.is_empty() || code == text => out.write_str(text),
+            Self::Refused { code, text } => write!(out, "{code}: {text}"),
+        }
+    }
+}
+
+pub fn request(socket: &Socket, req: &Value) -> Result<Value, String> {
+    request_within(socket, req, REQUEST_TIMEOUT).map_err(request_message)
+}
+
+pub(crate) fn request_within(socket: &Socket, req: &Value, timeout: Duration) -> Result<Value, RequestError> {
+    let deadline = Instant::now() + timeout;
+    let mut stream = socket.connect(deadline).map_err(RequestError::Transport)?;
+    write_request(&mut stream, req, deadline)?;
+    let mut line = Vec::new();
+    if !read_reply(&mut BufReader::new(stream), &mut line, deadline)? {
+        return Err(RequestError::Transport("the agent closed the connection".into()));
+    }
+    let reply = serde_json::from_slice(&line)
+        .map_err(|error| RequestError::Transport(format!("bad reply from the agent: {error}")))?;
+    check_reply(reply)
 }
 
 fn write_request(stream: &mut (impl Write + AsFd), req: &Value, deadline: Instant) -> io::Result<()> {
@@ -186,16 +220,29 @@ fn read_reply(reader: &mut BufReader<impl Read + AsFd>, line: &mut Vec<u8>, dead
     }
 }
 
-pub fn reply_ok(v: Value) -> Result<Value, String> {
-    if v["ok"].as_bool() == Some(true) {
-        return Ok(v);
+fn reply_ok(value: Value) -> Result<Value, String> {
+    check_reply(value).map_err(request_message)
+}
+
+fn request_message(error: RequestError) -> String {
+    match error {
+        RequestError::Refused { text, .. } => text,
+        _ => error.to_string(),
     }
-    if v["error"] == "durability_uncertain" {
-        if let Some(paused) = v["paused"].as_bool() {
-            return Err(format!("pause state applied (paused={paused}), but durability is uncertain"));
+}
+
+fn check_reply(value: Value) -> Result<Value, RequestError> {
+    if value["ok"].as_bool() == Some(true) {
+        return Ok(value);
+    }
+    let code = value["error"].as_str().unwrap_or_default();
+    if code == "durability_uncertain" {
+        if let Some(paused) = value["paused"].as_bool() {
+            return Err(RequestError::Transport(format!("pause state applied (paused={paused}), but durability is uncertain")));
         }
     }
-    Err(v["text"].as_str().or(v["error"].as_str()).unwrap_or("the agent refused the request").to_string())
+    let text = value["text"].as_str().or(value["error"].as_str()).unwrap_or("the agent refused the request");
+    Err(RequestError::Refused { code: single_line(code).into_owned(), text: single_line(text).into_owned() })
 }
 
 pub fn get_status(socket: &Socket) -> Result<Status, String> {
@@ -286,6 +333,31 @@ mod tests {
         let err = write_request(&mut client, &request, started + budget).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         assert!(started.elapsed() >= budget && started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn one_shot_request_preserves_the_read_timeout() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).unwrap();
+            assert!(line.contains("custom_clean"));
+            // Leave the connection open until the client gives up.
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        });
+
+        let result = request_within(
+            &Socket::Explicit(path),
+            &json!({"op":"custom_clean", "action":"delete"}),
+            Duration::from_millis(100),
+        );
+        assert!(matches!(result, Err(RequestError::Timeout)));
+        server.join().unwrap();
     }
 
     #[test]

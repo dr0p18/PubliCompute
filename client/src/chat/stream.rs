@@ -5,7 +5,7 @@ use std::{
 
 use serde_json::Value;
 
-use super::session::Session;
+use super::{session::Session, terminal::single_line, MODEL_BLOCKED, ROOM_NOT_READY, ROOM_REVOKED};
 
 const MAX_EVENT: usize = 1024 * 1024;
 pub(super) const UNFINISHED_REASONING: &str = "the stream ended during reasoning";
@@ -123,12 +123,13 @@ impl Drop for Thinking {
 pub(super) fn consume(
     input: impl Read,
     model: &str,
+    architecture: Option<&str>,
     session: &Session,
     mut emit: impl FnMut(&str) -> io::Result<()>,
     mut progress: impl FnMut(Progress),
 ) -> Result<Completion, String> {
     let mut reader = Sse::new(BufReader::new(input));
-    let mut reasoning = Reasoning::new(model);
+    let mut reasoning = Reasoning::new(model, architecture);
     let mut thinking = Thinking { terminal: io::stderr().is_terminal(), shown: false };
     let (mut finish_reason, mut free_seat, mut tokens) = (None, None, None);
     let (mut first, mut last): (Option<Instant>, Option<Instant>) = (None, None);
@@ -185,6 +186,16 @@ pub(super) fn consume(
         if event == "error" || parsed.as_ref().is_ok_and(|v| !v["error"].is_null()) {
             thinking.update(false);
             let kind = parsed.as_ref().ok().and_then(|v| v["error"]["code"].as_str().or(v["error"]["type"].as_str()));
+            let room_error = match kind {
+                Some("room_access_revoked") => Some(("room_access_revoked", ROOM_REVOKED)),
+                Some("room_chain_not_ready") => Some(("room_chain_not_ready", ROOM_NOT_READY)),
+                Some("model_blocked") => Some(("model_blocked", MODEL_BLOCKED)),
+                _ => None,
+            };
+            if let Some((code, message)) = room_error {
+                progress(Progress::Error(code));
+                break Err(message.into());
+            }
             let (code, message) = match kind {
                 Some("no_capacity") => ("no_capacity", "no free seat on this model, try again in a moment"),
                 Some("timeout") => ("timeout", "the answer took longer than the time limit"),
@@ -194,6 +205,13 @@ pub(super) fn consume(
                 _ => ("server_error", "the answer was not completed"),
             };
             progress(Progress::Error(code));
+            let remote = parsed.as_ref().ok().and_then(|v| v["error"]["message"].as_str())
+                .filter(|s| !s.trim().is_empty());
+            let message = if code == "server_error" {
+                remote.map_or_else(|| message.to_owned(), |message| single_line(&session.redact(message)).into_owned())
+            } else {
+                message.into()
+            };
             break Err(format!("chat stream error: {message}"));
         }
         let Ok(chunk) = parsed else {
@@ -257,12 +275,13 @@ struct Reasoning {
 }
 
 impl Reasoning {
-    fn new(model: &str) -> Self {
-        // The Qwen templates open the reasoning block in the prompt, so the reply carries only the
-        // closing tag. Other models stream at once and hide only an explicit <think> block, as the web
-        // chat does: waiting for a tag that may never come would defeat streaming.
+    fn new(model: &str, architecture: Option<&str>) -> Self {
+        // For custom models, only these stage formatters open the reasoning block in the prompt.
+        let implicit = model.starts_with("qwen3") || model.starts_with("qwen4")
+            || (model.starts_with("custom-")
+                && architecture.is_some_and(|arch| matches!(arch, "qwen4exp" | "qwen35moe")));
         Self {
-            phase: if model.starts_with("qwen3") { Phase::Hidden } else { Phase::Visible },
+            phase: if implicit { Phase::Hidden } else { Phase::Visible },
             trim_start: false,
             pending: String::new(),
         }
@@ -351,11 +370,11 @@ mod tests {
             (String::new(), "", UNFINISHED_REASONING),
         ] {
             let input = format!("{TEXT}{final_chunk}{end}");
-            let result = consume(input.as_bytes(), "qwen3", &session(), |_| panic!("reasoning leaked"), |_| {});
+            let result = consume(input.as_bytes(), "qwen3", None, &session(), |_| panic!("reasoning leaked"), |_| {});
             assert!(matches!(result, Err(message) if message == expected));
         }
         let input = format!("{}{TEXT}{}{DONE}", TEXT.replace("caffè", "</think>"), FINAL.replace("stop", "length"));
-        assert!(consume(input.as_bytes(), "qwen3", &session(), |_| Ok(()), |_| {}).is_ok());
+        assert!(consume(input.as_bytes(), "qwen3", None, &session(), |_| Ok(()), |_| {}).is_ok());
     }
 
     #[test]
@@ -367,7 +386,7 @@ mod tests {
             ("publicompute.route".into(), "route\ndetails".into())
         );
         let mut answer = String::new();
-        let done = consume(Split(input.as_bytes()), "gemma", &session(), |text| {
+        let done = consume(Split(input.as_bytes()), "gemma", None, &session(), |text| {
             answer.push_str(text);
             Ok(())
         }, |_| {})
@@ -381,12 +400,22 @@ mod tests {
         for event in ["", "event: error\n"] {
             let input = format!("{TEXT}{event}data: {{\"error\":{{\"message\":\"rete piena fixture_token\",\"type\":\"no_capacity\"}}}}\n\n{DONE}");
             let mut answer = String::new();
-            let result = consume(input.as_bytes(), "gemma", &session(), |text| {
+            let result = consume(input.as_bytes(), "gemma", None, &session(), |text| {
                 answer.push_str(text);
                 Ok(())
             }, |_| {});
             assert!(matches!(result, Err(message) if message == "chat stream error: no free seat on this model, try again in a moment"));
             assert_eq!(answer, "caffè");
+        }
+    }
+
+    #[test]
+    fn uses_the_default_stream_error_for_blank_messages() {
+        for message in ["", " \t\n"] {
+            let error = serde_json::json!({"error": {"message": message}});
+            let input = format!("data: {error}\n\n");
+            let result = consume(input.as_bytes(), "gemma", None, &session(), |_| Ok(()), |_| {});
+            assert!(matches!(result, Err(message) if message == "chat stream error: the answer was not completed"));
         }
     }
 
@@ -399,7 +428,7 @@ mod tests {
             format!("{FINAL}data: [DONE]\n"),
         ] {
             let input = format!("{TEXT}{suffix}");
-            assert!(matches!(consume(input.as_bytes(), "gemma", &session(), |_| Ok(()), |_| {}),
+            assert!(matches!(consume(input.as_bytes(), "gemma", None, &session(), |_| Ok(()), |_| {}),
                 Err(error) if error.starts_with("incomplete chat stream")));
         }
     }
@@ -414,7 +443,7 @@ mod tests {
         events.push_str(FINAL);
         events.push_str(DONE);
         let mut answer = String::new();
-        consume(events.as_bytes(), "gemma", &session(), |text| {
+        consume(events.as_bytes(), "gemma", None, &session(), |text| {
             answer.push_str(text);
             Ok(())
         }, |_| {})
@@ -423,7 +452,7 @@ mod tests {
     }
 
     fn strip(model: &str, parts: &[&str]) -> String {
-        let mut reasoning = Reasoning::new(model);
+        let mut reasoning = Reasoning::new(model, None);
         let mut answer = String::new();
         for part in parts {
             answer.push_str(&reasoning.push(part).unwrap());
@@ -449,10 +478,40 @@ mod tests {
     }
 
     #[test]
+    fn models_with_a_prompt_opening_hide_reasoning_until_the_split_closing_tag() {
+        for (model, architecture) in [
+            ("qwen4-35b-a3b", None),
+            ("custom-42", Some("qwen4exp")),
+            ("custom-42", Some("qwen35moe")),
+        ] {
+            let mut reasoning = Reasoning::new(model, architecture);
+            assert!(matches!(reasoning.phase, Phase::Hidden));
+            assert!(reasoning.push("private notes </th").unwrap().is_empty());
+            assert_eq!(reasoning.push("ink> answer").unwrap(), "answer");
+        }
+    }
+
+    #[test]
+    fn custom_models_without_a_prompt_opening_stream_text_and_hide_explicit_reasoning() {
+        for architecture in [None, Some("llama"), Some("qwen3"), Some("gemma4")] {
+            let mut reasoning = Reasoning::new("custom-42", architecture);
+            assert!(matches!(reasoning.phase, Phase::Visible));
+            assert_eq!(reasoning.push("plain answer").unwrap(), "plain answer");
+            assert_eq!(reasoning.push(" continues").unwrap(), " continues");
+            assert!(reasoning.finish().is_empty());
+
+            let mut reasoning = Reasoning::new("custom-42", architecture);
+            assert!(reasoning.push("<th").unwrap().is_empty());
+            assert!(reasoning.push("ink>private notes</th").unwrap().is_empty());
+            assert_eq!(reasoning.push("ink> answer").unwrap(), "answer");
+        }
+    }
+
+    #[test]
     fn streams_other_models_at_once_and_hides_qwen_until_the_closing_tag() {
-        let mut other = Reasoning::new("gemma");
+        let mut other = Reasoning::new("gemma", None);
         assert_eq!(other.push("plain answer").unwrap(), "plain answer");
-        let mut qwen = Reasoning::new("qwen3.5-9b");
+        let mut qwen = Reasoning::new("qwen3.5-9b", None);
         assert!(qwen.push("private notes </thi").unwrap().is_empty());
         assert_eq!(qwen.push("nk>\n public").unwrap(), "public");
         assert_eq!(qwen.push(" text").unwrap(), " text");

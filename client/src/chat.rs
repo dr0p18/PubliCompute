@@ -2,7 +2,7 @@
 
 mod session;
 mod stream;
-mod terminal;
+pub(crate) mod terminal;
 
 use std::{
     env,
@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use ureq::{
     config::Config,
@@ -26,10 +26,11 @@ use ureq::{
     Agent, Body,
 };
 
-use crate::{render, sock::{self, Socket}};
+use crate::{custom, render, sock::{self, Socket}};
 use session::{directory, Endpoint, Session, SessionDir, EXPIRED};
 use terminal::{AnswerOutput, Input, Interrupt};
 
+pub(crate) const NOT_LOGGED_IN: &str = "not logged in, run publicompute login";
 const DEFAULT_API: &str = "https://api.publicompute.com:8444";
 const MAX_MESSAGES: usize = 200;
 const MAX_REQUEST: usize = 1024 * 1024;
@@ -68,29 +69,36 @@ impl Resolver for DirectResolver {
 }
 
 fn http() -> Agent {
-    http_with_timeouts(Some(Duration::from_secs(30)), Some(Duration::from_secs(45)))
+    http_with_timeout(Some(Duration::from_secs(60)))
 }
 
 fn chat_http() -> Agent {
-    http_with_timeouts(None, None)
+    http_with_timeout(None)
 }
 
-fn http_with_timeouts(response: Option<Duration>, read: Option<Duration>) -> Agent {
+fn http_with_timeout(timeout: Option<Duration>) -> Agent {
     let config = Config::builder()
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_resolve(Some(Duration::from_secs(3)))
         .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_recv_response(response)
-        .timeout_per_read(read)
+        .timeout_global(timeout)
         .timeout_per_write(Some(Duration::from_secs(15)))
         .build();
     Agent::with_parts(config, DefaultConnector::default(), DirectResolver)
 }
 
-pub fn login() -> Result<(), String> {
-    let api = api(None)?;
+pub(crate) fn api_option(args: &[String]) -> Result<Option<&str>, String> {
+    match args {
+        [] => Ok(None),
+        [flag, url] if flag == "--api" => Ok(Some(url)),
+        _ => Err("expected --api <URL>".into()),
+    }
+}
+
+pub fn login(args: &[String]) -> Result<(), String> {
+    let api = api(api_option(args)?)?;
     let (email, key) = terminal::credentials()?;
     let reply = http()
         .post(api.url("/v1/auth/key"))
@@ -120,9 +128,10 @@ pub fn login() -> Result<(), String> {
     Ok(())
 }
 
-pub fn logout() -> Result<(), String> {
+pub fn logout(args: &[String]) -> Result<(), String> {
+    let requested = api_option(args)?.map(Endpoint::parse).transpose()?;
     let session = match SessionDir::open(&directory()?, false) {
-        Ok(dir) => dir.take().map_err(|e| format!("cannot remove session: {e}"))?,
+        Ok(dir) => dir.take(requested.as_ref()).map_err(|e| format!("cannot remove session: {e}"))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("cannot open session directory: {e}")),
     };
@@ -161,31 +170,38 @@ pub fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
             _ => return Err("chat accepts one question, quote it as a single argument".into()),
         }
     }
-    let api = api(url)?;
-    let session = SessionDir::open(&directory()?, false)
-        .and_then(|dir| dir.load())
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                "no session, run publicompute login".into()
-            } else {
-                format!("cannot read session: {e}")
+    let account = Account::open(url)?;
+    let mut models = account.models()?;
+    if models.iter().all(|model| model.room_id.is_none()) {
+        // The catalog omits blocked models, so verify membership before choosing a public model.
+        match custom::room(&account) {
+            Ok(Some(room)) if model.is_none_or(|id| id == room.model.id) => {
+                models = account.models()?;
+                if !models.iter().any(|entry| entry.room_id.as_deref() == Some(&room.id)) {
+                    return Err(MODEL_BLOCKED.into());
+                }
             }
-        })?;
-    session.check(&api)?;
-    let model = match model {
-        Some(model) => model.to_owned(),
+            Ok(_) => {}
+            Err(error) if error.is(409, "owner_required") || error.unsupported_custom() => {}
+            Err(error) => return Err(custom::error_text(&error)),
+        }
+    }
+    let preferred = model.or_else(|| models.iter().find(|entry| entry.room_id.is_some()).map(|entry| entry.id.as_str()));
+    let id = match preferred {
+        Some(id) => id.to_owned(),
         None => sock::get_status(socket)
             .ok()
-            .and_then(|s| s.contribution?.serving)
-            .filter(|model| !model.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "the agent has no serving model, {}",
-                    model_help(&http(), &api, &session)
-                )
-            })?,
+            .and_then(|s| s.contribution)
+            .filter(|contribution| contribution.room_id.is_none())
+            .and_then(|contribution| contribution.serving)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("the agent has no serving model, {}", account.model_help(&models)))?,
     };
-    let chat = Chat { api, session, model, debug };
+    let entry = models.iter().find(|entry| entry.id == id);
+    let room_id = entry.and_then(|entry| entry.room_id.clone());
+    let architecture = entry.and_then(|entry| entry.architecture.clone());
+    let model_help = account.model_help(&models);
+    let chat = Chat { account, model: id, room_id, architecture, model_help, debug };
     if let Some(question) = question {
         chat.answer(&chat_http(), &[Message::user(question.into())], None)?;
         return Ok(());
@@ -193,33 +209,151 @@ pub fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
     chat.conversation()
 }
 
-fn model_help(agent: &Agent, api: &Endpoint, session: &Session) -> String {
-    let models = (|| {
-        session.check_expiry().ok()?;
-        let mut reply = agent
-            .get(api.url("/v1/models"))
-            .header("Cookie", session.cookie())
-            .call()
-            .ok()?;
-        if !reply.status().is_success() {
-            return None;
+pub(crate) struct Account {
+    api: Endpoint,
+    session: Session,
+    http: Agent,
+}
+
+#[derive(Debug)]
+pub(crate) enum HttpError {
+    Uncertain,
+    Response { status: u16, code: String, message: String },
+}
+
+impl HttpError {
+    pub(crate) fn is(&self, status: u16, code: &str) -> bool {
+        matches!(self, Self::Response { status: actual, code: value, .. } if *actual == status && value == code)
+    }
+
+    pub(crate) fn unauthorized(&self) -> bool {
+        matches!(self, Self::Response { status: 401, .. })
+    }
+
+    pub(crate) fn unsupported_custom(&self) -> bool {
+        self.is(404, "unknown_url") || self.is(404, "")
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Uncertain => "could not get a complete response from the API".into(),
+            Self::Response { status: 401, .. } => NOT_LOGGED_IN.into(),
+            Self::Response { status, message, .. } if message.is_empty() => format!("request failed (HTTP {status})"),
+            Self::Response { status, message, .. } => format!("{message} (HTTP {status})"),
         }
-        let body: Value = reply.body_mut().read_json().ok()?;
-        let ids: Vec<_> = body["data"]
-            .as_array()?
-            .iter()
-            .filter_map(|model| model["id"].as_str())
-            .collect();
-        (!ids.is_empty()).then(|| session.redact(&ids.join(", ")))
-    })();
-    match models {
-        Some(models) => format!(
-            "use --model ID (available: {})",
-            terminal::escape_controls(&models, false)
-        ),
-        None => "use --model ID (model list unavailable from /v1/models)".into(),
     }
 }
+
+#[derive(Deserialize)]
+pub(crate) struct CatalogModel {
+    pub id: String,
+    pub room_id: Option<String>,
+    #[serde(alias = "arch")]
+    architecture: Option<String>,
+    #[serde(default)]
+    pub availability: Availability,
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct Availability {
+    pub open: Option<String>,
+}
+
+impl Account {
+    pub(crate) fn open(url: Option<&str>) -> Result<Self, String> {
+        Self::optional(url)?.ok_or_else(|| NOT_LOGGED_IN.into())
+    }
+
+    pub(crate) fn optional(url: Option<&str>) -> Result<Option<Self>, String> {
+        let api = api(url)?;
+        let session = match SessionDir::open(&directory()?, false).and_then(|dir| dir.load()) {
+            Ok(session) => session,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read session: {e}")),
+        };
+        if session.check_expiry().is_err() {
+            return Ok(None);
+        }
+        session.check(&api)?;
+        Ok(Some(Self { api, session, http: http() }))
+    }
+
+    pub(crate) fn text(&self, text: &str) -> String {
+        terminal::single_line(&self.session.redact(text)).into_owned()
+    }
+
+    pub(crate) fn request<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T, HttpError> {
+        if self.session.check_expiry().is_err() {
+            return Err(HttpError::Response { status: 401, code: String::new(), message: String::new() });
+        }
+        let url = self.api.url(path);
+        let mut reply = match body {
+            Some(body) => self.http.post(url).header("Cookie", self.session.cookie()).send_json(body),
+            None => self.http.get(url).header("Cookie", self.session.cookie()).call(),
+        }.map_err(|_| HttpError::Uncertain)?;
+        if !reply.status().is_success() {
+            return Err(self.response_error(reply));
+        }
+        reply.body_mut().read_json().map_err(|_| HttpError::Uncertain)
+    }
+
+    fn response_error(&self, mut reply: Response<Body>) -> HttpError {
+        let status = reply.status().as_u16();
+        if status == 401 {
+            return HttpError::Response { status, code: String::new(), message: String::new() };
+        }
+        let body: Value = reply.body_mut().with_config().limit(64 * 1024).read_json().unwrap_or_default();
+        let error = &body["error"];
+        let code = error["code"].as_str().or_else(|| {
+            if status == 404 { None } else { error["type"].as_str() }
+        }).unwrap_or_default();
+        let message = error["message"].as_str().unwrap_or_default();
+        HttpError::Response { status, code: self.text(code), message: self.text(message) }
+    }
+
+    pub(crate) fn models(&self) -> Result<Vec<CatalogModel>, String> {
+        #[derive(Deserialize)]
+        struct List {
+            data: Vec<CatalogModel>,
+        }
+
+        self.request::<List>("/v1/models", None).map(|list| list.data).map_err(|error| {
+            if error.unauthorized() {
+                NOT_LOGGED_IN.into()
+            } else {
+                format!("model catalog unavailable: {}", error.message())
+            }
+        })
+    }
+
+    pub(crate) fn email(&self) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Profile {
+            user: User,
+        }
+
+        #[derive(Deserialize)]
+        struct User {
+            email: String,
+        }
+
+        let profile: Profile = self.request("/v1/me", None).map_err(|error| error.message())?;
+        Ok(self.text(&profile.user.email))
+    }
+
+    fn model_help(&self, models: &[CatalogModel]) -> String {
+        let ids: Vec<_> = models.iter().map(|model| self.text(&model.id)).collect();
+        if ids.is_empty() {
+            "use --model ID (the model catalog is empty)".into()
+        } else {
+            format!("use --model ID (available: {})", ids.join(", "))
+        }
+    }
+}
+
+const ROOM_REVOKED: &str = "room_access_revoked: access to this custom room was revoked";
+const ROOM_NOT_READY: &str = "room_chain_not_ready: your custom room chain is not ready yet";
+const MODEL_BLOCKED: &str = "model_blocked: this custom room model is blocked by policy";
 
 #[derive(Clone, Serialize)]
 struct Message {
@@ -236,22 +370,25 @@ impl Message {
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room_id: Option<&'a str>,
     stream: bool,
     messages: &'a [Message],
 }
 
-fn request_body(model: &str, messages: &[Message]) -> Vec<u8> {
+fn request_body(model: &str, room_id: Option<&str>, messages: &[Message]) -> Vec<u8> {
     serde_json::to_vec(&ChatRequest {
         model,
+        room_id,
         stream: true,
         messages,
     })
     .expect("a chat request is always serializable")
 }
 
-fn trim_history(model: &str, messages: &mut Vec<Message>) -> bool {
+fn trim_history(model: &str, room_id: Option<&str>, messages: &mut Vec<Message>) -> bool {
     // The empty request gives the envelope length. Each message adds its JSON and a comma except the first.
-    let envelope = request_body(model, &[]).len();
+    let envelope = request_body(model, room_id, &[]).len();
     let sizes: Vec<_> = messages
         .iter()
         .map(|message| {
@@ -336,35 +473,36 @@ impl ChatTrace {
 }
 
 struct Chat {
-    api: Endpoint,
-    session: Session,
+    account: Account,
     model: String,
+    room_id: Option<String>,
+    architecture: Option<String>,
+    model_help: String,
     debug: bool,
 }
 
 impl Chat {
-    fn chat_error(&self, agent: &Agent, mut reply: Response<Body>) -> String {
-        match reply.status().as_u16() {
-            401 => EXPIRED.into(),
-            404 => format!("model_not_found: {}", model_help(agent, &self.api, &self.session)),
-            400 => {
-                let body: Value = reply.body_mut().read_json().unwrap_or_default();
-                match body["error"]["code"].as_str() {
-                    Some("context_length_exceeded") => "context_length_exceeded: the conversation is too long for this model".into(),
-                    Some("invalid_request") => "invalid_request: the chain could not prepare the conversation".into(),
-                    _ => "chat failed (HTTP 400)".into(),
-                }
-            }
-            429 => "too_many_chats: wait for an active chat to finish and try again".into(),
-            503 => {
-                let body: Value = reply.body_mut().read_json().unwrap_or_default();
-                match body["error"]["code"].as_str().or(body["error"]["type"].as_str()) {
-                    Some("no_chain_ready") => "no_chain_ready: no chain is ready for this model yet, try again in a few minutes".into(),
-                    Some("network_full") | Some("no_capacity") => "network_full: no free seat on this model, try again later".into(),
-                    _ => "the network is unavailable (HTTP 503), try again later".into(),
-                }
-            }
-            status => format!("chat failed (HTTP {status})"),
+    fn chat_error(&self, reply: Response<Body>) -> String {
+        let HttpError::Response { status, code, message } = self.account.response_error(reply) else {
+            unreachable!();
+        };
+        match (status, code.as_str()) {
+            (401, _) => NOT_LOGGED_IN.into(),
+            (403, "room_access_revoked") => ROOM_REVOKED.into(),
+            (403, "model_blocked") => MODEL_BLOCKED.into(),
+            (503, "room_chain_not_ready") => ROOM_NOT_READY.into(),
+            (404, _) => format!("model_not_found: {}", self.model_help),
+            (400, "model_not_chat") => "model_not_chat: this model does not support chat, choose another model".into(),
+            (400, "context_length_exceeded") => "context_length_exceeded: the conversation is too long for this model".into(),
+            (400, "invalid_request") => "invalid_request: the chain could not prepare the conversation".into(),
+            (429, _) => "too_many_chats: wait for an active chat to finish and try again".into(),
+            (503, "chain_memory_pending") => "chain_memory_pending: this model is waiting for memory measurements before a chain can form".into(),
+            (503, "no_chain_ready") => "no_chain_ready: no chain is ready for this model yet, try again in a few minutes".into(),
+            (503, "network_full" | "no_capacity") => "network_full: no free seat on this model, try again later".into(),
+            (500, "internal_error") => "internal_error: the server could not complete the chat, try again".into(),
+            (_, _) if !code.is_empty() && !message.is_empty() => format!("{code}: {message} (HTTP {status})"),
+            (_, _) if !message.is_empty() => format!("{message} (HTTP {status})"),
+            _ => format!("chat failed (HTTP {status})"),
         }
     }
 
@@ -374,11 +512,11 @@ impl Chat {
         messages: &[Message],
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<String>, String> {
-        let body = request_body(&self.model, messages);
+        let body = request_body(&self.model, self.room_id.as_deref(), messages);
         if body.len() > MAX_REQUEST {
             return Err("the question exceeds the 1 MiB chat request limit".into());
         }
-        self.session.check_expiry()?;
+        self.account.session.check_expiry()?;
         let mut trace = ChatTrace::new(self.debug);
         trace.log("send", "-");
         trace.log("wait", "-");
@@ -406,8 +544,8 @@ impl Chat {
         progress: &mpsc::Sender<Instant>,
     ) -> Result<Option<String>, String> {
         let reply = agent
-            .post(self.api.url("/v1/chat/completions"))
-            .header("Cookie", self.session.cookie())
+            .post(self.account.api.url("/v1/chat/completions"))
+            .header("Cookie", self.account.session.cookie())
             .header("Accept", "text/event-stream")
             .header("Content-Type", "application/json")
             .header("X-Client-Request-ID", &trace.client_id)
@@ -415,16 +553,16 @@ impl Chat {
             .map_err(|_| "cannot reach the API for chat")?;
         trace.server_id = reply.headers().get("X-Request-ID").and_then(|h| h.to_str().ok())
             .filter(|id| id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-            .map(str::to_owned);
+            .map(|id| self.account.text(id));
         trace.log("first_byte", reply.status().as_str());
         if !reply.status().is_success() {
             trace.log("http_error", reply.status().as_str());
-            return Err(self.chat_error(agent, reply));
+            return Err(self.chat_error(reply));
         }
         let mut stdout = AnswerOutput::open(cancel).map_err(|e| format!("cannot open chat output: {e}"))?;
         let mut answer = save_answer.then(String::new);
         let mut printed = false;
-        let completion = stream::consume(reply.into_body().into_reader(), &self.model, &self.session, |text| {
+        let completion = stream::consume(reply.into_body().into_reader(), &self.model, self.architecture.as_deref(), &self.account.session, |text| {
             stdout.write(text)?;
             printed = true;
             if let Some(saved) = &mut answer {
@@ -465,8 +603,9 @@ impl Chat {
         let mut stdin = stdin.lock();
         let mut history = Vec::new();
         let mut first_prompt = true;
+        let safe_model = self.account.text(&self.model);
         loop {
-            let model = first_prompt.then_some(self.model.as_str());
+            let model = first_prompt.then_some(safe_model.as_str());
             let input = prompt(&mut tty, &mut stdin, &interrupt, model).map_err(|e| format!("cannot read question: {e}"))?;
             first_prompt = false;
             let question = match input {
@@ -477,13 +616,13 @@ impl Chat {
                 Input::Interrupted => continue,
             };
             let user = Message::user(question);
-            if request_body(&self.model, std::slice::from_ref(&user)).len() > MAX_REQUEST {
+            if request_body(&self.model, self.room_id.as_deref(), std::slice::from_ref(&user)).len() > MAX_REQUEST {
                 eprintln!("! the question exceeds the 1 MiB chat request limit");
                 continue;
             }
             let mut candidate = history.clone();
             candidate.push(user);
-            let trimmed = trim_history(&self.model, &mut candidate);
+            let trimmed = trim_history(&self.model, self.room_id.as_deref(), &mut candidate);
             let notice = match self.interruptible_answer(&candidate, &interrupt) {
                 Some(Ok(Some(content))) if content.trim().is_empty() => continue,
                 Some(Ok(Some(content))) => {
@@ -491,7 +630,7 @@ impl Chat {
                         role: "assistant",
                         content,
                     });
-                    let trimmed_after_answer = trim_history(&self.model, &mut candidate);
+                    let trimmed_after_answer = trim_history(&self.model, self.room_id.as_deref(), &mut candidate);
                     if !candidate.is_empty() {
                         history = candidate;
                         if trimmed || trimmed_after_answer {
@@ -502,7 +641,7 @@ impl Chat {
                     "chat history limit reached, the last turn was too large to keep".into()
                 }
                 Some(Err(error)) if matches!(error.as_str(),
-                    EXPIRED | FIRST_DELTA_TIMEOUT | NEXT_DELTA_TIMEOUT |
+                    NOT_LOGGED_IN | EXPIRED | ROOM_REVOKED | FIRST_DELTA_TIMEOUT | NEXT_DELTA_TIMEOUT |
                     stream::UNFINISHED_REASONING | stream::REASONING_TOKEN_LIMIT) => return Err(error),
                 Some(Err(error)) => format!("! {error}"),
                 Some(Ok(None)) => "chat history limit reached, the last turn was too large to keep".into(),
@@ -581,7 +720,14 @@ mod tests {
             let mut headers = ureq::http::HeaderMap::new();
             headers.append("Set-Cookie", "pc_session=fixture_token; Max-Age=60".parse().unwrap());
             let session = Session::from_headers(&headers, &api).unwrap();
-            let chat = Chat { api, session, model: "qwen3.6".into(), debug: false };
+            let chat = Chat {
+                account: Account { api, session, http: http() },
+                model: "qwen3.6".into(),
+                room_id: None,
+                architecture: None,
+                model_help: String::new(),
+                debug: false,
+            };
             let server = thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -624,9 +770,9 @@ mod tests {
             history.push(Message::user(n.to_string()));
             history.push(assistant("reply"));
         }
-        assert!(!trim_history(MODEL, &mut history));
+        assert!(!trim_history(MODEL, None, &mut history));
         history.push(Message::user("latest".into()));
-        assert!(trim_history(MODEL, &mut history));
+        assert!(trim_history(MODEL, None, &mut history));
         assert_eq!(history.len(), 199);
         assert_eq!(history[0].content, "1");
         assert_eq!(history.last().unwrap().content, "latest");
@@ -639,17 +785,17 @@ mod tests {
             assistant(&"\"".repeat(MAX_REQUEST / 2)),
             Message::user("latest".into()),
         ];
-        assert!(trim_history(MODEL, &mut history));
+        assert!(trim_history(MODEL, None, &mut history));
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "latest");
 
-        let overhead = request_body(MODEL, &[Message::user(String::new()), assistant("")]).len();
+        let overhead = request_body(MODEL, None, &[Message::user(String::new()), assistant("")]).len();
         let mut boundary = vec![Message::user("a".repeat(MAX_REQUEST - overhead)), assistant("")];
-        assert_eq!(request_body(MODEL, &boundary).len(), MAX_REQUEST);
-        assert!(!trim_history(MODEL, &mut boundary));
-        assert!(trim_history("longer-model-id", &mut boundary.clone()));
+        assert_eq!(request_body(MODEL, None, &boundary).len(), MAX_REQUEST);
+        assert!(!trim_history(MODEL, None, &mut boundary));
+        assert!(trim_history("longer-model-id", None, &mut boundary.clone()));
         boundary[0].content.push('b');
-        assert!(trim_history(MODEL, &mut boundary));
+        assert!(trim_history(MODEL, None, &mut boundary));
         assert!(boundary.is_empty());
     }
 }
