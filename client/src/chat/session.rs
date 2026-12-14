@@ -21,7 +21,7 @@ pub(super) const EXPIRED: &str = "session expired, run publicompute login";
 const FILE: &str = "session";
 const MAX_FILE: u64 = 8192;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Endpoint(String);
 
 impl Endpoint {
@@ -74,7 +74,7 @@ impl Endpoint {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Session {
     token: String,
     api: String,

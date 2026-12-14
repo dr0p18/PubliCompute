@@ -11,14 +11,14 @@ const MAX_EVENT: usize = 1024 * 1024;
 pub(super) const UNFINISHED_REASONING: &str = "the stream ended during reasoning";
 pub(super) const REASONING_TOKEN_LIMIT: &str = "the token limit was reached during reasoning";
 
-struct Sse<R> {
+pub(crate) struct Sse<R> {
     reader: R,
     skip_lf: bool,
     first_line: bool,
 }
 
 impl<R: BufRead> Sse<R> {
-    fn new(reader: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
         Self {
             reader,
             skip_lf: false,
@@ -51,7 +51,14 @@ impl<R: BufRead> Sse<R> {
         }
     }
 
-    fn next(&mut self) -> io::Result<Option<(String, String)>> {
+    pub(crate) fn next(&mut self) -> io::Result<Option<(String, String)>> {
+        self.next_with_comments(|_| Ok(()))
+    }
+
+    pub(crate) fn next_with_comments(
+        &mut self,
+        mut comment: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<Option<(String, String)>> {
         let (mut name, mut data, mut line) = (String::new(), String::new(), Vec::new());
         while self.read_line(&mut line)? {
             let mut text = std::str::from_utf8(&line).map_err(io::Error::other)?;
@@ -68,6 +75,7 @@ impl<R: BufRead> Sse<R> {
             let (field, value) = text.split_once(':').unwrap_or((text, ""));
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
+                "" => comment(value)?,
                 "event" => {
                     name.clear();
                     name.push_str(value);
@@ -223,7 +231,7 @@ pub(super) fn consume(
             progress(Progress::Delta(now));
             first.get_or_insert(now);
             last = Some(now);
-            let visible = reasoning.push(text)?;
+            let visible = reasoning.push(text);
             if !visible.is_empty() {
                 thinking.update(false);
             }
@@ -256,10 +264,10 @@ fn output_error(e: io::Error) -> String {
 const OPEN: &str = "<think>";
 const CLOSE: &str = "</think>";
 
-fn partial_suffix(text: &str, pattern: &str) -> usize {
-    (1..=(pattern.len() - 1).min(text.len()))
+pub(crate) fn partial_suffix(text: &str, pattern: &str) -> usize {
+    (1..=pattern.len().saturating_sub(1).min(text.len()))
         .rev()
-        .find(|&n| text.ends_with(&pattern[..n]))
+        .find(|&n| pattern.is_char_boundary(n) && text.ends_with(&pattern[..n]))
         .unwrap_or(0)
 }
 
@@ -268,34 +276,64 @@ enum Phase {
     Visible,
 }
 
-struct Reasoning {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Segment {
+    Reasoning(String),
+    Text(String),
+}
+
+pub(crate) struct ReasoningSplitter {
     phase: Phase,
+    trim_after_reasoning: bool,
     trim_start: bool,
+    initial_open: bool,
     pending: String,
 }
 
-impl Reasoning {
-    fn new(model: &str, architecture: Option<&str>) -> Self {
-        // For custom models, only these stage formatters open the reasoning block in the prompt.
+impl ReasoningSplitter {
+    pub(crate) fn new(model: &str, architecture: Option<&str>) -> Self {
+        // Only these stage formatters open the reasoning block in the prompt.
         let implicit = model.starts_with("qwen3") || model.starts_with("qwen4")
             || (model.starts_with("custom-")
                 && architecture.is_some_and(|arch| matches!(arch, "qwen4exp" | "qwen35moe")));
         Self {
             phase: if implicit { Phase::Hidden } else { Phase::Visible },
+            trim_after_reasoning: false,
             trim_start: false,
+            initial_open: implicit,
             pending: String::new(),
         }
     }
 
-    fn hidden(&self) -> bool {
+    pub(crate) fn strip_explicit(text: &str) -> String {
+        let mut splitter = Self::new("", None);
+        splitter.push(text).into_iter().chain(splitter.finish()).filter_map(|segment| match segment {
+            Segment::Text(text) => Some(text),
+            Segment::Reasoning(_) => None,
+        }).collect()
+    }
+
+    pub(crate) fn hidden(&self) -> bool {
         matches!(self.phase, Phase::Hidden)
     }
 
-    fn push(&mut self, text: &str) -> Result<String, String> {
+    fn segment(&self, text: String) -> Segment {
+        if self.hidden() { Segment::Reasoning(text) } else { Segment::Text(text) }
+    }
+
+    pub(crate) fn push(&mut self, text: &str) -> Vec<Segment> {
         let mut input = std::mem::take(&mut self.pending);
         input.push_str(text);
         let mut text = input.as_str();
-        let mut visible = String::new();
+        if self.initial_open {
+            if text.len() < OPEN.len() && OPEN.starts_with(text) {
+                self.pending = input;
+                return Vec::new();
+            }
+            self.initial_open = false;
+            text = text.strip_prefix(OPEN).unwrap_or(text);
+        }
+        let mut segments = Vec::new();
         loop {
             if self.trim_start {
                 text = text.trim_start();
@@ -304,34 +342,60 @@ impl Reasoning {
                 }
                 self.trim_start = false;
             }
-            let in_answer = matches!(self.phase, Phase::Visible);
-            let tag = if in_answer { OPEN } else { CLOSE };
+            let hidden = self.hidden();
+            let tag = if hidden { CLOSE } else { OPEN };
             if let Some((before, after)) = text.split_once(tag) {
-                if in_answer {
-                    visible.push_str(before);
+                if hidden || !before.is_empty() {
+                    segments.push(self.segment(before.to_owned()));
                 }
-                self.trim_start = !in_answer;
-                self.phase = if in_answer { Phase::Hidden } else { Phase::Visible };
+                self.trim_start = hidden && self.trim_after_reasoning;
+                self.phase = if hidden { Phase::Visible } else { Phase::Hidden };
                 text = after;
                 continue;
             }
-            // Keep only the suffix that could be the start of a tag split across chunks.
             let partial = partial_suffix(text, tag);
             let (before, suffix) = text.split_at(text.len() - partial);
             self.pending.push_str(suffix);
-            match self.phase {
-                Phase::Visible => visible.push_str(before),
-                Phase::Hidden => {}
+            if !before.is_empty() {
+                segments.push(self.segment(before.to_owned()));
             }
             break;
         }
-        Ok(visible)
+        segments
+    }
+
+    pub(crate) fn finish(mut self) -> Option<Segment> {
+        let pending = std::mem::take(&mut self.pending);
+        (!pending.is_empty()).then(|| self.segment(pending))
+    }
+}
+
+// Keep the terminal's whitespace and progress behavior while sharing tag parsing.
+struct Reasoning(ReasoningSplitter);
+
+impl Reasoning {
+    fn new(model: &str, architecture: Option<&str>) -> Self {
+        let mut splitter = ReasoningSplitter::new(model, architecture);
+        splitter.trim_after_reasoning = true;
+        splitter.initial_open = false;
+        Self(splitter)
+    }
+
+    fn hidden(&self) -> bool {
+        self.0.hidden()
+    }
+
+    fn push(&mut self, text: &str) -> String {
+        self.0.push(text).into_iter().filter_map(|segment| match segment {
+            Segment::Text(text) => Some(text),
+            Segment::Reasoning(_) => None,
+        }).collect()
     }
 
     fn finish(self) -> String {
-        match self.phase {
-            Phase::Hidden => String::new(),
-            Phase::Visible => self.pending,
+        match self.0.finish() {
+            Some(Segment::Text(text)) => text,
+            _ => String::new(),
         }
     }
 }
@@ -455,7 +519,7 @@ mod tests {
         let mut reasoning = Reasoning::new(model, None);
         let mut answer = String::new();
         for part in parts {
-            answer.push_str(&reasoning.push(part).unwrap());
+            answer.push_str(&reasoning.push(part));
         }
         answer.push_str(&reasoning.finish());
         answer
@@ -485,9 +549,9 @@ mod tests {
             ("custom-42", Some("qwen35moe")),
         ] {
             let mut reasoning = Reasoning::new(model, architecture);
-            assert!(matches!(reasoning.phase, Phase::Hidden));
-            assert!(reasoning.push("private notes </th").unwrap().is_empty());
-            assert_eq!(reasoning.push("ink> answer").unwrap(), "answer");
+            assert!(matches!(reasoning.0.phase, Phase::Hidden));
+            assert!(reasoning.push("private notes </th").is_empty());
+            assert_eq!(reasoning.push("ink> answer"), "answer");
         }
     }
 
@@ -495,26 +559,26 @@ mod tests {
     fn custom_models_without_a_prompt_opening_stream_text_and_hide_explicit_reasoning() {
         for architecture in [None, Some("llama"), Some("qwen3"), Some("gemma4")] {
             let mut reasoning = Reasoning::new("custom-42", architecture);
-            assert!(matches!(reasoning.phase, Phase::Visible));
-            assert_eq!(reasoning.push("plain answer").unwrap(), "plain answer");
-            assert_eq!(reasoning.push(" continues").unwrap(), " continues");
+            assert!(matches!(reasoning.0.phase, Phase::Visible));
+            assert_eq!(reasoning.push("plain answer"), "plain answer");
+            assert_eq!(reasoning.push(" continues"), " continues");
             assert!(reasoning.finish().is_empty());
 
             let mut reasoning = Reasoning::new("custom-42", architecture);
-            assert!(reasoning.push("<th").unwrap().is_empty());
-            assert!(reasoning.push("ink>private notes</th").unwrap().is_empty());
-            assert_eq!(reasoning.push("ink> answer").unwrap(), "answer");
+            assert!(reasoning.push("<th").is_empty());
+            assert!(reasoning.push("ink>private notes</th").is_empty());
+            assert_eq!(reasoning.push("ink> answer"), "answer");
         }
     }
 
     #[test]
     fn streams_other_models_at_once_and_hides_qwen_until_the_closing_tag() {
         let mut other = Reasoning::new("gemma", None);
-        assert_eq!(other.push("plain answer").unwrap(), "plain answer");
+        assert_eq!(other.push("plain answer"), "plain answer");
         let mut qwen = Reasoning::new("qwen3.5-9b", None);
-        assert!(qwen.push("private notes </thi").unwrap().is_empty());
-        assert_eq!(qwen.push("nk>\n public").unwrap(), "public");
-        assert_eq!(qwen.push(" text").unwrap(), " text");
+        assert!(qwen.push("private notes </thi").is_empty());
+        assert_eq!(qwen.push("nk>\n public"), "public");
+        assert_eq!(qwen.push(" text"), " text");
         assert!(qwen.finish().is_empty());
     }
 }

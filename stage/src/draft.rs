@@ -6,12 +6,50 @@
 //! their replacement tokens.
 
 pub const N_MAX: usize = 4;
+pub const HYBRID_LOOKUP_MIN_MATCH: usize = 8;
+pub const HYBRID_LOOKUP_MAX_DRAFT: usize = 8;
 pub const SOGLIA_MEDIA: f64 = 0.15;
 pub const PASSI_PAUSA: u32 = 16;
 const PESO: f64 = 0.3;
 /// The initial average lets drafting survive a few misses before pausing.
 const MEDIA_INIZIALE: f64 = 1.0;
 const MEDIA_DOPO_PAUSA: f64 = 0.5;
+
+/// Reserve enough recurrent snapshots and slot positions for a lookup burst
+/// even when the tail proposes fewer tokens. Zero disables rollback.
+pub fn effective_rewind_cap(max_draft_tokens: u32) -> u32 {
+    if max_draft_tokens == 0 { 0 } else { max_draft_tokens.max(HYBRID_LOOKUP_MAX_DRAFT as u32) }
+}
+
+/// Use the most recent earlier occurrence of the suffix. The two slices share
+/// one index space so long prompts need no copy at each generation step.
+pub fn hybrid_prompt_lookup(prompt: &[i32], generated: &[i32], k: usize, min_match: usize) -> Vec<i32> {
+    let len = prompt.len() + generated.len();
+    if k == 0 || min_match == 0 || len <= min_match {
+        return Vec::new();
+    }
+
+    let token_at = |i: usize| {
+        if i < prompt.len() { prompt[i] } else { generated[i - prompt.len()] }
+    };
+    let suffix = len - min_match;
+    let first = token_at(suffix);
+    // Search each slice directly for the first token. Only matching anchors
+    // need the index translation for the rest of the comparison.
+    let earlier_in_prompt = &prompt[..suffix.min(prompt.len())];
+    let earlier_in_generated = &generated[..suffix.saturating_sub(prompt.len())];
+    for (mut earlier, base) in [(earlier_in_generated, prompt.len()), (earlier_in_prompt, 0)] {
+        while let Some(anchor) = earlier.iter().rposition(|&token| token == first) {
+            let i = base + anchor;
+            if (1..min_match).all(|offset| token_at(i + offset) == token_at(suffix + offset)) {
+                let start = i + min_match;
+                return (start..start + k.min(len - start)).map(token_at).collect();
+            }
+            earlier = &earlier[..anchor];
+        }
+    }
+    Vec::new()
+}
 
 /// Match the longest available suffix against earlier tokens, preferring
 /// the most recent occurrence at the same length. Return up to k tokens
@@ -86,11 +124,6 @@ impl DraftState {
     pub fn in_pausa(&self) -> bool {
         self.pausa > 0
     }
-
-    /// Read the depth for the next tail proposal without advancing the pause.
-    pub fn k_corrente(&self) -> usize {
-        self.k_cor
-    }
 }
 
 /// Share a budget of extra rows by draft depth, visiting conversations in
@@ -111,6 +144,29 @@ pub fn distribute_rows(voluti: &[usize], mut extra: usize) -> Vec<usize> {
         }
     }
     dati
+}
+
+/// Draft depth for a group, from the number of conversations sharing its
+/// step. Deeper drafts pay off when few conversations wait on each batch.
+pub fn mtp_group_depth(active_in_group: usize, max_draft_tokens: usize) -> usize {
+    match active_in_group {
+        0 => 0,
+        1 => 3.min(max_draft_tokens),
+        2 => 2.min(max_draft_tokens),
+        _ => 1.min(max_draft_tokens),
+    }
+}
+
+/// Draft rows for each conversation of a group, given how many tokens each one
+/// can propose. With several conversations all get the same number: the engine
+/// splits a batch of sequences of unequal length into more than one pass.
+pub fn uniform_group_quotes(available: &[usize], target: usize, extra_budget: usize) -> Vec<usize> {
+    let n = available.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let shortest = available.iter().copied().min().unwrap_or(0);
+    vec![target.min(extra_budget / n).min(shortest); n]
 }
 
 /// Count valid rows in one conversation's step. Row zero always counts.
@@ -153,7 +209,7 @@ pub enum DraftSource {
     /// Look up a continuation in the head's token history.
     #[default]
     Ngram,
-    /// Use the continuation returned by the tail.
+    /// Use the continuation returned by the tail, with exact lookup at the head.
     Mtp,
 }
 
@@ -211,6 +267,9 @@ pub struct ContatoriBozza {
     pub proposte: u64,
     pub token_proposti: u64,
     pub token_accettati: u64,
+    pub lookup_proposals: u64,
+    pub lookup_proposed_tokens: u64,
+    pub lookup_accepted_tokens: u64,
     /// Rows computed despite rejection of their draft prefix.
     pub righe_buttate: u64,
     pub passi_senza_bozza: u64,
@@ -226,6 +285,11 @@ impl ContatoriBozza {
     pub fn proposta(&mut self, k: usize) {
         self.proposte += 1;
         self.token_proposti += k as u64;
+    }
+
+    pub fn lookup_proposal(&mut self, k: usize) {
+        self.lookup_proposals += 1;
+        self.lookup_proposed_tokens += k as u64;
     }
 
     pub fn esito(&mut self, proposti: usize, righe_tornate: usize) {
@@ -267,6 +331,9 @@ impl ContatoriBozza {
             "proposals": self.proposte,
             "proposed_tokens": self.token_proposti,
             "accepted_tokens": self.token_accettati,
+            "lookup_proposals": self.lookup_proposals,
+            "lookup_proposed_tokens": self.lookup_proposed_tokens,
+            "lookup_accepted_tokens": self.lookup_accepted_tokens,
             "discarded_rows": self.righe_buttate,
             "steps_without_drafts": self.passi_senza_bozza,
             "steps": self.passi,
@@ -280,8 +347,10 @@ impl ContatoriBozza {
 #[derive(Debug, Clone)]
 pub struct BozzaConv {
     pub state: DraftState,
+    pub lookup_state: DraftState,
     /// Zero means the in-flight step contains only its mandatory row.
     pub in_volo: usize,
+    pub lookup_in_flight: bool,
     /// The next row position expected by the engine. A lower position means
     /// the caller must rewind the speculative suffix.
     pub calcolata: u32,
@@ -296,7 +365,17 @@ pub struct BozzaConv {
 
 impl BozzaConv {
     pub fn new(k_max: usize) -> Self {
-        BozzaConv { state: DraftState::new(k_max), in_volo: 0, calcolata: 0, cont: ContatoriBozza::default(), oracolo: None, mtp: None }
+        BozzaConv { state: DraftState::new(k_max), lookup_state: DraftState::new(HYBRID_LOOKUP_MAX_DRAFT), in_volo: 0, lookup_in_flight: false, calcolata: 0, cont: ContatoriBozza::default(), oracolo: None, mtp: None }
+    }
+
+    pub fn update_acceptance(&mut self, proposed: usize, accepted: usize, total: &mut ContatoriBozza) {
+        if std::mem::take(&mut self.lookup_in_flight) {
+            self.lookup_state.esito(proposed, accepted);
+            self.cont.lookup_accepted_tokens += accepted as u64;
+            total.lookup_accepted_tokens += accepted as u64;
+        } else {
+            self.state.esito(proposed, accepted);
+        }
     }
 }
 
@@ -311,6 +390,9 @@ impl ContatoriBozza {
         self.proposte += a.proposte;
         self.token_proposti += a.token_proposti;
         self.token_accettati += a.token_accettati;
+        self.lookup_proposals += a.lookup_proposals;
+        self.lookup_proposed_tokens += a.lookup_proposed_tokens;
+        self.lookup_accepted_tokens += a.lookup_accepted_tokens;
         self.righe_buttate += a.righe_buttate;
         self.passi_senza_bozza += a.passi_senza_bozza;
         self.passi += a.passi;
@@ -325,6 +407,113 @@ impl ContatoriBozza {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn hybrid_lookup_finds_latest_match_in_a_long_history() {
+        let suffix: Vec<i32> = (0..8).collect();
+        let mut prompt = suffix.clone();
+        prompt.extend(10..18);
+        prompt.extend_from_slice(&suffix);
+        prompt.extend(20..28);
+        prompt.resize(100_000, -1);
+        // The last match starts near the beginning, so this scans almost the full prompt.
+        let mut times = [std::time::Duration::ZERO; 3];
+        for elapsed in &mut times {
+            let start = std::time::Instant::now();
+            let found = hybrid_prompt_lookup(&prompt, &suffix, 8, 8);
+            *elapsed = start.elapsed();
+            assert_eq!(found, (20..28).collect::<Vec<_>>());
+        }
+        times.sort_unstable();
+        let elapsed = times[1];
+        println!("lookup across 100,000 prompt tokens: {:.6} ms (median)", elapsed.as_secs_f64() * 1000.0);
+        assert!(elapsed < std::time::Duration::from_millis(2), "{elapsed:?}");
+    }
+
+    #[test]
+    fn hybrid_lookup_matches_across_the_slice_boundary_and_handles_limits() {
+        let prompt = [0, 1, 2, 3];
+        let generated = [4, 5, 6, 7, 42, 43, 0, 1, 2, 3, 4, 5, 6, 7];
+        assert_eq!(hybrid_prompt_lookup(&prompt, &generated, 2, 8), [42, 43]);
+        let prompt = [0, 1, 2, 3, 4, 5, 6, 7, 42, 43, 0, 1];
+        assert_eq!(hybrid_prompt_lookup(&prompt, &[2, 3, 4, 5, 6, 7], 2, 8), [42, 43]);
+        assert!(hybrid_prompt_lookup(&prompt, &[2, 3, 4, 5, 6, 99], 2, 8).is_empty());
+        assert!(hybrid_prompt_lookup(&prompt, &generated, 0, 8).is_empty());
+        assert!(hybrid_prompt_lookup(&prompt, &generated, 8, 0).is_empty());
+        assert!(hybrid_prompt_lookup(&[], &[1; 8], 8, 8).is_empty());
+        assert_eq!(hybrid_prompt_lookup(&[1; 8], &[1], usize::MAX, 8), [1]);
+    }
+
+    #[test]
+    fn lookup_and_mtp_back_off_independently() {
+        let mut conv = BozzaConv::new(2);
+        let mut total = ContatoriBozza::default();
+        for _ in 0..6 {
+            conv.lookup_in_flight = true;
+            conv.update_acceptance(8, 0, &mut total);
+        }
+        assert_eq!(conv.lookup_state.k_da_proporre(), 0);
+        assert_eq!(conv.state.k_da_proporre(), 2);
+
+        let mut conv = BozzaConv::new(2);
+        for _ in 0..6 {
+            conv.update_acceptance(2, 0, &mut total);
+        }
+        assert_eq!(conv.state.k_da_proporre(), 0);
+        assert_eq!(conv.lookup_state.k_da_proporre(), 8);
+        conv.lookup_in_flight = true;
+        conv.update_acceptance(8, 6, &mut total);
+        assert_eq!(conv.cont.lookup_accepted_tokens, 6);
+        assert_eq!(total.lookup_accepted_tokens, 6);
+    }
+
+    #[test]
+    fn rewind_capacity_covers_lookup_bursts_without_increasing_mtp_depth() {
+        assert_eq!(effective_rewind_cap(0), 0);
+        for k in 1..=4 {
+            assert_eq!(effective_rewind_cap(k), 8);
+        }
+        assert_eq!(effective_rewind_cap(12), 12);
+    }
+
+    #[test]
+    fn lookup_improves_copied_code_and_preserves_nonrepeating_prose() {
+        // Lexical token IDs for assignments with a distinct identifier and
+        // literal on each line. MTP gets a perfect two-token proposal.
+        let code: Vec<i32> = (0..50).flat_map(|i| [1, 10 + i, 2, 80 + i, 3]).collect();
+        let prose: Vec<i32> = (150..400).collect();
+        let simulate = |prompt: &[i32], goal: &[i32], hybrid: bool| {
+            let mut end = 1;
+            let (mut steps, mut lookups) = (0, 0);
+            while end < goal.len() {
+                let room = goal.len() - end - 1;
+                let k = room.min(HYBRID_LOOKUP_MAX_DRAFT);
+                let lookup = if hybrid { hybrid_prompt_lookup(prompt, &goal[..end], k, HYBRID_LOOKUP_MIN_MATCH) } else { Vec::new() };
+                let proposals = if lookup.is_empty() {
+                    &goal[end..end + room.min(2)]
+                } else {
+                    lookups += 1;
+                    &lookup
+                };
+                let mut inputs = vec![goal[end - 1]];
+                inputs.extend_from_slice(proposals);
+                end += accepted_rows(&goal[end..end + inputs.len()], &inputs, |_| false);
+                steps += 1;
+            }
+            (steps, lookups)
+        };
+        for (name, goal, min_gain) in [("copied code", &code, 0.30), ("unrepeated prose", &prose, -0.02)] {
+            let (mtp, _) = simulate(&code, goal, false);
+            let (hybrid, lookups) = simulate(&code, goal, true);
+            let gain = mtp as f64 / hybrid as f64 - 1.0;
+            println!("{name}: {:.6} vs {:.6} tokens per step ({:+.2}%), {lookups} lookup steps",
+                (goal.len() - 1) as f64 / mtp as f64, (goal.len() - 1) as f64 / hybrid as f64, gain * 100.0);
+            assert!(gain >= min_gain);
+            if name == "unrepeated prose" {
+                assert_eq!((hybrid, lookups), (mtp, 0));
+            }
+        }
+    }
 
     #[test]
     fn parses_draft_source() {
@@ -370,6 +559,36 @@ mod test {
         assert_eq!(distribute_rows(&[0, 2, 0], 5), vec![0, 2, 0]);
         assert!(distribute_rows(&[], 5).is_empty());
         assert_eq!(distribute_rows(&[1, 1, 1, 1], 3), vec![1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn group_depth_shrinks_with_load() {
+        for (active, depth) in [(0, 0), (1, 3), (2, 2), (3, 1), (4, 1), (64, 1)] {
+            assert_eq!(mtp_group_depth(active, 4), depth, "{active}");
+            assert_eq!(mtp_group_depth(active, 3), depth, "{active}");
+        }
+        assert_eq!(mtp_group_depth(1, 2), 2);
+        assert_eq!(mtp_group_depth(1, 1), 1);
+        assert_eq!(mtp_group_depth(2, 1), 1);
+        for active in 0..5 {
+            assert_eq!(mtp_group_depth(active, 0), 0);
+        }
+    }
+
+    #[test]
+    fn group_quotes_are_uniform() {
+        assert!(uniform_group_quotes(&[], 3, 10).is_empty());
+        assert_eq!(uniform_group_quotes(&[3], 3, 10), vec![3]);
+        assert_eq!(uniform_group_quotes(&[2], 3, 10), vec![2]);
+        assert_eq!(uniform_group_quotes(&[3], 1, 10), vec![1]);
+        assert_eq!(uniform_group_quotes(&[3], 3, 2), vec![2]);
+        assert_eq!(uniform_group_quotes(&[3], 3, 0), vec![0]);
+        assert_eq!(uniform_group_quotes(&[3, 3], 2, 10), vec![2, 2]);
+        assert_eq!(uniform_group_quotes(&[3, 1], 2, 10), vec![1, 1], "the shortest proposal sets the depth");
+        assert_eq!(uniform_group_quotes(&[3, 0, 3], 2, 10), vec![0, 0, 0]);
+        // Three spare rows cannot give four conversations one each.
+        assert_eq!(uniform_group_quotes(&[1, 1, 1, 1], 1, 3), vec![0; 4]);
+        assert_eq!(uniform_group_quotes(&[4, 4, 4], 4, 7), vec![2; 3]);
     }
 
     #[test]

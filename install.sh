@@ -78,7 +78,7 @@ if [ -n "$link_code" ]; then
     unset link_code
 fi
 
-default_version=0.3.0
+default_version=0.4.0
 version=${PUBLICOMPUTE_VERSION:-$default_version}
 case "$version" in
     ''|*[!A-Za-z0-9._-]*) fail 'Invalid package version.' ;;
@@ -124,7 +124,7 @@ esac
 
 # Keep the privileged phase inline so piped installation works without a script file.
 as_root sh -s -- "$started" "$downloader" "$version" "$base_url" \
-    "$package" "${PUBLICOMPUTE_PACKAGE_SHA256:-}" "${PUBLICOMPUTE_COORDINATOR:-api.publicompute.com:7443}" \
+    "$package" "${PUBLICOMPUTE_PACKAGE_SHA256:-}" "${PUBLICOMPUTE_COORDINATOR:-}" \
     "${PUBLICOMPUTE_SERVER_NAME:-}" "$ca" "${PUBLICOMPUTE_SPEED_URL:-}" "$skip_gpu" "$model_choice" \
     "$link_file" "$relink" "${SUDO_USER:-$(id -un)}" "$http_fixture" "$allow_downgrade" "$region" \
     "$MIN_DRIVER" "$MIN_DRIVER_BLACKWELL" "$cpuinfo" <<'ROOT' &
@@ -332,6 +332,33 @@ if [ -d "$prefix" ] && [ "$allow_downgrade" = 0 ]; then
         first=$(printf '%s\n' "$installed_version" "$version" | LC_ALL=C sort -V | head -n 1)
         [ "$first" = "$installed_version" ] ||
             fail "Downgrade from $installed_version to $version requires --allow-downgrade."
+    fi
+fi
+
+config_value() {
+    sed -n "s/^$1=//p" "$conf/agent.conf" | head -n 1
+}
+
+trusted_config() {
+    [ -f "$conf/agent.conf" ] && [ ! -L "$conf/agent.conf" ] &&
+        [ "$(stat -c %u "$conf/agent.conf")" = 0 ] || return 1
+    mode=$(stat -c %a "$conf/agent.conf")
+    [ "$((0$mode & 022))" -eq 0 ]
+}
+
+# Rerunning the installer must not change what the member chose: without an explicit coordinator,
+# keep the one in the existing configuration.
+default_coordinator=api.publicompute.com:7443
+keep_config=0
+if [ -z "$coordinator" ]; then
+    coordinator=$default_coordinator
+    if trusted_config; then
+        old_coordinator=$(config_value COORDINATOR)
+        if [ -n "$old_coordinator" ]; then
+            coordinator=$old_coordinator
+            keep_config=1
+            [ -n "$server_name" ] || server_name=$(config_value SERVER_NAME)
+        fi
     fi
 fi
 
@@ -546,19 +573,12 @@ fi
 as_agent() { runuser -u "$account" -- "$@"; }
 as_agent mkdir -p "$state/models"
 
-config_value() {
-    sed -n "s/^$1=//p" "$conf/agent.conf" | head -n 1
-}
-
-trusted_config() {
-    [ -f "$conf/agent.conf" ] && [ ! -L "$conf/agent.conf" ] &&
-        [ "$(stat -c %u "$conf/agent.conf")" = 0 ] || return 1
-    mode=$(stat -c %a "$conf/agent.conf")
-    [ "$((0$mode & 022))" -eq 0 ]
-}
-
 if [ -n "$ca" ]; then
     install -m 0644 -- "$ca" "$scratch/ca.pem"
+elif [ "$keep_config" = 1 ] && [ "$coordinator" != "$default_coordinator" ] &&
+    [ -f "$conf/ca.pem" ] && [ ! -L "$conf/ca.pem" ] && [ "$(stat -c %u "$conf/ca.pem")" = 0 ]; then
+    # A private coordinator has no published CA to download, so reuse the one already installed.
+    install -m 0644 -- "$conf/ca.pem" "$scratch/ca.pem"
 else
     begin=$(date +%s)
     fetch https://publicompute.com/coordinator-ca.pem "$scratch/ca.pem" ||
@@ -615,8 +635,13 @@ if [ "$relink" = 1 ] || [ ! -s "$conf/owner-token" ]; then
     new_token=1
 fi
 
+# An existing preference is the member's choice: keep it unless PUBLICOMPUTE_MODEL says otherwise.
+keep_preference=0
+if [ -z "$model_choice" ] && [ -f "$state/contributo.json" ] && [ ! -L "$state/contributo.json" ]; then
+    keep_preference=1
+fi
 # stdin carries the privileged script, even when the user has a terminal.
-if [ -z "$model_choice" ] && [ -t 3 ] 2>/dev/null 3< /dev/tty; then
+if [ "$keep_preference" = 0 ] && [ -z "$model_choice" ] && [ -t 3 ] 2>/dev/null 3< /dev/tty; then
     while :; do
         printf '%s\n' 'Choose how to use this GPU:' \
             '  1. Qwen4-35B-A3B Q4_K + MTP (about 32 GiB)' \
@@ -688,8 +713,10 @@ backup_file "$state/key.pem" "$previous/key.pem"
 backup_preference contributo.json "$previous/contributo.json"
 backup_preference active-model.json "$previous/active-model.json"
 : > "$previous/preference-saved"
-as_agent "$prefix/bin/publicompute-agent" --data-dir "$state" install-preference "$model_choice" ||
-    fail 'Cannot save the contribution preference.'
+if [ "$keep_preference" = 0 ]; then
+    as_agent "$prefix/bin/publicompute-agent" --data-dir "$state" install-preference "$model_choice" ||
+        fail 'Cannot save the contribution preference.'
+fi
 install -m 0644 "$scratch/ca.pem" "$conf/ca.pem"
 install -m 0644 "$scratch/agent.conf" "$conf/agent.conf"
 if [ "$new_token" = 1 ]; then

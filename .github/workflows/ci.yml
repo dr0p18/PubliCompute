@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The next steps run code from the pull request: leave no token on disk.
+          persist-credentials: false
+      - name: Install Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Test the protocol, agent and client
+        run: cargo test --locked -p publicompute-proto -p publicompute-agent -p publicompute
+      - name: Test serve against a local coordinator
+        run: |
+          cargo build --locked -p publicompute
+          python3 -B client/tests/serve_loopback.py
+      - name: Test the stage without the native engine
+        # Skip the native build to keep pull request tests quick.
+        env:
+          # Local network tests can time out on a loaded machine.
+          RUST_TEST_THREADS: "2"
+        run: cargo test --locked -p publicompute-stage --no-default-features
+      - name: Check shell syntax
+        # One file per call: extra file names would be read as script arguments.
+        run: |
+          for script in engine/source.sh tools/pacchetto/build-linux.sh tools/pacchetto/prova-pacchetto.sh; do
+            bash -n "$script"
+          done
+          for script in install.sh tools/install/*.sh tools/pacchetto/firma.sh; do
+            sh -n "$script"
+          done

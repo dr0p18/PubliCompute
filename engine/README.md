@@ -9,6 +9,26 @@ its assigned layers.
 
 The patches use the [MIT license](LICENSE), as does the pinned upstream source.
 
+## Long quantized caches on CUDA
+
+With `PUBLICOMPUTE_FA_FAST` set to exactly `1`, flash attention converts
+K and V to f16 once, instead of dequantizing them for each query head,
+when the cache is long and many query heads share a K/V head. Unset or
+any other value, including `0`, keeps the upstream kernel selection. The
+node agent sets it for standard model stages with `q4_0` keys and values.
+Custom model stages and other cache types never receive the variable,
+even if the agent inherited it.
+
+To turn it off on an installed node, add a systemd drop-in with
+`sudo systemctl edit publicompute-agent.service`:
+
+```ini
+[Service]
+Environment=PUBLICOMPUTE_FA_FAST=0
+```
+
+Then run `sudo systemctl restart publicompute-agent.service`.
+
 ## Reconstruct the source
 
 `BASE` records the upstream URL, the required commit and the expected

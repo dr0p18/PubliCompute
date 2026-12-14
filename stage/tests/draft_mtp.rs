@@ -8,6 +8,7 @@
 
 use publicompute_stage::sampling::argmax;
 use publicompute_stage::engine::{Engine, EngineOptions, Row, MtpRow};
+use publicompute_stage::kv_cache::MTP_MAX_UBATCH;
 
 mod support;
 
@@ -354,8 +355,9 @@ fn qwen_draft_state_follows_sparse_logits_across_sequences() {
         eprintln!("Qwen model with MTP missing; skipping");
         return;
     };
+    // A draft context holds one logit row per slot of its group, and `full` asks for six.
     let opts = EngineOptions {
-        slots: 2,
+        slots: 6,
         max_draft_tokens: 3,
         ..options(&model, 5, -1, true)
     };
@@ -380,6 +382,41 @@ fn qwen_draft_state_follows_sparse_logits_across_sequences() {
         assert!(state_diff <= 1e-5);
         assert!(logit_diff <= 1e-5);
     }
+}
+
+/// A prompt block longer than a physical draft batch is split by the engine.
+/// The last row must come out as when the caller sends the same pieces.
+#[test]
+#[cfg_attr(not(qwen4_sidecar_fixture), ignore = "requires Qwen4 trunk, PLE and MTP fixtures")]
+fn qwen4_long_draft_block_matches_physical_batches() {
+    const ROWS: usize = MTP_MAX_UBATCH as usize * 2 + 9;
+    let trunk = file("PUBLICOMPUTE_QWEN4_TRUNK_GGUF").unwrap();
+    let mut opts = options(&trunk, 0, -1, false);
+    opts.shards.push(file("PUBLICOMPUTE_QWEN4_PLE_GGUF").unwrap());
+    opts.mtp_model = file("PUBLICOMPUTE_QWEN4_MTP_GGUF");
+    opts.ngl = std::env::var("PUBLICOMPUTE_TEST_NGL").map_or(0, |v| v.parse().unwrap());
+    opts.ctx_per_slot = 512;
+    opts.n_batch = ROWS as u32;
+    opts.max_draft_tokens = 2;
+    let mut whole = Engine::load(&opts).unwrap();
+    let mut pieces = Engine::load(&opts).unwrap();
+    let rows: Vec<MtpRow> = (0..ROWS)
+        .map(|i| MtpRow { token: tok(&whole, i % 32), pos: i as i32, seq: 0, logits: i + 1 == ROWS })
+        .collect();
+    let width = whole.mtp_state_width;
+    let states: Vec<f32> = (0..ROWS * width).map(|i| (i % 97) as f32 / 48.0 - 1.0).collect();
+    whole.run_mtp(&rows, &states).unwrap();
+    for (part, state) in rows.chunks(MTP_MAX_UBATCH as usize).zip(states.chunks(MTP_MAX_UBATCH as usize * width)) {
+        pieces.run_mtp(part, state).unwrap();
+    }
+    let last = (ROWS - 1) % MTP_MAX_UBATCH as usize;
+    support::assert_same_logits(whole.mtp_logits(ROWS - 1).unwrap(), pieces.mtp_logits(last).unwrap());
+    support::assert_same_logits(whole.mtp_stato_uscita(ROWS - 1).unwrap(), pieces.mtp_stato_uscita(last).unwrap());
+
+    // One logit row more than the group's slots is refused instead of aborting the process.
+    let extra: Vec<MtpRow> = (0..2).map(|i| MtpRow { token: tok(&whole, i), pos: (ROWS + i) as i32, seq: 0, logits: true }).collect();
+    let error = whole.run_mtp(&extra, &states[..2 * width]).unwrap_err();
+    assert!(error.contains("logit rows"), "{error}");
 }
 
 #[test]
@@ -442,6 +479,8 @@ fn qwen4_mtp(mut opts: EngineOptions) {
     const REJECTED: usize = 4;
     opts.ngl = std::env::var("PUBLICOMPUTE_TEST_NGL").map_or(0, |v| v.parse().unwrap());
     opts.max_draft_tokens = REJECTED as u32;
+    // The checks read draft logits of every row, and a draft context holds one per slot.
+    opts.slots = PREFIX as u32;
     let wrong_stage = EngineOptions { layer_end: 4, ..opts };
     let error = Engine::load(&wrong_stage).err().expect("MTP must require the tail");
     assert!(error.contains("--mtp") && error.contains("tail"), "{error}");
@@ -504,4 +543,119 @@ fn qwen4_mtp(mut opts: EngineOptions) {
 fn qwen4_draft_rows(chain: &mut [Engine], rows: &[Row], previous: &[f32]) -> Vec<f32> {
     support::run(chain, rows);
     support::feed_draft(chain.last_mut().unwrap(), rows, previous)
+}
+
+/// Run three real stage processes on the split Qwen4 fixtures over two
+/// prompts that share one group, hence one context with two sequences.
+/// Return the generated tokens, their log probabilities and the draft counters.
+fn qwen4_run(dir: &std::path::Path, name: &str, temperature: &str, depth: u32, head_args: &[&str]) -> (Vec<Vec<i32>>, Vec<Vec<f32>>, serde_json::Value) {
+    use std::process::{Command, Stdio};
+    let env = |var: &str, default: &str| std::env::var(var).unwrap_or_else(|_| default.into());
+    let trunk = file("PUBLICOMPUTE_QWEN4_TRUNK_GGUF").unwrap();
+    let ple = file("PUBLICOMPUTE_QWEN4_PLE_GGUF").unwrap();
+    let sidecar = file("PUBLICOMPUTE_QWEN4_MTP_GGUF").unwrap();
+    let (layers, _) = publicompute_stage::engine::info_gguf(&trunk).unwrap();
+    // The first cut leaves the PLE layers in the head.
+    let cut = layers / 3;
+    let addresses: Vec<String> = {
+        let listeners: Vec<_> = (0..3).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        listeners.iter().map(|l| l.local_addr().unwrap().to_string()).collect()
+    };
+    let prompts = dir.join("prompts.txt");
+    std::fs::write(&prompts, "Remember the list red, blue, green.\nCount from one to ten, then stop.\n").unwrap();
+    let output = dir.join(name);
+    let command = |role: &str, index: u32| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_publicompute-stage"));
+        cmd.args([role, "--model", &trunk, "--slots", "2", "--groups", "1", "--ctx-per-slot", "256", "--n-batch", "64"]);
+        cmd.args(["--threads", &env("PUBLICOMPUTE_TEST_THREADS", "2"), "--ngl", &env("PUBLICOMPUTE_TEST_NGL", "0"), "--timeout-s", "60"]);
+        cmd.args(["--layer-start", &(index * cut).to_string(), "--layer-end", &if index == 2 { "-1".into() } else { ((index + 1) * cut).to_string() }]);
+        let log = std::fs::File::create(dir.join(format!("{name}-{role}.log"))).unwrap();
+        cmd.args(["--draft-max-tokens", &depth.to_string()]).stdout(Stdio::null()).stderr(log);
+        if index > 0 {
+            cmd.args(["--listen", &addresses[index as usize], "--index", &(index + 1).to_string()]);
+        }
+        cmd
+    };
+    let mut middle = command("middle", 1);
+    middle.args(["--next", &addresses[2]]);
+    let mut tail = command("tail", 2);
+    tail.args(["--head-token", &addresses[0]]);
+    if depth > 0 {
+        tail.args(["--mtp-model", &sidecar]);
+    }
+    let mut head = command("head", 0);
+    head.args(["--shard", &ple, "--next", &addresses[1], "--listen-token", &addresses[0], "--block", "16"]);
+    head.args(["--n-prompt", "2", "--max-tokens", "48", "--temperature", temperature, "--seed", "5"]);
+    head.arg("--prompt").arg(&prompts).arg("--output").arg(&output);
+    head.args(head_args);
+    let mut children = vec![head.spawn().unwrap(), middle.spawn().unwrap(), tail.spawn().unwrap()];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let status = loop {
+        if let Some(status) = children[0].try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    for child in &mut children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if !status.is_some_and(|s| s.success()) {
+        let logs: Vec<_> = ["head", "middle", "tail"].iter()
+            .map(|role| std::fs::read_to_string(dir.join(format!("{name}-{role}.log"))).unwrap())
+            .collect();
+        panic!("{name}: the head did not finish cleanly: {status:?}\n{}", logs.join("\n"));
+    }
+    let records = publicompute_stage::output::leggi_jsonl(&format!("{}.jsonl", output.display())).unwrap();
+    assert_eq!(records.len(), 2, "{name}");
+    let summary: serde_json::Value = serde_json::from_slice(&std::fs::read(format!("{}.summary.json", output.display())).unwrap()).unwrap();
+    (records.iter().map(|r| r.token.clone()).collect(), records.iter().map(|r| r.logprob.clone()).collect(), summary["draft"].clone())
+}
+
+/// Speculation up to three tokens deep must not change the output, whether the
+/// drafts come from the draft block or from a transcript with planted errors
+/// that force the stages to rewind at the second and third draft.
+#[test]
+#[cfg_attr(not(qwen4_sidecar_fixture), ignore = "requires Qwen4 trunk, PLE and MTP fixtures")]
+fn qwen4_deep_speculation_matches_plain_generation() {
+    for temperature in ["0", "0.7"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (plain, plain_lp, _) = qwen4_run(dir.path(), "plain", temperature, 0, &[]);
+        assert!(plain.iter().all(|t| t.len() > 8), "the fixture stops too early to test drafts: {plain:?}");
+        let check = |name: &str, tokens: &[Vec<i32>], logprobs: &[Vec<f32>]| {
+            assert_eq!(tokens, plain, "{name} at T={temperature}");
+            for (a, b) in logprobs.iter().flatten().zip(plain_lp.iter().flatten()) {
+                assert!((a - b).abs() <= 1e-3, "{name} at T={temperature}: log probability {a} vs {b}");
+            }
+        };
+        let mtp = ["--draft-source", "mtp", "--lookup-min-match", "0"];
+        let (tokens, logprobs, draft) = qwen4_run(dir.path(), "mtp", temperature, 3, &mtp);
+        check("MTP drafts", &tokens, &logprobs);
+        assert!(draft["proposed_tokens"].as_u64().unwrap() > 0, "{draft}");
+        println!("T={temperature} MTP drafts: {draft}");
+
+        // Every second or third transcript token is wrong, so the head's steps
+        // fail at the second or at the third draft.
+        let transcript = dir.path().join("plain.jsonl");
+        for (every, depth) in [("2", 2usize), ("3", 3)] {
+            let args = [
+                "--draft-source", "mtp", "--test-mtp-depth", "3",
+                "--test-draft-oracle", transcript.to_str().unwrap(), "--test-draft-corrupt-every", every,
+            ];
+            let (tokens, logprobs, draft) = qwen4_run(dir.path(), &format!("oracle-{every}"), temperature, 3, &args);
+            check(&format!("drafts wrong every {every}"), &tokens, &logprobs);
+            // Drafts proposed and not accepted at each depth.
+            let mut lost = [0i64; 3];
+            for row in draft["by_depth"].as_array().unwrap() {
+                let d = row["depth"].as_u64().unwrap() as usize - 1;
+                lost[d] = row["proposed"].as_i64().unwrap() - row["accepted"].as_i64().unwrap();
+            }
+            println!("T={temperature}, wrong every {every}: drafts lost by depth {lost:?}");
+            // A step that fails at a depth loses it but not the depth before.
+            assert!(lost[depth - 1] - lost[depth - 2] >= 5, "no repeated rewind at draft {depth}: {lost:?}");
+        }
+    }
 }

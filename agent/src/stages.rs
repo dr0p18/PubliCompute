@@ -11,6 +11,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    ffi::OsString,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
@@ -211,6 +212,8 @@ struct EngineProfile {
     cache_type_v: &'static str,
     flash_attn: &'static str,
     mtp: bool,
+    /// Deepest draft per step, zero without a draft.
+    draft_max_tokens: u32,
     park_ttl_s: u32,
     park_grace_s: u32,
 }
@@ -229,7 +232,7 @@ fn cache_type_str(name: &str, value: &str) -> Result<&'static str> {
 fn engine_profile(a: &StageAssign) -> Result<EngineProfile> {
     // A coordinator that omits engine_profile can only mean the pre-profile default f16/f16/auto/none/0.
     let Some(p) = a.engine_profile.as_ref() else {
-        return Ok(EngineProfile { cache_type_k: "f16", cache_type_v: "f16", flash_attn: "auto", mtp: false, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s });
+        return Ok(EngineProfile { cache_type_k: "f16", cache_type_v: "f16", flash_attn: "auto", mtp: false, draft_max_tokens: 0, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s });
     };
     let cache_type_k = cache_type_str("cache_type_k", &p.cache_type_k)?;
     let cache_type_v = cache_type_str("cache_type_v", &p.cache_type_v)?;
@@ -245,10 +248,10 @@ fn engine_profile(a: &StageAssign) -> Result<EngineProfile> {
     let depth = p.draft_max_tokens.context("engine_profile.draft_max_tokens is missing")?;
     let mtp = match (p.draft_source.as_str(), depth) {
         ("none", 0) => false,
-        ("mtp", 1) => true,
-        (source, depth) => bail!("engine_profile.draft_source \"{source}\" with draft_max_tokens {depth}: use none with 0 or mtp with 1"),
+        ("mtp", 1..=4) => true,
+        (source, depth) => bail!("engine_profile.draft_source \"{source}\" with draft_max_tokens {depth}: use none with 0 or mtp with 1 to 4"),
     };
-    Ok(EngineProfile { cache_type_k, cache_type_v, flash_attn, mtp, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s })
+    Ok(EngineProfile { cache_type_k, cache_type_v, flash_attn, mtp, draft_max_tokens: depth, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s })
 }
 
 /// Files a stage loads, in argument order: the first trunk file, the other trunk files, then the head shards
@@ -337,7 +340,7 @@ fn arguments_with_model(cfg: &StagesConfig, a: &StageAssign, model: &ModelPaths,
     op("--cache-type-v", profile.cache_type_v.into());
     op("--flash-attn", profile.flash_attn.into());
     if profile.mtp {
-        op("--draft-max-tokens", "1".into());
+        op("--draft-max-tokens", profile.draft_max_tokens.to_string());
     }
     match role {
         Role::Head => {
@@ -1453,7 +1456,7 @@ impl Stages {
                 return status_message(a, State::Stopped, &reason, 0, 0.0);
             }
             _ = tokio::time::sleep_until(deadline) => return timed_out(),
-            result = start(&self.cfg, &args, &log_path, role == Role::Head, child_gpu) => result,
+            result = start(&self.cfg, &args, &log_path, role == Role::Head, child_gpu, fast_attention_eligible(a)) => result,
         };
         let StageProcess { process: mut figlio, ready: pronto_rx, recent_stderr: ultime, mut stderr_done, oom_detected } = match started {
             Ok(x) => x,
@@ -1762,11 +1765,31 @@ struct StageProcess {
     oom_detected: Arc<AtomicBool>,
 }
 
-async fn start(cfg: &StagesConfig, args: &[String], log_path: &Path, use_pipes: bool, gpu: Option<&str>) -> Result<StageProcess> {
+/// Engine switch for long quantized caches: on only when the value is exactly "1".
+const FAST_ATTENTION_ENV: &str = "PUBLICOMPUTE_FA_FAST";
+
+/// The switch is measured for standard stages with q4_0 keys and values. Custom stages load unmeasured models.
+fn fast_attention_eligible(a: &StageAssign) -> bool {
+    a.custom_source.is_none() && engine_profile(a).is_ok_and(|p| p.cache_type_k == "q4_0" && p.cache_type_v == "q4_0")
+}
+
+/// Eligible stages get the switch unless the operator set a value, such as 0 to turn it off.
+/// The others never see it, even if the agent inherited it.
+fn set_fast_attention(cmd: &mut Command, eligible: bool, env: &[(String, String)], inherited: Option<OsString>) {
+    if !eligible {
+        cmd.env_remove(FAST_ATTENTION_ENV);
+        return;
+    }
+    let configured = env.iter().rev().find(|(name, _)| name == FAST_ATTENTION_ENV).map(|(_, value)| value.into());
+    cmd.env(FAST_ATTENTION_ENV, configured.or(inherited).unwrap_or_else(|| "1".into()));
+}
+
+async fn start(cfg: &StagesConfig, args: &[String], log_path: &Path, use_pipes: bool, gpu: Option<&str>, fast_attention: bool) -> Result<StageProcess> {
     tokio::fs::create_dir_all(&cfg.log_dir).await.with_context(|| format!("create {}", cfg.log_dir.display()))?;
     let mut log = tokio::fs::OpenOptions::new().create(true).append(true).open(log_path).await.with_context(|| format!("open {}", log_path.display()))?;
     let mut cmd = Command::new(&cfg.stage_bin);
     cmd.args(args).envs(cfg.env.iter().cloned()).stderr(Stdio::piped());
+    set_fast_attention(&mut cmd, fast_attention, &cfg.env, std::env::var_os(FAST_ATTENTION_ENV));
     if let Some(uuid) = gpu {
         cmd.env("CUDA_VISIBLE_DEVICES", uuid);
     }
@@ -2170,15 +2193,43 @@ pub(crate) mod tests {
         assert!(s.contains("--cache-type-k f16 --cache-type-v f16 --flash-attn auto"), "{s}");
 
         // With MTP every stage gets the depth, only the head the source and only the tail the block.
-        let mtp = |index, n| StageAssign { engine_profile: Some(profile("q8_0", "q8_0", "on", "mtp", 1)), ..assignment("c", 1, index, n, 7001) };
-        let (head, middle, tail) = (arguments(&cfg, &mtp(1, 3)).unwrap(), arguments(&cfg, &mtp(2, 3)).unwrap(), arguments(&cfg, &mtp(3, 3)).unwrap());
-        for args in [&head, &middle, &tail] {
-            assert!(args.join(" ").contains("--draft-max-tokens 1"), "{args:?}");
+        for depth in 1..=4 {
+            let mtp = |index, n| StageAssign { engine_profile: Some(profile("q8_0", "q8_0", "on", "mtp", depth)), ..assignment("c", 1, index, n, 7001) };
+            let (head, middle, tail) = (arguments(&cfg, &mtp(1, 3)).unwrap(), arguments(&cfg, &mtp(2, 3)).unwrap(), arguments(&cfg, &mtp(3, 3)).unwrap());
+            for args in [&head, &middle, &tail] {
+                assert!(args.windows(2).any(|w| w[0] == "--draft-max-tokens" && w[1] == depth.to_string()), "{args:?}");
+            }
+            assert!(head.join(" ").contains("--draft-source mtp") && !head.contains(&"--mtp".to_string()));
+            assert!(!middle.join(" ").contains("--draft-source") && !middle.contains(&"--mtp".to_string()));
+            assert!(tail.contains(&"--mtp".to_string()) && !tail.join(" ").contains("--draft-source"));
         }
-        assert!(head.join(" ").contains("--draft-source mtp") && !head.contains(&"--mtp".to_string()));
-        assert!(!middle.join(" ").contains("--draft-source") && !middle.contains(&"--mtp".to_string()));
-        assert!(tail.contains(&"--mtp".to_string()) && !tail.join(" ").contains("--draft-source"));
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn fast_attention_follows_standard_q4_cache_and_explicit_value() {
+        let stage = |k: &str, v: &str| StageAssign { engine_profile: Some(profile(k, v, "on", "none", 0)), ..assignment("c", 1, 2, 3, 7001) };
+        // Some(None) is a removed variable, so an inherited value cannot reach the child.
+        let child_value = |a: &StageAssign, env: &[(&str, &str)], inherited: Option<&str>| {
+            let env: Vec<(String, String)> = env.iter().map(|&(name, value)| (name.into(), value.into())).collect();
+            let mut cmd = Command::new("unused");
+            cmd.envs(env.iter().cloned());
+            set_fast_attention(&mut cmd, fast_attention_eligible(a), &env, inherited.map(OsString::from));
+            let value = cmd.as_std().get_envs().find(|(name, _)| *name == FAST_ATTENTION_ENV).map(|(_, value)| value.map(|v| v.to_str().unwrap().to_owned()));
+            value
+        };
+        let set = |value: &str| Some(Some(value.to_owned()));
+        let q4 = stage("q4_0", "q4_0");
+        assert_eq!(child_value(&q4, &[], None), set("1"));
+        assert_eq!(child_value(&q4, &[], Some("0")), set("0"));
+        assert_eq!(child_value(&q4, &[(FAST_ATTENTION_ENV, "0")], None), set("0"));
+        assert_eq!(child_value(&q4, &[(FAST_ATTENTION_ENV, "0")], Some("1")), set("0"));
+        let custom = StageAssign { custom_source: Some(Default::default()), ..q4 };
+        let others = [("f16", "f16"), ("q8_0", "q8_0"), ("q8_0", "q4_0"), ("q4_0", "q8_0")].map(|(k, v)| stage(k, v));
+        for a in others.iter().chain([&custom]) {
+            assert_eq!(child_value(a, &[], None), Some(None), "{a:?}");
+            assert_eq!(child_value(a, &[(FAST_ATTENTION_ENV, "1")], Some("1")), Some(None), "{a:?}");
+        }
     }
 
     #[test]
@@ -2208,7 +2259,7 @@ pub(crate) mod tests {
         assert!(error(profile("f16", "q4_0", "auto", "none", 0)).contains("requires flash_attn \"on\""));
         assert!(error(profile("f16", "f16", "auto", "mtp", 0)).contains("draft_source"));
         assert!(error(profile("f16", "f16", "auto", "none", 1)).contains("draft_source"));
-        assert!(error(profile("f16", "f16", "auto", "mtp", 2)).contains("draft_source"));
+        assert!(error(profile("f16", "f16", "auto", "mtp", 5)).contains("draft_source"));
         let mut missing_depth = f16_profile();
         missing_depth.draft_max_tokens = None;
         assert!(error(missing_depth).contains("draft_max_tokens is missing"));
@@ -2540,7 +2591,7 @@ pub(crate) mod tests {
         };
         let assign = assignment("c", 1, 3, 3, porta_libera().unwrap());
         let args = arguments(&cfg, &assign).unwrap();
-        let StageProcess { process: mut child, ready, .. } = start(&cfg, &args, &cfg.log_dir.join("reap.log"), false, None).await.unwrap();
+        let StageProcess { process: mut child, ready, .. } = start(&cfg, &args, &cfg.log_dir.join("reap.log"), false, None, false).await.unwrap();
         let pid = child.child.id().unwrap();
         tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap().unwrap();
         let stages = Stages::new(cfg);
@@ -2703,7 +2754,7 @@ exec sleep 60
         let mut config = cfg_test(&dir);
         config.env.push(("FAKE_STAGE_CLOSE_STDOUT".into(), "1".into()));
         let args = arguments(&config, &assignment("c", 1, 1, 2, 0)).unwrap();
-        let StageProcess { process: mut child, .. } = start(&config, &args, &dir.join("head.log"), true, None).await.unwrap();
+        let StageProcess { process: mut child, .. } = start(&config, &args, &dir.join("head.log"), true, None, false).await.unwrap();
         let stdout = child.child.stdout.take().unwrap();
         let stdin = child.child.stdin.take().unwrap();
         let (reader, writer, buf) = head_ready(stdout, stdin).await.unwrap();

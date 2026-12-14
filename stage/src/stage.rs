@@ -12,17 +12,21 @@
 //! forwarding fails promptly so the affected conversations can recover.
 //! Ingress budgets bound how much data peers can queue while compute is busy.
 //!
+//! When the successor's link is slower than the predecessor's, an intermediate
+//! holds prefill work instead of queuing more output, and stops reading once
+//! its ingress budget is full. Generation steps and control go on meanwhile.
+//!
 //! Control messages carry cumulative timings and faults. Keep the source
 //! stage when relaying a confirmation and stamp it with the upstream link
 //! epoch so the head can recognize retired links.
 
 use crate::sampling::{campiona_tagli, Tagli};
 use crate::experts::{self, RecEsperti};
-use crate::draft::{piano_mtp, MtpPlan};
+use crate::draft::{effective_rewind_cap, piano_mtp, MtpPlan};
 use crate::engine::{Engine, Row, MtpRow};
 use crate::slot::{Deadlines, GenerationOpen, SlotKey, Slots, SystemClock, WorkOutcome};
 use zeroize::Zeroizing;
-use crate::network::{self, encode_state, msg, validate_prefill_block, validate_step, IngressBudget, IngressPermit, Writer};
+use crate::network::{self, encode_state, msg, validate_prefill_block, validate_step, IngressBudget, IngressPermit, PrefillGate, Writer};
 use publicompute_proto::stage::{self as pb, message::Body};
 use std::collections::HashMap;
 use std::net::{Shutdown, TcpStream};
@@ -123,8 +127,12 @@ impl EventTx {
 }
 
 const INGRESS_WAIT: Duration = Duration::from_secs(15);
+/// Longest compute waits to queue a small message. A longer stall means the peer stopped reading.
 const FORWARD_WAIT: Duration = Duration::from_millis(100);
 const MAX_DATA_EVENTS: usize = 1024;
+/// Most ingress memory that an intermediate lets held prefill occupy. A frame of
+/// the maximum size reserves about three times its length, which still fits.
+const HELD_PREFILL_BYTES: usize = 64 << 20;
 const MAX_DATA_READERS: usize = 8;
 
 type Attempts = Arc<Mutex<HashMap<(u64, u32, u64), usize>>>;
@@ -247,6 +255,9 @@ impl Upstream {
     }
 }
 
+/// One message from the predecessor with what it keeps reserved until it is done.
+type Work = (pb::Message, IngressPermit, QueuedWork);
+
 /// Link to the successor (intermediate only).
 struct Forward {
     prefill: Writer,
@@ -288,6 +299,26 @@ fn connect_forward(address: &str, timeout: Duration, tx: &EventTx, epoch: &mut u
     Ok(Forward { prefill: Writer::new(wp, "forward-prefill"), gen: Writer::new(wg, "forward-generation"), ctl: wc, caduto, epoch })
 }
 
+
+/// Queue a prefill frame, giving up if the successor drops or the queue stays
+/// full for a whole write timeout.
+fn send_prefill(next: &Forward, m: &pb::Message) -> Result<(), String> {
+    let mut frame = network::encode(m)?;
+    let timeout = Writer::queue_timeout();
+    let done = Instant::now() + timeout;
+    loop {
+        match next.prefill.send_frame_with_wait(frame, Duration::from_millis(50))? {
+            None => return Ok(()),
+            Some(bytes) => frame = bytes,
+        }
+        if next.caduto.load(Ordering::SeqCst) {
+            return Err("next stage closed its control stream".into());
+        }
+        if Instant::now() >= done {
+            return Err(format!("prefill queue full for {timeout:?}"));
+        }
+    }
+}
 
 /// The draft context pairs each token with the preceding main hidden state.
 /// Verified rows are kept. Rows used to extend a speculative continuation
@@ -410,6 +441,8 @@ struct Stage {
     timings: StageTimings,
     tempi_sporchi: bool,
     tempi_inviati: Instant,
+    /// Prefill work an intermediate has accepted while its successor catches up.
+    held_prefill: PrefillGate<Work>,
 }
 
 /// Minimum interval between timing snapshots sent to the head while active.
@@ -420,6 +453,8 @@ struct WorkIngress {
     attempts: Attempts,
     n_batch: usize,
     wait: Duration,
+    /// How long the prefill reader may wait for room in the budget.
+    prefill_wait: Duration,
 }
 
 fn accept_streams(
@@ -439,8 +474,9 @@ fn accept_streams(
                     return;
                 }
                 let _ = tx.send(Event::NuovoFlusso);
+                let wait = if f == pb::Stream::Prefill { work.prefill_wait } else { work.wait };
                 loop {
-                    match lett.read_admitted(&work.budget, work.wait, f, work.n_batch) {
+                    match lett.read_admitted(&work.budget, wait, f, work.n_batch) {
                         Ok(Some((message, permit))) => {
                             let work = QueuedWork::new(&work.attempts, &message);
                             if work_tx.send(Event::Work(link, message, permit, work)).is_err() {
@@ -514,6 +550,7 @@ impl Stage {
             timings: StageTimings::default(),
             tempi_sporchi: false,
             tempi_inviati: Instant::now(),
+            held_prefill: PrefillGate::default(),
         }
     }
 
@@ -565,6 +602,8 @@ impl Stage {
     }
 
     /// Queue output to the successor while leaving compute time for control and slot expiry.
+    /// A step that cannot be queued at once means a dead link. A prefill frame can
+    /// wait behind a slow one, so only a stall as long as a write timeout fails.
     fn forward(&mut self, gen: bool, m: pb::Message) -> Result<(), String> {
         if self.role == Role::Tail {
             return Ok(());
@@ -574,7 +613,7 @@ impl Stage {
             return Err("reconnecting to the next stage".into());
         }
         let a = self.next.as_ref().ok_or("no downstream connection")?;
-        match if gen { a.gen.send_with_wait(&m, FORWARD_WAIT) } else { a.prefill.send_with_wait(&m, FORWARD_WAIT) } {
+        match if gen { a.gen.send_with_wait(&m, FORWARD_WAIT) } else { send_prefill(a, &m) } {
             Ok(()) => Ok(()),
             Err(e) => {
                 a.caduto.store(true, Ordering::SeqCst);
@@ -594,6 +633,8 @@ impl Stage {
 
     /// Reopen upstream handshakes only after the outgoing link is ready.
     fn begin_reconnect(&mut self) {
+        // The head replays this work on the next link.
+        self.held_prefill.clear();
         if self.ricollegando {
             return;
         }
@@ -947,6 +988,7 @@ impl Stage {
         let mut tenute = Vec::new();
         // Draft rewinds: (row index, position to start clearing from memory).
         let mut riavvolgi: Vec<(usize, u32)> = Vec::new();
+        let rewind_cap = effective_rewind_cap(self.max_draft_tokens);
         for (i, r) in p.rows.iter().enumerate() {
             if !self.slots.live_key(r.conversation_id, r.attempt_id).is_some_and(|k| {
                 k.seq == r.slot && k.generation == r.slot_generation && k.seq >> 16 == p.group_id
@@ -972,7 +1014,7 @@ impl Stage {
                 self.error(r.conversation_id, r.attempt_id, format!("position {} exceeds the slot context ({})", r.position, self.ctx_per_slot));
                 continue;
             }
-            let (esito, riavv) = self.slots.passo_bozza(r.conversation_id, r.attempt_id, r.position, self.max_draft_tokens);
+            let (esito, riavv) = self.slots.passo_bozza(r.conversation_id, r.attempt_id, r.position, rewind_cap);
             match esito {
                 WorkOutcome::Compute => {
                     if let Some(pos) = riavv {
@@ -1004,7 +1046,7 @@ impl Stage {
                 continue;
             };
             if let Some(&(_, pos)) = riavvolgi.iter().find(|(k, _)| *k == i) {
-                // The tail rejected part of the draft. Clear positions from `pos` onward (at most K) before computing.
+                // Discard the suffix the tail rejected before computing its replacement.
                 if let Err(e) = self.m.riavvolgi(seq, pos) {
                     self.error(r.conversation_id, r.attempt_id, e);
                     fallite.push(r.conversation_id);
@@ -1241,7 +1283,8 @@ impl Stage {
         let mut trial = 0;
         if let Some(t) = primo {
             let l = self.m.mtp_logits(n)?;
-            let d = crate::sampling::argmax(l) as i32;
+            // The proposal follows the first sample, so the tail checks it one step later.
+            let d = draft_token(self.campion.get(&conv), l, b.first_token_step + 1)?;
             if let Some(r) = &mut self.registro_mtp {
                 r.write(conv, b.first_token_step, t, d, 0, 0, l);
             }
@@ -1303,9 +1346,10 @@ impl Stage {
             }
             for (r, &i) in scelte.iter().enumerate() {
                 let c = &mut catene[i];
-                match self.m.mtp_logits(r) {
-                    Ok(l) => {
-                        let d = crate::sampling::argmax(l) as i32;
+                // The proposal at depth `prof` is checked that many steps after `c.step`.
+                let drawn = self.m.mtp_logits(r).and_then(|l| Ok((draft_token(self.campion.get(&c.conv), l, c.step + prof as u32)?, l)));
+                match drawn {
+                    Ok((d, l)) => {
                         if let Some(reg) = &mut self.registro_mtp {
                             reg.write(c.conv, c.step, rows[r].token, d, c.rifiutate, prof as u32 - 1, l);
                         }
@@ -1401,10 +1445,10 @@ impl Stage {
             if let Some(st) = self.mtp.get_mut(&conv) {
                 st.prossima = done;
             }
-            match self.m.mtp_logits(riga_mtp) {
-                Ok(l) => {
-                    let d = crate::sampling::argmax(l) as i32;
-                    let step = kept[ultima].conversation_step;
+            let step = kept[ultima].conversation_step;
+            let drawn = self.m.mtp_logits(riga_mtp).and_then(|l| Ok((draft_token(self.campion.get(&conv), l, step + 1)?, l)));
+            match drawn {
+                Ok((d, l)) => {
                     if let Some(r) = &mut self.registro_mtp {
                         r.write(conv, step, rows[riga_mtp].token, d, rifiutate, 0, l);
                     }
@@ -1456,6 +1500,59 @@ impl Stage {
         }
     }
 
+    /// Without a successor link, forwarding fails at once, so there is nothing to wait for.
+    fn prefill_room(&self) -> bool {
+        self.next.as_ref().map_or(true, |a| a.prefill.has_prefill_room())
+    }
+
+    /// Return work to run now. An intermediate keeps prefill work while its successor is behind.
+    fn admit_work(&mut self, work: Work) -> Option<Work> {
+        if self.role != Role::Middle {
+            return Some(work);
+        }
+        let generation = work.0.body.as_ref().is_some_and(network::on_generation_stream);
+        let room = self.prefill_room();
+        self.held_prefill.offer(generation, work, room)
+    }
+
+    /// Run the oldest held prefill work if the successor has room. All held work
+    /// comes from the current link: once that link is retired, drop it to free
+    /// its ingress permits.
+    fn release_prefill(&mut self, attesa: &mut Duration) {
+        if self.held_prefill.is_empty() {
+            return;
+        }
+        if !self.upstream.lock().unwrap().can_drain(self.link_ingresso) {
+            self.held_prefill.clear();
+            return;
+        }
+        let room = self.prefill_room();
+        if let Some(work) = self.held_prefill.release(room) {
+            self.run_work(work, attesa);
+        }
+    }
+
+    /// Compute one message. `attesa` is the time waited since the previous one.
+    fn run_work(&mut self, (m, _permit, _work): Work, attesa: &mut Duration) {
+        let t0 = Instant::now();
+        let rows = match &m.body {
+            Some(Body::Step(p)) => p.rows.len() as u32,
+            _ => 0,
+        };
+        if let Err(e) = self.evento(m) {
+            // Forwarding retires the link and starts reconnecting so the
+            // predecessor can recover without losing the stage process.
+            eprintln!("[stage] work forwarding failed: {e}");
+        }
+        if rows > 0 {
+            self.timings.step(rows, *attesa, t0);
+        } else {
+            self.timings.lavoro(t0);
+        }
+        self.tempi_sporchi = true;
+        *attesa = Duration::ZERO;
+    }
+
     fn relay(&self, mut c: pb::Confirmation) {
         c.epoch = self.epoca_ingresso;
         let (conv, att, da) = (c.conversation_id, c.attempt_id, c.stage);
@@ -1467,6 +1564,13 @@ impl Stage {
             eprintln!("[stage] could not forward Confirmation from stage {da} for conversation {conv}, attempt {att}: {e}");
         }
     }
+}
+
+/// Bytes and events of an intermediate's ingress budget that stay out of reach
+/// of prefill. Prefill gets three quarters of a small budget, up to a fixed cap.
+fn prefill_spare(ingress_bytes: usize) -> (usize, usize) {
+    let share = (ingress_bytes / 4 * 3).min(HELD_PREFILL_BYTES);
+    (ingress_bytes - share, MAX_DATA_EVENTS / 4)
 }
 
 pub fn run(m: Engine, o: &StageOptions) -> Result<(), String> {
@@ -1490,7 +1594,12 @@ pub fn run(m: Engine, o: &StageOptions) -> Result<(), String> {
     let (tx, rx) = EventTx::channel();
     let (work_tx, work_rx) = EventTx::channel();
     let ingress_bytes = o.ingress_max_mib.checked_mul(1 << 20).filter(|&bytes| bytes > 0).ok_or("invalid --ingress-max-mib")?;
-    let budget = IngressBudget::new(ingress_bytes, MAX_DATA_EVENTS);
+    // Only an intermediate holds prefill work, and then its reader must wait as long as a slow successor takes.
+    let (spare, prefill_wait) = match o.role {
+        Role::Middle => (prefill_spare(ingress_bytes), Writer::queue_timeout()),
+        Role::Tail => ((0, 0), INGRESS_WAIT),
+    };
+    let budget = IngressBudget::with_prefill_spare(ingress_bytes, MAX_DATA_EVENTS, spare);
     let attempts = Attempts::default();
     let mut s = Stage::new(m, o, tx.clone());
     let timeout = s.timeout;
@@ -1523,7 +1632,7 @@ pub fn run(m: Engine, o: &StageOptions) -> Result<(), String> {
         (None, _) => None,
     };
     let reader_upstream = s.upstream.clone();
-    let ingress = WorkIngress { budget, attempts: attempts.clone(), n_batch: s.m.n_batch, wait: INGRESS_WAIT };
+    let ingress = WorkIngress { budget, attempts: attempts.clone(), n_batch: s.m.n_batch, wait: INGRESS_WAIT, prefill_wait };
     std::thread::spawn(move || accept_streams(listener, tx, work_tx, reader_upstream, ingress));
 
     eprintln!("[stage] {:?} layer [{}, {}) ready on {}", o.role, s.m.layer_start, s.m.layer_end, o.listen);
@@ -1543,8 +1652,13 @@ pub fn run(m: Engine, o: &StageOptions) -> Result<(), String> {
         }
         let t_att = Instant::now();
         let next_event = || rx.try_recv().or_else(|_| work_rx.try_recv()).ok();
+        // Writers do not wake compute when they drain, so poll while work is held.
+        let ready = !s.held_prefill.is_empty() && s.prefill_room();
+        let pause = Duration::from_millis(if s.held_prefill.is_empty() { 100 } else { 10 });
         let r = next_event().or_else(|| {
-            std::thread::park_timeout(Duration::from_millis(100));
+            if !ready {
+                std::thread::park_timeout(pause);
+            }
             next_event()
         });
         crate::timings::aggiungi(crate::timings::Fase::Attesa, t_att.elapsed());
@@ -1556,6 +1670,7 @@ pub fn run(m: Engine, o: &StageOptions) -> Result<(), String> {
                     s.link_ingresso = link;
                     s.epoca_ingresso = epoch;
                     if previous != 0 && previous != link {
+                        s.held_prefill.clear();
                         s.invalidate_all();
                     }
                     // Install the epoch before the writer can acknowledge it to the predecessor.
@@ -1589,27 +1704,11 @@ pub fn run(m: Engine, o: &StageOptions) -> Result<(), String> {
                     s.relay(c);
                 }
             }
-            Some(Event::Work(link, m, _permit, _work)) => {
+            Some(Event::Work(link, m, permit, work)) => {
                 if s.link_ingresso != link || !s.upstream.lock().unwrap().can_drain(link) {
-                    drop((_permit, _work));
-                } else {
-                    let t0 = Instant::now();
-                    let rows = match &m.body {
-                        Some(Body::Step(p)) => p.rows.len() as u32,
-                        _ => 0,
-                    };
-                    if let Err(e) = s.evento(m) {
-                        // Forwarding retires the link and starts reconnecting so the
-                        // predecessor can recover without losing the stage process.
-                        eprintln!("[stage] work forwarding failed: {e}");
-                    }
-                    if rows > 0 {
-                        s.timings.step(rows, attesa_acc, t0);
-                    } else {
-                        s.timings.lavoro(t0);
-                    }
-                    s.tempi_sporchi = true;
-                    attesa_acc = Duration::ZERO;
+                    drop((permit, work));
+                } else if let Some(work) = s.admit_work((m, permit, work)) {
+                    s.run_work(work, &mut attesa_acc);
                 }
             }
             Some(Event::Done(_reader)) => {
@@ -1632,6 +1731,11 @@ pub fn run(m: Engine, o: &StageOptions) -> Result<(), String> {
         if s.conferme.as_ref().is_some_and(Writer::failed) {
             s.upstream.lock().unwrap().control_failed(s.link_ingresso);
             s.conferme = None;
+        }
+        s.release_prefill(&mut attesa_acc);
+        // The reconnect grace starts only after held work has drained.
+        if !s.held_prefill.is_empty() && senza_flussi_da.is_some() {
+            senza_flussi_da = Some(Instant::now());
         }
         s.send_timings(false);
         let grace = if s.ricollegando || s.avanti_fallito { grazia.max(timeout) } else { grazia };
@@ -1700,6 +1804,17 @@ pub fn run(m: Engine, o: &StageOptions) -> Result<(), String> {
     esito
 }
 
+/// Pick a draft token from the draft block's logits for the step that will
+/// check it. A sampled conversation draws with the cutoffs, seed and step of
+/// that check, so the two distributions see the same noise and agree as often
+/// as they overlap. Greedy and unknown conversations take the maximum.
+fn draft_token(sampling: Option<&(f32, u64, Tagli)>, logits: &[f32], step: u32) -> Result<i32, String> {
+    match sampling {
+        Some(&(temp, seed, tagli)) if temp > 0.0 => campiona_tagli(logits, temp, seed, step, tagli).map(|(t, _)| t as i32),
+        _ => Ok(crate::sampling::argmax(logits) as i32),
+    }
+}
+
 /// Conversation sampling as declared by `Open`: temperature, root seed and cutoffs (0 = no cutoff).
 fn sampling_from_open(c: &pb::Sampling) -> (f32, u64, Tagli) {
     (c.temperature, c.root_seed, Tagli { top_p: c.top_p, top_k: c.top_k })
@@ -1708,6 +1823,17 @@ fn sampling_from_open(c: &pb::Sampling) -> (f32, u64, Tagli) {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn held_prefill_share_is_capped() {
+        let share = |bytes: usize| bytes - prefill_spare(bytes).0;
+        assert_eq!(share(40 << 20), 30 << 20);
+        assert_eq!(share(512 << 20), HELD_PREFILL_BYTES);
+        assert_eq!(share(4096 << 20), 64 << 20);
+        // The largest frame, with its decoded copies, still fits the share.
+        assert!(3 * publicompute_proto::wire::MAX_FRAME_SIZE < HELD_PREFILL_BYTES);
+        assert_eq!(prefill_spare(512 << 20).1, MAX_DATA_EVENTS / 4);
+    }
 
     #[test]
     fn draft_checkpoint_survives_end_of_generation_and_context_limit() {
@@ -1850,6 +1976,156 @@ mod test {
         }
     }
 
+    /// A draft block that is close to the main model agrees with it more often
+    /// when both draw with the same noise than when it proposes its maximum.
+    #[test]
+    fn shared_noise_drafts_agree_more_than_greedy_drafts() {
+        const VOCAB: usize = 400;
+        const STEPS: u32 = 3000;
+        let mut state = 17u64;
+        let mut unit = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for tagli in [Tagli::default(), Tagli { top_p: 0.9, top_k: 0 }] {
+            let sampling = (0.7f32, 41u64, tagli);
+            let (mut shared, mut greedy) = (0, 0);
+            for step in 0..STEPS {
+                // A few plausible tokens above a low tail, and a draft block
+                // whose logits are a noisy copy of the model's.
+                let main: Vec<f32> = (0..VOCAB).map(|i| if i % 50 == 0 { unit() * 3.0 + 6.0 } else { unit() * 2.0 - 4.0 }).collect();
+                let draft: Vec<f32> = main.iter().map(|&v| v + (unit() - 0.5) * 0.6).collect();
+                let verified = campiona_tagli(&main, sampling.0, sampling.1, step, tagli).unwrap().0 as i32;
+                shared += u32::from(draft_token(Some(&sampling), &draft, step).unwrap() == verified);
+                greedy += u32::from(draft_token(None, &draft, step).unwrap() == verified);
+            }
+            let rate = |hits: u32| hits as f64 / STEPS as f64 * 100.0;
+            println!("{tagli:?}: shared noise {shared}/{STEPS} ({:.3}%), greedy {greedy}/{STEPS} ({:.3}%), gain {:.3} points",
+                rate(shared), rate(greedy), rate(shared) - rate(greedy));
+            assert!(rate(shared) >= rate(greedy) + 10.0, "{tagli:?}: {} vs {}", rate(shared), rate(greedy));
+        }
+    }
+
+    /// Each proposal must be drawn with the seed step of the row that will
+    /// check it: depth d after the token of step s is checked at step s + d.
+    /// Read the steps back from the draft trace, which holds the logits.
+    #[test]
+    fn drafts_use_the_step_that_verifies_them() {
+        let Ok(model) = std::env::var("PUBLICOMPUTE_Q35_MTP_GGUF") else {
+            eprintln!("SKIP: set PUBLICOMPUTE_Q35_MTP_GGUF to a Qwen fixture with a draft block");
+            return;
+        };
+        const DEPTH: u32 = 3;
+        let format = pb::StateFormat::Fp32Le;
+        let engine = Engine::load(&crate::engine::EngineOptions {
+            model,
+            shards: Vec::new(),
+            layer_start: 1,
+            layer_end: -1,
+            ngl: 0,
+            threads: 1,
+            slots: 1,
+            groups: 1,
+            ctx_per_slot: 64,
+            n_batch: 8,
+            experts: false,
+            max_draft_tokens: DEPTH,
+            mtp: true,
+            mtp_model: None,
+            cache: Default::default(),
+        }).unwrap();
+        let (n_vocab, n_embd, streams) = (engine.n_vocab, engine.n_embd, engine.stream_count);
+        let token = (0..n_vocab as i32).find(|&t| !engine.e_eog(t)).unwrap();
+        let (tx, _rx) = EventTx::channel();
+        let mut stage = Stage::new(engine, &StageOptions {
+            role: Role::Tail,
+            listen: String::new(),
+            next: None,
+            testa_token: None,
+            scadenze: Deadlines::default(),
+            park_ttl_s: 0,
+            stop_on_stdin_eof: false,
+            slots: 1,
+            ctx_per_slot: 64,
+            attesa_s: 1,
+            grazia_s: 1,
+            ingress_max_mib: 1,
+            experts: None,
+            top: None,
+            thread_campiona: 1,
+            prova_errore_conv: None,
+            prova_pilota: None,
+            max_draft_tokens: DEPTH,
+            registro_mtp: None,
+            state_format: format,
+            index: 2,
+            formato_ingresso: Some(format),
+        }, tx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drafts.bin");
+        stage.registro_mtp = Some(MtpTrace::open(path.to_str().unwrap(), n_vocab).unwrap());
+        stage.reset(pb::Reset { chain_epoch: 1 }).unwrap();
+        let sampling = pb::Sampling { temperature: 0.7, root_seed: 23, top_p: 0.95, top_k: 0 };
+        stage.open(pb::Open {
+            conversation_id: 1,
+            attempt_id: 1,
+            slot_generation: 1,
+            context_limit: 64,
+            state_format: format as i32,
+            sampling: Some(sampling),
+            ..Default::default()
+        }).unwrap();
+
+        // The first prompt block, then generation rounds of one verified row each.
+        let first_step = 5;
+        let block = pb::PrefillBlock {
+            conversation_id: 1,
+            attempt_id: 1,
+            slot_generation: 1,
+            n_token: 1,
+            token: vec![token],
+            last: true,
+            first_token_step: first_step,
+            draft_count: DEPTH,
+            ..Default::default()
+        };
+        stage.block(network::with_prefill_state(block, &vec![0.25; n_embd], n_embd, streams, format)).unwrap();
+        for round in 1..=12u32 {
+            let row = pb::StepRow { conversation_id: 1, attempt_id: 1, position: round, conversation_step: first_step + round, draft_count: DEPTH, slot_generation: 1, ..Default::default() };
+            stage.m.run(&[Row { token: 0, pos: round as i32, seq: 0, logits: true }], Some(&vec![0.25; n_embd])).unwrap();
+            let drafts = stage.mtp_passo(&[row], &[(0, 1, 1)], &[Some((token as usize, 0.0))]);
+            assert!(!drafts.is_empty(), "round {round} produced no draft");
+        }
+        drop(stage.registro_mtp.take());
+
+        let trace = std::fs::read(&path).unwrap();
+        let word = |at: usize| u32::from_le_bytes(trace[at..at + 4].try_into().unwrap());
+        let tagli = Tagli { top_p: 0.95, top_k: 0 };
+        let (mut at, mut records, mut off_by_one, mut deepest) = (8, 0, 0, 0);
+        while at < trace.len() {
+            let (step, drafted, depth) = (word(at + 8), word(at + 16) as i32, word(at + 20) >> 24);
+            let logits: Vec<f32> = (0..n_vocab).map(|i| f32::from_bits(word(at + 24 + 4 * i))).collect();
+            let draw = |s: u32| campiona_tagli(&logits, 0.7, 23, s, tagli).unwrap().0 as i32;
+            assert_eq!(drafted, draw(step + depth + 1), "step {step}, depth {}", depth + 1);
+            off_by_one += u32::from(drafted != draw(step + depth));
+            records += 1;
+            deepest = deepest.max(depth + 1);
+            at += 24 + 4 * n_vocab;
+        }
+        assert_eq!(deepest, DEPTH, "{records} records");
+        assert!(off_by_one > 0, "the fixture cannot tell one step from the next ({records} records)");
+    }
+
+    #[test]
+    fn greedy_drafts_take_the_maximum() {
+        let logits = [0.0f32, 3.0, 3.0, 1.0];
+        assert_eq!(draft_token(None, &logits, 4).unwrap(), 1);
+        assert_eq!(draft_token(Some(&(0.0, 9, Tagli::default())), &logits, 4).unwrap(), 1);
+        assert!(draft_token(Some(&(0.7, 9, Tagli::default())), &[f32::NAN; 4], 4).is_err());
+    }
+
     #[test]
     fn saturated_reader_closes_control_while_work_is_still_queued() {
         check_data_loss(false);
@@ -1871,6 +2147,7 @@ mod test {
             attempts: Attempts::default(),
             n_batch: 4,
             wait: Duration::from_millis(20),
+            prefill_wait: Duration::from_millis(20),
         };
         let reader_upstream = upstream.clone();
         std::thread::spawn(move || accept_streams(listener, tx, work_tx, reader_upstream, ingress));

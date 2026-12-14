@@ -115,6 +115,12 @@ pub fn select(id: &str, quant: Option<&str>, sha256: Option<&str>) -> Option<&'s
     }
 }
 
+/// Return the entry for an ID and quantization only when there is no other weight set to choose from.
+pub fn find_unique<'a>(manifest: &'a [Model], id: &str, quant: &str) -> Option<&'a Model> {
+    let mut entries = manifest.iter().filter(|m| m.id == id && m.quant == quant);
+    entries.next().filter(|_| entries.next().is_none())
+}
+
 impl Model {
     pub fn total_bytes(&self) -> u64 {
         self.files.iter().map(|f| f.bytes).sum()
@@ -723,30 +729,13 @@ pub mod tests {
     }
 
     #[test]
-    fn manifest_matches_catalog() {
-        for json in [
-            include_str!("../../infra/hetzner/models.json"),
-            include_str!("../../coordinator/models.example.json"),
-        ] {
-            let catalog: Value = serde_json::from_str(json).unwrap();
-            let catalog = catalog["models"].as_array().unwrap();
-            assert_eq!(MANIFEST.len(), catalog.len());
-            for row in catalog {
-                let model = find(row["id"].as_str().unwrap(), row["quantization"].as_str()).unwrap();
-                assert_eq!(row["quantization"], model.quant);
-                assert_eq!(row["weights_sha256"], model.weights_sha256());
-                let files: Vec<ModelFile> = serde_json::from_value(row["files"].clone()).unwrap();
-                assert_eq!(files, model.files);
-            }
-        }
-    }
-
-    #[test]
     fn manifest_downloads_are_valid() {
         assert_eq!(MANIFEST.len(), 1);
         let model = find("qwen4-35b-a3b", Some("Q4_K")).unwrap();
         assert_eq!(model.reference().weights_sha256.len(), 32);
         assert_eq!(model.total_bytes(), 33_985_027_136);
+        // The catalog must declare the same fingerprint for this weight set.
+        assert_eq!(model.weights_sha256(), "02543b06f55d3282240b2ccdbb4fd89111ca5bfa284948d02e060e252acf539d");
         assert_eq!(model.files.iter().map(|f| f.role).collect::<Vec<_>>(), [FileRole::Trunk, FileRole::Trunk, FileRole::Trunk, FileRole::TailMtp]);
         for file in &model.files {
             let url = reqwest::Url::parse(&file.url).unwrap();
@@ -756,7 +745,6 @@ pub mod tests {
             assert_eq!(hex::decode(commit).unwrap().len(), 20);
             assert_eq!(name.rsplit('/').next().unwrap(), file.file);
         }
-        assert_eq!(include_str!("../../site/install.sh"), include_str!("../../install.sh"));
     }
 
     #[test]
@@ -904,6 +892,16 @@ pub mod tests {
         store.verify(&model, || true).unwrap();
         assert_eq!(fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o600);
         fs::remove_dir_all(&store.data_dir).unwrap();
+    }
+
+    #[test]
+    fn unique_lookup_rejects_ambiguous_variants() {
+        let mut manifest = vec![fixture_model("a", b"first"), fixture_model("b", b"other")];
+        assert_eq!(find_unique(&manifest, "a", "Q4").unwrap().files[0].sha256, manifest[0].files[0].sha256);
+        assert!(find_unique(&manifest, "a", "Q8").is_none());
+        assert!(find_unique(&manifest, "c", "Q4").is_none());
+        manifest.push(fixture_model("a", b"second"));
+        assert!(find_unique(&manifest, "a", "Q4").is_none());
     }
 
     #[cfg(unix)]

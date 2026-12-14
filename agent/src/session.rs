@@ -3251,7 +3251,7 @@ mod tests {
         use publicompute_proto::common::{Error, ErrorCode};
 
         let (_f, cfg) = nodo_con_modello("reject-release").await;
-        let message = "the coordinator requires agent version 0.3.0";
+        let message = "the coordinator requires agent version 0.4.0";
         let error = Error { code: ErrorCode::AgentTooOld as i32, message: message.into(), ..Default::default() };
         let (fin, _) = Finta::start_reply(cfg, coordinator_message::Body::Error(error), None).await;
         assert!(matches!(fin.done().await, SessionEnd::IncompatibleRelease(error) if error.0 == message));

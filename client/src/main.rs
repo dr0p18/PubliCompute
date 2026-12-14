@@ -4,6 +4,7 @@
 mod chat;
 mod custom;
 mod render;
+mod serve;
 mod sock;
 mod status;
 
@@ -30,7 +31,7 @@ use status::Status;
 const CHAT_URL: &str = "https://publicompute.com/chat";
 const USE_IN_ROOM: &str = "In a custom room. Run publicompute use <model>.";
 const FREE_IN_ROOM: &str = "In a custom room. Run publicompute free.";
-const USAGE: &str = "usage: publicompute [--data-dir DIR | --socket FILE] [--version | version | status [--json] | use <model> [--quant Q] [--weights-sha256 SHA] [--api URL] [--yes] | free [--api URL] [--yes] | custom [--help] | pause | start | uninstall [--keep-models | --remove-models] | login [--api URL] | logout [--api URL] | chat [-v] [--model ID] [--api URL] [\"question\"]]";
+const USAGE: &str = "usage: publicompute [--data-dir DIR | --socket FILE] [--version | version | status [--json] | use <model> [--quant Q] [--weights-sha256 SHA] [--api URL] [--yes] | free [--api URL] [--yes] | custom [--help] | pause | start | uninstall [--keep-models | --remove-models] | login [--api URL] | logout [--api URL] | chat [-v] [--model ID] [--api URL] [\"question\"] | serve [--help]]";
 const UNINSTALLER: &str = "/opt/publicompute-agent/uninstall.sh";
 
 fn main() {
@@ -60,6 +61,7 @@ fn run(args: Vec<String>) -> i32 {
         Some("login") => chat::login(&rest[1..]),
         Some("logout") => chat::logout(&rest[1..]),
         Some("chat") => chat::run(&socket, &rest[1..]),
+        Some("serve") => serve::run(&socket, &rest[1..]),
         _ => command(&socket, &rest).map(|out| {
             if !out.is_empty() {
                 println!("{out}");

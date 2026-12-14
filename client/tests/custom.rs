@@ -1155,7 +1155,7 @@ fn preference_preflight_blocks_unknown_model_and_paused_switch_before_leaving() 
 
     // update_required blocks both use and free before confirming or leaving.
     let mut blocked = status(json!({"room_id":ROOM}));
-    blocked["status"]["update_required"] = json!("agent 0.3.0 required");
+    blocked["status"]["update_required"] = json!("agent 0.4.0 required");
     for args in [&["use", "qwen4", "--yes"][..], &["free", "--yes"][..]] {
         let (result, order) = cli(
             args,
@@ -1166,7 +1166,7 @@ fn preference_preflight_blocks_unknown_model_and_paused_switch_before_leaving() 
         );
         assert!(output(result, false)
             .1
-            .contains("Update required: agent 0.3.0 required"));
+            .contains("Update required: agent 0.4.0 required"));
         assert_eq!(order, ["agent status", "GET /v1/custom"]);
     }
 }

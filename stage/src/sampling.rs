@@ -1,6 +1,9 @@
 //! Shared sampling for the tail, reference, and verifier. At zero temperature
-//! choose the earliest maximum. Otherwise draw from the temperature-scaled
-//! cumulative distribution with a seed derived from the conversation and step.
+//! choose the earliest maximum. Otherwise add Gumbel noise to every
+//! temperature-scaled logit and take the maximum, which draws from the softmax
+//! distribution. The noise depends only on the conversation, the step and the
+//! token ID, so two similar distributions sampled at the same step usually pick
+//! the same token: this is what lets a draft agree with the main model.
 //! Report the selected token's log probability over the full vocabulary at
 //! temperature one so this score describes the underlying distribution.
 
@@ -189,46 +192,301 @@ impl Tagli {
     }
 }
 
-/// Zero weights discarded by top_k and then by top_p. The nucleus is the
-/// shortest probability-ranked prefix reaching top_p of the remaining mass.
-/// Keep each weight at its original index so inverse CDF walks vocabulary order.
-fn applica_tagli(l: &[f32], pesi: &mut [f64], tagli: Tagli) {
-    let n = l.len();
-    let (ak, ap) = (tagli.attivo_k_su(n), tagli.attivo_p());
-    if !ak && !ap {
+/// Pack a candidate so that ascending integer order is descending logit, then
+/// ascending index. Selection then compares keys without reading the row.
+#[inline]
+fn rank_key(v: f32, i: u32) -> u64 {
+    // NaN ranks with -inf to keep the order total. Adding zero turns -0.0 into
+    // 0.0, so the two tie.
+    let v = if v.is_nan() { f32::NEG_INFINITY } else { v + 0.0 };
+    let bits = v.to_bits();
+    let ascending = if bits >> 31 == 1 { !bits } else { bits | 0x8000_0000 };
+    ((!ascending as u64) << 32) | i as u64
+}
+
+/// First size of the ranked prefix examined for top_p. It grows fourfold.
+const NUCLEUS_PREFIX: usize = 64;
+
+/// Bound on the relative error of `fast_mass`, from the exponential, the f32
+/// argument and the short f32 sums.
+const FAST_MASS_ERROR: f64 = 1e-4;
+
+/// The weight of a token relative to the maximum m of its row. NaN weighs nothing.
+#[inline]
+fn weight(v: f32, m: f64, t: f64) -> f64 {
+    let w = ((v as f64 - m) / t).exp();
+    if w.is_nan() { 0.0 } else { w }
+}
+
+/// Approximate total weight of a row, several times faster than adding `weight`.
+fn fast_mass(l: &[f32], m: f32, temperature: f32) -> f64 {
+    l.chunks(BLOCCO)
+        .map(|block| {
+            let mut lanes = [0.0f32; 8];
+            let mut it = block.chunks_exact(8);
+            for c in &mut it {
+                for (a, &v) in lanes.iter_mut().zip(c) {
+                    *a += exp_veloce((v - m) / temperature);
+                }
+            }
+            let rest: f32 = it.remainder().iter().map(|&v| exp_veloce((v - m) / temperature)).sum();
+            (lanes.iter().sum::<f32>() + rest) as f64
+        })
+        .sum()
+}
+
+/// Leave in keys the tokens that survive top_k and then top_p, in no useful
+/// order (the index is the low half of each key). The nucleus is the shortest
+/// probability-ranked prefix reaching top_p of the remaining mass, added in
+/// rank order.
+fn survivors(l: &[f32], m: f32, temperature: f32, tagli: Tagli, keys: &mut Vec<u64>) {
+    keys.clear();
+    let cut_k = tagli.attivo_k_su(l.len());
+    keys.extend(l.iter().enumerate().map(|(i, &v)| rank_key(v, i as u32)));
+    if cut_k {
+        let k = tagli.top_k as usize;
+        keys.select_nth_unstable(k - 1);
+        keys.truncate(k);
+    }
+    if !tagli.attivo_p() {
         return;
     }
-    let ord = |a: &u32, b: &u32| l[*b as usize].partial_cmp(&l[*a as usize]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(b));
-    let mut idx: Vec<u32> = (0..n as u32).collect();
-    if ak {
-        let k = tagli.top_k as usize;
-        idx.select_nth_unstable_by(k - 1, ord);
-        idx.truncate(k);
+    let (mf, m, t, p) = (m, m as f64, temperature as f64, tagli.top_p as f64);
+    let w = |key: u64| weight(l[key as u32 as usize], m, t);
+    // The rank-order total is known only after ranking everything, but bounds
+    // on it are usually enough. Try a cheap estimate of the whole row first,
+    // then an exact sum in whatever order the keys are in.
+    if !cut_k && temperature <= 1e34 {
+        let mass = fast_mass(l, mf, temperature);
+        if cut_nucleus(keys, w, p * mass * (1.0 - FAST_MASS_ERROR), p * mass * (1.0 + FAST_MASS_ERROR)) {
+            return;
+        }
     }
-    if ap {
-        idx.sort_by(ord);
-        let tot: f64 = idx.iter().map(|&i| pesi[i as usize]).sum();
-        let soglia = tagli.top_p as f64 * tot;
-        let mut acc = 0.0;
-        let mut tenuti = idx.len();
-        for (j, &i) in idx.iter().enumerate() {
-            acc += pesi[i as usize];
-            if acc >= soglia {
-                tenuti = j + 1;
-                break;
+    let mass: f64 = keys.iter().map(|&k| w(k)).sum();
+    let error = 2.0 * keys.len() as f64 * f64::EPSILON;
+    if cut_nucleus(keys, w, p * mass * (1.0 - error), p * mass * (1.0 + error)) {
+        return;
+    }
+    // The threshold lies within rounding of a partial sum, so settle it with
+    // the rank-order total itself.
+    keys.sort_unstable();
+    let threshold = p * keys.iter().map(|&k| w(k)).sum::<f64>();
+    let mut acc = 0.0;
+    if let Some(j) = keys.iter().position(|&k| {
+        acc += w(k);
+        acc >= threshold
+    }) {
+        keys.truncate(j + 1);
+    }
+}
+
+/// Find the bucket that contains the cutoff by weight, then rank just that
+/// bucket. Buckets are monotone in the logit, and ties remain in one bucket.
+/// A cutoff within rounding error falls back to the rank-order calculation.
+fn bucket_cutoff(l: &[f32], m: f32, temperature: f32, p: f32, keys: &mut Vec<u64>) -> Option<usize> {
+    const BUCKETS: usize = 256;
+    // Few high logits usually mean the short ranked prefix already suffices.
+    let wide = || l.iter().step_by(128).filter(|&&v| v >= m - 8.0 * temperature).take(16).count() == 16;
+    if l.len() < 4096 || !wide() {
+        return None;
+    }
+    // Sample the range to give nearly flat rows finer buckets. Outliers
+    // still contribute to the last bucket, even below this sampled range.
+    let floor = l.iter().step_by(64).copied().fold(m, f32::min).max(m - 32.0 * temperature);
+    if m - floor <= 1e-30 {
+        return None;
+    }
+    let scale = (BUCKETS - 1) as f32 / (m - floor).max(f32::MIN_POSITIVE);
+    let bucket = |v: f32| {
+        // Adding 2^23 rounds the coordinate to the nearest integer, which
+        // fits in the low eight bits of the resulting mantissa.
+        let coordinate = ((m - v) * scale).min((BUCKETS - 1) as f32);
+        ((8_388_608.0 + coordinate).to_bits() as usize) & (BUCKETS - 1)
+    };
+    let (mf, t) = (m as f64, temperature as f64);
+    let inv_t = t.recip();
+    let mut mass = [0.0; BUCKETS];
+    let mut weights = [0.0; BLOCCO];
+    for block in l.chunks(BLOCCO) {
+        for (w, &v) in weights.iter_mut().zip(block) {
+            *w = bucket_weight((v as f64 - mf) * inv_t);
+        }
+        for (&v, &w) in block.iter().zip(&weights) {
+            mass[bucket(v)] += w;
+        }
+    }
+    let total = mass.iter().sum::<f64>();
+    let threshold = p as f64 * total;
+    // Bound the weight approximation and the two different accumulation
+    // orders, in both the threshold and its running sum.
+    let error = total * (2.0e-11 + 4.0 * l.len() as f64 * f64::EPSILON);
+    let (low, high) = (threshold - error, threshold + error);
+    let mut acc = 0.0;
+    let mut cutoff = 0;
+    while cutoff < BUCKETS && acc + mass[cutoff] < low {
+        acc += mass[cutoff];
+        cutoff += 1;
+    }
+    if cutoff == BUCKETS || acc + mass[cutoff] < high {
+        return None;
+    }
+    keys.clear();
+    keys.extend(l.iter().enumerate().filter_map(|(i, &v)| (bucket(v) == cutoff).then(|| rank_key(v, i as u32))));
+    keys.sort_unstable();
+    for &key in keys.iter() {
+        let last = key as u32 as usize;
+        acc += weight(l[last], mf, t);
+        if acc >= low {
+            return (acc >= high).then_some(last);
+        }
+    }
+    None
+}
+
+/// Vectorizable exp for the bucket sums. Range reduction leaves |r| <= ln(2)/2,
+/// where the degree-ten Taylor remainder is below 3e-13. Clipping the low
+/// tail makes a negligible absolute difference since the maximum weighs one.
+#[inline(always)]
+fn bucket_weight(x: f64) -> f64 {
+    let x = x.max(-700.0);
+    const BIAS: f64 = 6_755_399_441_055_744.0;
+    let biased = x * std::f64::consts::LOG2_E + BIAS;
+    let n = biased - BIAS;
+    let r = x - n * std::f64::consts::LN_2;
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let low = (1.0 + r) + r2 * (0.5 + r / 6.0);
+    let mid = (1.0 / 24.0 + r / 120.0) + r2 * (1.0 / 720.0 + r / 5040.0);
+    let high = (1.0 / 40320.0 + r / 362880.0) + r2 / 3628800.0;
+    let p = low + r4 * (mid + r4 * high);
+    let power = (biased.to_bits() << 52).wrapping_add(1023u64 << 52);
+    p * f64::from_bits(power)
+}
+
+/// Truncate keys to the nucleus, knowing only that its threshold lies between
+/// low and high. Return false if a partial sum falls between the two, since
+/// then they do not say where the nucleus ends. Rank only as much of the
+/// vocabulary as needed.
+fn cut_nucleus(keys: &mut Vec<u64>, w: impl Fn(u64) -> f64, low: f64, high: f64) -> bool {
+    let (mut ranked, mut size, mut acc) = (0, NUCLEUS_PREFIX, 0.0f64);
+    while ranked < keys.len() {
+        let end = size.min(keys.len());
+        if end < keys.len() {
+            keys[ranked..].select_nth_unstable(end - ranked - 1);
+        }
+        keys[ranked..end].sort_unstable();
+        for j in ranked..end {
+            acc += w(keys[j]);
+            if acc >= low {
+                if acc < high {
+                    return false;
+                }
+                keys.truncate(j + 1);
+                return true;
             }
         }
-        idx.truncate(tenuti);
+        ranked = end;
+        size *= 4;
     }
-    let mut tenuto = vec![false; n];
-    for &i in &idx {
-        tenuto[i as usize] = true;
-    }
-    for (w, t) in pesi.iter_mut().zip(tenuto) {
-        if !t {
-            *w = 0.0;
+    false
+}
+
+/// Map 64 random bits to the open interval (0, 1).
+#[inline]
+fn open_unit(bits: u64) -> f64 {
+    let u = ((bits >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+    // The highest values round up to one, where the noise would be infinite.
+    u.min(1.0 - f64::EPSILON / 2.0)
+}
+
+/// The uniform draw that belongs to one token at one step.
+#[inline]
+fn token_uniform(step_seed: u64, i: usize) -> f64 {
+    open_unit(token_bits(step_seed, i))
+}
+
+#[inline]
+fn token_bits(step_seed: u64, i: usize) -> u64 {
+    let mut s = step_seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    splitmix64(&mut s)
+}
+
+#[inline]
+fn gumbel(u: f64) -> f64 {
+    -(-u.ln()).ln()
+}
+
+/// No draw from `token_uniform` gives noise this large: the largest is below 37.
+const GUMBEL_BOUND: f64 = 38.0;
+/// Larger than exp(-10) plus the rounding allowance below.
+const EXP_MINUS_10: f64 = 4.6e-5;
+
+/// Return the candidate with the largest perturbed score, and the score.
+/// Ties go to the lower index and NaN scores never win. `top` is the first
+/// maximum of the row and must be among the candidates. Most of a vocabulary
+/// is far below the leader, so skip the logarithms when they cannot change
+/// the result.
+fn gumbel_max(
+    l: &[f32], m: f64, t: f64, step_seed: u64, top: usize,
+    candidates: impl Iterator<Item = usize>, eligible: impl Fn(usize) -> bool,
+) -> (usize, f64) {
+    let mut best = top;
+    let mut best_score = gumbel(token_uniform(step_seed, top));
+    let uniform_bound = |score: f64| ((1.0 - (-score).exp() - f64::EPSILON) * (1u64 << 53) as f64) as u64;
+    let mut lower_uniform = uniform_bound(best_score);
+    for i in candidates {
+        let bits = token_bits(step_seed, i);
+        // Even a maximum logit needs this much uniform noise to catch up.
+        if bits >> 11 < lower_uniform || !eligible(i) {
+            continue;
+        }
+        let scaled = (l[i] as f64 - m) / t;
+        // The noise this token needs to catch up.
+        let needed = best_score - scaled;
+        if needed >= GUMBEL_BOUND {
+            continue;
+        }
+        let u = open_unit(bits);
+        // gumbel(u) < needed when u < exp(-exp(-needed)), and exp(-x) > 1 - x.
+        // Past 10 most draws are settled without computing exp(-needed), and
+        // the epsilon keeps rounding on the safe side.
+        if needed > 10.0 && (u <= 1.0 - EXP_MINUS_10 || u <= 1.0 - (-needed).exp() - f64::EPSILON) {
+            continue;
+        }
+        let score = scaled + gumbel(u);
+        if score > best_score || (score == best_score && i < best) {
+            best = i;
+            best_score = score;
+            lower_uniform = uniform_bound(score);
         }
     }
+    (best, best_score)
+}
+
+/// Draw at a positive temperature. Return the winner and its score, and tell
+/// whether `reported` survived the cutoffs.
+fn draw(l: &[f32], mf: f32, temperature: f32, root_seed: u64, step: u32, tagli: Tagli, reported: Option<usize>) -> Result<(usize, f64, bool), String> {
+    let top = indice_del_massimo(l, mf).ok_or("no maximum found")?;
+    let (m, t) = (mf as f64, temperature as f64);
+    let step_seed = seed(root_seed, step);
+    let cut_k = tagli.attivo_k_su(l.len());
+    if !cut_k && !tagli.attivo_p() {
+        let (token, score) = gumbel_max(l, m, t, step_seed, top, 0..l.len(), |_| true);
+        return Ok((token, score, true));
+    }
+    RANKS.with(|r| {
+        let keys = &mut *r.borrow_mut();
+        let cutoff = if cut_k { None } else { bucket_cutoff(l, mf, temperature, tagli.top_p, keys) };
+        if let Some(last) = cutoff {
+            let eligible = |i: usize| l[i] > l[last] || l[i] == l[last] && i <= last;
+            let (token, score) = gumbel_max(l, m, t, step_seed, top, 0..l.len(), eligible);
+            return Ok((token, score, reported.is_none_or(eligible)));
+        }
+        survivors(l, mf, temperature, tagli, keys);
+        let (token, score) = gumbel_max(l, m, t, step_seed, top, keys.iter().map(|&k| k as u32 as usize), |_| true);
+        let kept = reported.is_none_or(|r| keys.iter().any(|&k| k as u32 as usize == r));
+        Ok((token, score, kept))
+    })
 }
 
 /// Sample one row and return its token and unadjusted log probability.
@@ -248,28 +506,7 @@ fn campiona_(l: &[f32], temperature: f32, root_seed: u64, step: u32, tagli: Tagl
     let tok = if temperature <= 0.0 {
         indice_del_massimo(l, mf).ok_or("no maximum found")?
     } else {
-        let t = temperature as f64;
-        let m = mf as f64;
-        PESI.with(|p| {
-            let mut pesi = p.borrow_mut();
-            pesi.clear();
-            pesi.extend(l.iter().map(|&v| ((v as f64 - m) / t).exp()));
-            applica_tagli(l, &mut pesi, tagli);
-            let tot: f64 = pesi.iter().sum();
-            let mut st = seed(root_seed, step);
-            let u = (splitmix64(&mut st) >> 11) as f64 / (1u64 << 53) as f64 * tot;
-            let mut acc = 0.0;
-            // A rounding residue at the end of the CDF belongs to the last surviving token.
-            let mut scelto = if tagli.nessuno() { l.len() - 1 } else { pesi.iter().rposition(|&w| w > 0.0).unwrap_or(l.len() - 1) };
-            for (i, w) in pesi.iter().enumerate() {
-                acc += w;
-                if u < acc {
-                    scelto = i;
-                    break;
-                }
-            }
-            scelto
-        })
+        draw(l, mf, temperature, root_seed, step, tagli, None)?.0
     };
     Ok((tok, (l[tok] as f64 - logsumexp_con_max(l, mf)) as f32))
 }
@@ -279,9 +516,11 @@ fn campiona_(l: &[f32], temperature: f32, root_seed: u64, step: u32, tagli: Tagl
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PosSeme {
     pub discorda: bool,
-    /// On disagreement, measure the normalized distance from the draw to the
-    /// reported token's CDF interval. Greedy sampling uses the difference in
-    /// probabilities. A small margin can result from small numerical differences.
+    /// On disagreement, measure how far the reported token was from winning.
+    /// At positive temperature it is 1 - exp(-d), where d is how much its logit
+    /// would have had to grow, and 1 if the cutoffs excluded it. Greedy sampling
+    /// uses the difference in probabilities. A small margin can result from
+    /// small numerical differences.
     pub margine: f32,
 }
 
@@ -306,41 +545,20 @@ pub fn controlla_seme_tagli(l: &[f32], temperature: f32, root_seed: u64, step: u
         let (pa, pr) = ((l[am] as f64 - lse).exp(), (l[riportato] as f64 - lse).exp());
         return Ok(PosSeme { discorda: true, margine: (pa - pr).max(0.0) as f32 });
     }
+    let (winner, best_score, kept) = draw(l, mf, temperature, root_seed, step, tagli, Some(riportato))?;
+    if !kept {
+        return Ok(PosSeme { discorda: true, margine: 1.0 });
+    }
+    if winner == riportato {
+        return Ok(PosSeme { discorda: false, margine: 0.0 });
+    }
     let t = temperature as f64;
-    let m = mf as f64;
-    PESI.with(|p| {
-        let mut pesi = p.borrow_mut();
-        pesi.clear();
-        pesi.extend(l.iter().map(|&v| ((v as f64 - m) / t).exp()));
-        applica_tagli(l, &mut pesi, tagli);
-        let tot: f64 = pesi.iter().sum();
-        let mut st = seed(root_seed, step);
-        let u = (splitmix64(&mut st) >> 11) as f64 / (1u64 << 53) as f64 * tot;
-        let last = if tagli.nessuno() { l.len() - 1 } else { pesi.iter().rposition(|&w| w > 0.0).unwrap_or(l.len() - 1) };
-        let (mut acc, mut scelto, mut lo, mut hi) = (0.0f64, last, 0.0f64, 0.0f64);
-        let mut trovato = false;
-        for (i, w) in pesi.iter().enumerate() {
-            if i == riportato {
-                lo = acc;
-            }
-            acc += w;
-            if i == riportato {
-                hi = acc;
-            }
-            if !trovato && u < acc {
-                scelto = i;
-                trovato = true;
-            }
-            if trovato && i >= riportato {
-                break;
-            }
-        }
-        if scelto == riportato {
-            return Ok(PosSeme { discorda: false, margine: 0.0 });
-        }
-        let dist = if u < lo { lo - u } else { u - hi };
-        Ok(PosSeme { discorda: true, margine: (dist / tot).max(0.0) as f32 })
-    })
+    let score = (l[riportato] as f64 - mf as f64) / t + gumbel(token_uniform(seed(root_seed, step), riportato));
+    if score.is_nan() {
+        return Ok(PosSeme { discorda: true, margine: 1.0 });
+    }
+    let gap = (best_score - score).max(0.0);
+    Ok(PosSeme { discorda: true, margine: (1.0 - (-gap * t).exp()).clamp(0.0, 1.0) as f32 })
 }
 
 /// Test helper that deterministically substitutes the highest-scoring other
@@ -368,8 +586,8 @@ pub fn pilota(l: &[f32], scelto: usize, root_seed: u64, step: u32, frazione: f64
 }
 
 thread_local! {
-    /// Keep softmax scratch space per thread so sampling can reuse the allocation.
-    static PESI: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Rank keys, kept per thread so sampling reuses the allocation.
+    static RANKS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub type ParamRiga = (f32, u64, u32);
@@ -594,27 +812,57 @@ mod test {
         m as f64 + tot.ln()
     }
 
-    fn campiona_vecchio(l: &[f32], temperature: f32, root_seed: u64, step: u32) -> (usize, f32) {
-        let tok = if temperature <= 0.0 {
-            argmax_vecchio(l)
-        } else {
-            let t = temperature as f64;
+    /// Cutoffs by ranking the whole vocabulary.
+    fn survivors_by_full_sort(l: &[f32], temperature: f32, tagli: Tagli) -> Vec<usize> {
+        let key = |i: usize| if l[i].is_nan() { f32::NEG_INFINITY } else { l[i] };
+        let mut idx: Vec<usize> = (0..l.len()).collect();
+        idx.sort_by(|&a, &b| key(b).partial_cmp(&key(a)).unwrap().then(a.cmp(&b)));
+        if tagli.attivo_k_su(l.len()) {
+            idx.truncate(tagli.top_k as usize);
+        }
+        if tagli.attivo_p() {
             let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
-            let pesi: Vec<f64> = l.iter().map(|&v| ((v as f64 - m) / t).exp()).collect();
-            let tot: f64 = pesi.iter().sum();
-            let mut st = seed(root_seed, step);
-            let u = (splitmix64(&mut st) >> 11) as f64 / (1u64 << 53) as f64 * tot;
+            let w = |i: usize| {
+                let w = ((l[i] as f64 - m) / temperature as f64).exp();
+                if w.is_nan() { 0.0 } else { w }
+            };
+            let total: f64 = idx.iter().map(|&i| w(i)).sum();
+            let threshold = tagli.top_p as f64 * total;
             let mut acc = 0.0;
-            let mut scelto = l.len() - 1;
-            for (i, w) in pesi.iter().enumerate() {
-                acc += w;
-                if u < acc {
-                    scelto = i;
-                    break;
-                }
+            if let Some(j) = idx.iter().position(|&i| {
+                acc += w(i);
+                acc >= threshold
+            }) {
+                idx.truncate(j + 1);
             }
-            scelto
-        };
+        }
+        idx.sort_unstable();
+        idx
+    }
+
+    /// Gumbel-max with no shortcut: every survivor gets its noise.
+    fn token_by_brute_force(l: &[f32], temperature: f32, root_seed: u64, step: u32, tagli: Tagli) -> usize {
+        if temperature <= 0.0 {
+            return argmax_vecchio(l);
+        }
+        let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let step_seed = seed(root_seed, step);
+        let mut best: Option<(usize, f64)> = None;
+        let cut = tagli.attivo_k_su(l.len()) || tagli.attivo_p();
+        let kept = if cut { survivors_by_full_sort(l, temperature, tagli) } else { (0..l.len()).collect() };
+        for i in kept {
+            let mut s = step_seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let u = (((splitmix64(&mut s) >> 11) as f64 + 0.5) / (1u64 << 53) as f64).min(1.0 - f64::EPSILON / 2.0);
+            let score = (l[i] as f64 - m) / temperature as f64 + -(-u.ln()).ln();
+            if !score.is_nan() && best.is_none_or(|(_, b)| score > b) {
+                best = Some((i, score));
+            }
+        }
+        best.unwrap().0
+    }
+
+    fn reference(l: &[f32], temperature: f32, root_seed: u64, step: u32) -> (usize, f32) {
+        let tok = token_by_brute_force(l, temperature, root_seed, step, Tagli::default());
         (tok, (l[tok] as f64 - logsumexp_vecchio(l)) as f32)
     }
 
@@ -643,7 +891,7 @@ mod test {
         for i in 0..200usize {
             let l = riga_tipo(1000 + i as u64 * 7919, VOCE, i % 5);
             let temp = temps[(i / 5) % 4];
-            let (a, b) = (sampling(&l, temp, 3 + i as u64, i as u32).unwrap(), campiona_vecchio(&l, temp, 3 + i as u64, i as u32));
+            let (a, b) = (sampling(&l, temp, 3 + i as u64, i as u32).unwrap(), reference(&l, temp, 3 + i as u64, i as u32));
             assert_eq!(a.0, b.0, "token at row {i}, T={temp}");
             assert_eq!(a.1.to_bits(), b.1.to_bits(), "log probability at row {i}, T={temp}");
             assert_eq!(argmax(&l), argmax_vecchio(&l), "argmax at row {i}");
@@ -654,7 +902,7 @@ mod test {
             for kind in 0..5 {
                 let l = riga_tipo(n as u64 + kind as u64, n, kind);
                 for &temp in &temps {
-                    assert_eq!(sampling(&l, temp, 5, 1).unwrap(), campiona_vecchio(&l, temp, 5, 1), "n={n} tipo={kind} T={temp}");
+                    assert_eq!(sampling(&l, temp, 5, 1).unwrap(), reference(&l, temp, 5, 1), "n={n} tipo={kind} T={temp}");
                 }
             }
             let tutte_meno_inf = vec![f32::NEG_INFINITY; n];
@@ -669,7 +917,7 @@ mod test {
                     continue; 
                 }
                 for &temp in &[0.0f32, 0.8] {
-                    let (a, b) = (sampling(l, temp, 5, 1).unwrap(), campiona_vecchio(l, temp, 5, 1));
+                    let (a, b) = (sampling(l, temp, 5, 1).unwrap(), reference(l, temp, 5, 1));
                     assert_eq!(a.0, b.0);
                     assert_eq!(a.1.to_bits(), b.1.to_bits());
                 }
@@ -713,37 +961,13 @@ mod test {
         (0..n).map(|_| (splitmix64(st) >> 40) as f32 / (1u64 << 24) as f32 * 12.0 - 6.0).collect()
     }
 
-    /// Uncut sampling oracle for checking bit-for-bit equivalence.
-    fn campiona_ante_c6(l: &[f32], temperature: f32, root_seed: u64, step: u32) -> (usize, f32) {
-        let mf = riga_valida(l).unwrap();
-        let tok = if temperature <= 0.0 {
-            indice_del_massimo(l, mf).unwrap()
-        } else {
-            let (t, m) = (temperature as f64, mf as f64);
-            let pesi: Vec<f64> = l.iter().map(|&v| ((v as f64 - m) / t).exp()).collect();
-            let tot: f64 = pesi.iter().sum();
-            let mut st = seed(root_seed, step);
-            let u = (splitmix64(&mut st) >> 11) as f64 / (1u64 << 53) as f64 * tot;
-            let (mut acc, mut scelto) = (0.0, l.len() - 1);
-            for (i, w) in pesi.iter().enumerate() {
-                acc += w;
-                if u < acc {
-                    scelto = i;
-                    break;
-                }
-            }
-            scelto
-        };
-        (tok, (l[tok] as f64 - logsumexp_con_max(l, mf)) as f32)
-    }
-
     #[test]
     fn sampling_without_cutoffs_matches_reference_for_1000_rows() {
         let mut st = 42u64;
         for r in 0..1000u32 {
             let l = riga_casuale(&mut st, 50 + (r as usize % 300));
             let temp = [0.0f32, 0.3, 0.8, 1.0, 1.7][r as usize % 5];
-            let vecchio = campiona_ante_c6(&l, temp, 1000 + r as u64, r);
+            let vecchio = reference(&l, temp, 1000 + r as u64, r);
             for tagli in [Tagli::default(), Tagli { top_p: 1.0, top_k: 0 }, Tagli { top_p: 2.0, top_k: 0 }, Tagli { top_p: 0.0, top_k: 100_000 }] {
                 let new = campiona_tagli(&l, temp, 1000 + r as u64, r, tagli).unwrap();
                 assert_eq!(new.0, vecchio.0, "row {r}");
@@ -847,6 +1071,189 @@ mod test {
             let a = controlla_seme(&l, 0.9, 321, step, tok).unwrap();
             let b = controlla_seme_tagli(&l, 0.9, 321, step, tok, Tagli::default()).unwrap();
             assert_eq!(a, b);
+        }
+    }
+
+    fn survivors_of(l: &[f32], temperature: f32, tagli: Tagli) -> Vec<usize> {
+        let m = riga_valida(l).unwrap();
+        let mut keys = Vec::new();
+        if !tagli.attivo_k_su(l.len()) && tagli.attivo_p() {
+            if let Some(last) = bucket_cutoff(l, m, temperature, tagli.top_p, &mut keys) {
+                return l.iter().enumerate().filter_map(|(i, &v)| {
+                    (v > l[last] || v == l[last] && i <= last).then_some(i)
+                }).collect();
+            }
+        }
+        survivors(l, m, temperature, tagli, &mut keys);
+        let mut out: Vec<usize> = keys.iter().map(|&k| k as u32 as usize).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Rows that stress ranking: random, tied, with -inf, flat, peaked, with
+    /// NaN and signed zeros.
+    fn hard_row(seed: u64, n: usize, kind: usize) -> Vec<f32> {
+        let mut l = riga_tipo(seed, n, kind % 5);
+        match kind {
+            5 => l.iter_mut().for_each(|v| *v = 0.25),
+            6 => l.iter_mut().for_each(|v| *v *= 1e-3),
+            7 => l[n / 3] = 60.0,
+            8 => {
+                for (i, v) in l.iter_mut().enumerate() {
+                    if i % 7 == 3 {
+                        *v = f32::NAN;
+                    } else if i % 11 == 0 {
+                        *v = if i % 2 == 0 { 0.0 } else { -0.0 };
+                    }
+                }
+                l[0] = 1.0;
+            }
+            // Few levels, so exact partial sums can equal the threshold.
+            9 => l.iter_mut().enumerate().for_each(|(i, v)| *v = if i % 2 == 0 { 0.0 } else { -200.0 }),
+            _ => {}
+        }
+        l
+    }
+
+    #[test]
+    fn partial_nucleus_matches_full_sort() {
+        const CLOSEST_TO_ONE: f32 = 0.999_999_94;
+        let ps = [1e-6f32, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0.999_999, CLOSEST_TO_ONE];
+        let check = |l: &[f32], temp: f32, tagli: Tagli| {
+            assert_eq!(survivors_of(l, temp, tagli), survivors_by_full_sort(l, temp, tagli), "n={} T={temp} {tagli:?}", l.len());
+        };
+        for &n in &[1usize, 2, 63, 64, 65, 256, 257, 1000, 1025, 5000] {
+            for kind in 0..10 {
+                let l = hard_row(n as u64 * 31 + kind as u64, n, kind);
+                if riga_valida(&l).is_err() {
+                    continue;
+                }
+                for &temp in &[0.1f32, 0.7, 1.0, 5.0] {
+                    for &top_p in &ps {
+                        for top_k in [0u32, 5, 300] {
+                            check(&l, temp, Tagli { top_p, top_k });
+                        }
+                    }
+                }
+            }
+        }
+        for kind in 0..10 {
+            let l = hard_row(77 + kind as u64, 248_320, kind);
+            for top_p in [0.5f32, 0.9, CLOSEST_TO_ONE] {
+                check(&l, 0.7, Tagli { top_p, top_k: 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn fast_mass_stays_within_its_error_bound() {
+        for kind in 0..10 {
+            for n in [1usize, 7, 255, 256, 257, 5000, 248_320] {
+                let l = hard_row(5 + kind as u64, n, kind);
+                let Ok(m) = riga_valida(&l) else { continue };
+                for temp in [1e-3f32, 0.1, 0.7, 1.0, 5.0, 100.0] {
+                    let exact: f64 = l.iter().map(|&v| weight(v, m as f64, temp as f64)).sum();
+                    let fast = fast_mass(&l, m, temp);
+                    assert!((fast - exact).abs() <= 0.5 * FAST_MASS_ERROR * exact, "kind {kind}, n={n}, T={temp}: {fast} vs {exact}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn noise_stays_finite_at_both_ends_of_the_hash() {
+        for bits in [0u64, 1 << 11, u64::MAX - (1 << 11), u64::MAX] {
+            let u = open_unit(bits);
+            assert!(u > 0.0 && u < 1.0, "{bits:x}: {u}");
+            assert!(gumbel(u).is_finite() && gumbel(u) < GUMBEL_BOUND, "{bits:x}: {}", gumbel(u));
+        }
+    }
+
+    #[test]
+    fn pruned_gumbel_matches_brute_force() {
+        let temps = [0.1f32, 0.3, 0.7, 1.0, 2.0, 5.0];
+        let mut st = 99u64;
+        for r in 0..6000u32 {
+            let n = 1 + (splitmix64(&mut st) % 700) as usize;
+            let mut l = hard_row(splitmix64(&mut st), n, r as usize % 10);
+            // Spread the rows so the gaps to the leader cover every shortcut.
+            let scale = [0.1f32, 1.0, 3.0, 10.0][r as usize / 10 % 4];
+            l.iter_mut().for_each(|v| *v *= scale);
+            if riga_valida(&l).is_err() {
+                continue;
+            }
+            let temp = temps[r as usize % temps.len()];
+            for tagli in [Tagli::default(), Tagli { top_p: 0.9, top_k: 0 }, Tagli { top_p: 0.0, top_k: 40 }] {
+                let got = campiona_tagli(&l, temp, 4242, r, tagli).unwrap().0;
+                assert_eq!(got, token_by_brute_force(&l, temp, 4242, r, tagli), "row {r}, n={n}, T={temp}, {tagli:?}");
+            }
+        }
+        // A leader followed by a crowd at a fixed distance: the crowd wins
+        // rarely, and the shortcuts must keep every one of those wins.
+        for gap in [9.0f32, 10.5, 12.0, 15.0, 20.0, 36.0, 40.0] {
+            let mut l = vec![0.0f32; 50_000];
+            l[100] = gap;
+            for step in 0..40u32 {
+                let got = campiona_tagli(&l, 1.0, 7, step, Tagli::default()).unwrap().0;
+                assert_eq!(got, token_by_brute_force(&l, 1.0, 7, step, Tagli::default()), "gap {gap}, step {step}");
+            }
+        }
+    }
+
+    /// Chi-square of the draws against the softmax over the surviving tokens.
+    #[test]
+    fn gumbel_draws_follow_softmax() {
+        const DRAWS: u32 = 200_000;
+        let l = [2.0f32, 1.0, 0.5, 0.0, -0.5, 1.5, -1.0, 0.8, -2.0, 0.3];
+        let temp = 0.7f32;
+        // Critical value at one in a thousand for each number of degrees of freedom.
+        let critical = [0.0, 10.83, 13.82, 16.27, 18.47, 20.52, 22.46, 24.32, 26.12, 27.88];
+        for tagli in [Tagli::default(), Tagli { top_p: 0.0, top_k: 4 }, Tagli { top_p: 0.8, top_k: 0 }, Tagli { top_p: 0.9, top_k: 5 }] {
+            let kept = survivors_by_full_sort(&l, temp, tagli);
+            let mass: Vec<f64> = kept.iter().map(|&i| (l[i] as f64 / temp as f64).exp()).collect();
+            let total: f64 = mass.iter().sum();
+            let mut seen = [0u32; 10];
+            for step in 0..DRAWS {
+                seen[campiona_tagli(&l, temp, 31, step, tagli).unwrap().0] += 1;
+            }
+            assert_eq!(kept.iter().map(|&i| seen[i]).sum::<u32>(), DRAWS, "{tagli:?}: a cut token was drawn");
+            let chi: f64 = kept.iter().zip(&mass).map(|(&i, w)| {
+                let expected = w / total * DRAWS as f64;
+                (seen[i] as f64 - expected).powi(2) / expected
+            }).sum();
+            println!("{tagli:?}: {} survivors, chi-square {chi:.2}", kept.len());
+            assert!(chi < critical[kept.len() - 1], "{tagli:?}: chi-square {chi}");
+        }
+    }
+
+    /// Cost of one row with top_p and no top_k on a large vocabulary. Run in
+    /// release mode: cargo test --release -- --ignored nucleus_benchmark
+    #[test]
+    #[ignore]
+    fn nucleus_benchmark() {
+        use std::time::Instant;
+        const VOCAB: usize = 248_320;
+        let tagli = Tagli { top_p: 0.9, top_k: 0 };
+        let mut st = 1u64;
+        let mut unit = || (splitmix64(&mut st) >> 40) as f32 / (1u64 << 24) as f32;
+        // A model's row has a few likely tokens over a long low tail. The other
+        // two shapes grow the nucleus to thousands and to most of the vocabulary.
+        let peaked: Vec<f32> = (0..VOCAB).map(|i| unit() * 8.0 - 4.0 + if i % 9973 == 5 { 14.0 } else { 0.0 }).collect();
+        let wide: Vec<f32> = (0..VOCAB).map(|_| unit() * 20.0 - 10.0).collect();
+        let flat: Vec<f32> = (0..VOCAB).map(|_| unit() * 0.1).collect();
+        for (name, l) in [("peaked", &peaked), ("wide", &wide), ("flat", &flat)] {
+            for temp in [0.7f32, 1.0] {
+                const ROUNDS: u32 = 50;
+                let t0 = Instant::now();
+                for step in 0..ROUNDS {
+                    std::hint::black_box(campiona_tagli(std::hint::black_box(l), temp, 3, step, tagli).unwrap());
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0 / ROUNDS as f64;
+                println!("{name:6} T={temp:.1} top_p=0.9: nucleus {} tokens, {ms:.6} ms per row", survivors_of(l, temp, tagli).len());
+                if !cfg!(debug_assertions) {
+                    assert!(ms <= 3.0, "{name}: {ms:.6} ms per row");
+                }
+            }
         }
     }
 }

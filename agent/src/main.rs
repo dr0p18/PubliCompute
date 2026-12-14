@@ -520,6 +520,10 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
             .then(|| selected(&initial, args.selected_model.as_deref())),
         revision: 0,
     })?;
+    // Explicit weights given at startup are never replaced.
+    if from_store {
+        contribution.refresh_model()?;
+    }
     let startup_preference = contribution.preference();
     let telemetria_gpu = Arc::new(gpu::Telemetria::default());
     let stage_only = matches!(args.engine, EngineArg::Stages);
@@ -1318,6 +1322,29 @@ mod tests {
         assert_eq!(updated.modo, PreferenceMode::Free);
         assert!(updated.model.is_none());
         assert!(store.installed(model).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_keeps_use_without_restoring_stale_weights() {
+        let dir = stages::tests::tempdir("stale-weights");
+        let store = models::Store::new(&dir);
+        store.prepare().unwrap();
+        let model = &models::MANIFEST[0];
+        let stale = ModelSelection { weights_sha256: Some("0".repeat(64)), ..ModelSelection::from(model) };
+        let active = models::ActiveModel { model: stale.clone(), use_revision: None };
+        std::fs::write(dir.join("active-model.json"), serde_json::to_vec(&active).unwrap()).unwrap();
+        let initial = Preference { modo: PreferenceMode::Usage, model: Some(stale), revision: 0 };
+        let contribution = Contribution::open(&dir, initial).unwrap();
+
+        contribution.refresh_model().unwrap();
+        let preference = contribution.preference();
+        assert_eq!(preference.model, Some(ModelSelection::from(model)));
+        let weights = verify_startup_weights(&store, true, Ok(ModelRef::default()), None, Some(&preference)).unwrap();
+        assert_eq!(weights.model, ModelRef::default());
+        assert!(weights.paths.is_none() && weights.restored.is_none() && weights.error.is_none());
+        assert!(!store.installed(model).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

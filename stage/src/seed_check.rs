@@ -1,5 +1,5 @@
 //! Replay the tail's seeded samples with the verifier's logits and count
-//! disagreements. A mismatch near a probability boundary can come from
+//! disagreements. A mismatch between two nearly tied tokens can come from
 //! rounding, so only margins above the configured tolerance count toward
 //! rejection. Aggregate margins and counts across responses for the
 //! sequential check.
@@ -233,18 +233,18 @@ mod test {
 
     #[test]
     fn near_tie_mismatch_is_not_suspicious() {
-        // Place a draw near a CDF boundary and perturb one logit. This can change
-        // the selected token while leaving the margin below the counting threshold.
+        // Two tied tokens: perturbing one logit can change the winner of a close
+        // draw while leaving the margin below the counting threshold.
         let radice = 42u64;
         let base = [-50.0f32, 0.0, 0.0, -50.0];
         // Find a step where the tail picks 1.
         let step = (0..200u32).find(|&s| sampling(&base, 1.0, radice, s).unwrap().0 == 1).unwrap();
-        // The verifier sees token 1 as a little less probable than token 2, shifting the boundary by ~0.5*1e-6.
+        // The verifier sees token 1 as a little less probable than token 2.
         let verif = [-50.0f32, -1e-6, 0.0, -50.0];
         let c = controlla_seme(&verif, 1.0, radice, step, 1).unwrap();
         // Either it matches or the margin is tiny. Neither is suspicious at tolerance 1e-3.
         assert!(!c.discorda || c.margine < 1e-3, "{c:?}");
-        // Construct explicitly: u lands just past the boundary.
+        // Construct explicitly: find a draw that the perturbation overturns.
         let mut trovato = false;
         for step in 0..5000u32 {
             let (a, _) = sampling(&base, 1.0, radice, step).unwrap();
@@ -255,7 +255,7 @@ mod test {
                 let v = [-50.0f32, -d, 0.0, -50.0];
                 let c = controlla_seme(&v, 1.0, radice, step, 1).unwrap();
                 if c.discorda {
-                    // Shift the boundary by d. The margin cannot exceed ~d/2 (probability of token 1 ~0.5).
+                    // The logit moved by d, so the margin cannot exceed d.
                     assert!(c.margine as f64 <= d as f64, "d={d} {c:?}");
                     assert!(conta(&[c], 1e-1).sospette == 0);
                     trovato = true;

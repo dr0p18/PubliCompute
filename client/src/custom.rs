@@ -26,7 +26,7 @@ pub(crate) struct Model {
     pub id: String,
     kind: String,
     display_name: String,
-    architecture: String,
+    pub(crate) architecture: String,
     repo: Option<String>,
     quantization: String,
     license: String,
@@ -310,7 +310,7 @@ fn room_status(socket: &Socket, account: &Account) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-fn normalize_model(id: &str) -> &str {
+pub(crate) fn normalize_model(id: &str) -> &str {
     if id == "qwen4" {
         QWEN
     } else {

@@ -7,8 +7,13 @@
 //! Each group has at most one generation step in flight. The scheduler
 //! consumes group replies in send order to keep batch membership independent
 //! of network timing. Admission can send one prompt block between steps,
-//! and consumes the first token at a configured round. Round-robin startup
-//! prefill can instead finish every initial prompt before generation.
+//! and takes the first token from a configured round on. By default it never
+//! waits for that token, or for room on the prefill link, while a step is in
+//! flight: a long prompt must not stall the other conversations. An explicit
+//! first-token delay instead waits for the token at exactly that round and
+//! does not pace prefill, so batch membership does not depend on the network
+//! and runs can be compared bit for bit. Round-robin startup prefill can
+//! finish every initial prompt before generation.
 //!
 //! A conversation fault restarts only that conversation. A link fault or an
 //! overdue reply triggers recovery for the whole chain. Recovery opens a
@@ -110,8 +115,10 @@ pub struct HeadOptions {
     /// Deterministic arrivals (`--arrivals`): number of completed generation steps before each conversation arrives.
     pub arrivi: Option<String>,
     /// Number of admission rounds between the final prefill block and consuming
-    /// its first token. Zero chooses twice the group count, with a minimum of two.
-    /// One waits for the token in the next admission round.
+    /// its first token. Zero chooses twice the group count, with a minimum of two,
+    /// and never stalls steps in flight: a token that is not there yet is taken
+    /// later. A positive value fixes the round and waits for the token there,
+    /// which makes batch membership independent of network timing.
     pub ritardo_primo: u64,
     /// Choose FIFO admission or round-robin startup prefill. The reference uses
     /// the same setting to match batch shapes.
@@ -122,8 +129,8 @@ pub struct HeadOptions {
     pub service_pipe: bool,
     pub park_ttl_s: u32,
     pub park_grace_s: u32,
-    /// Maximum speculative rows per conversation and step. Zero disables drafts.
-    /// Set the same limit on every stage so recurrent snapshots cover any rewind.
+    /// Maximum MTP or standalone lookup depth. Zero disables drafts.
+    /// All stages need the same setting to cover rewinds.
     pub max_draft_tokens: u32,
     /// Draft no more rows once a `Step` hits this row cap (`--draft-max-rows`, default 64).
     pub max_draft_rows: usize,
@@ -134,10 +141,16 @@ pub struct HeadOptions {
     /// Choose prompt lookup or tail proposals. Tail drafting requires the
     /// capability in the token handshake and the prompt token IDs in Blocco.
     pub draft_source: DraftSource,
+    /// Minimum exact match for prompt lookup alongside MTP. Zero disables it.
+    pub lookup_min_match: usize,
     /// TEST ONLY (`--test-mtp-depth N`): ask for N MTP drafts each step regardless of the head's row cap or adaptive
     /// K. With `--draft-max-rows 1`, the tail builds the full chain and the head sends no draft rows.
     /// The cache then holds only verified rows, giving reference logits for a run with rejections. 0 = off.
     pub mtp_k_prova: u32,
+    /// Optional directory for raw FP16 prefill/decode activation dumps written on clean exit.
+    pub dump_activations_dir: Option<String>,
+    /// Per-phase in-memory cap in MiB for activation dumps (default 64, 0 disables).
+    pub dump_activations_max_mib: usize,
 }
 
 /// Quantize `state` (rows × `n_embd`) to int8 with a scale per row (max|x| / 127, round to nearest) and
@@ -674,11 +687,20 @@ impl Conv {
 
 /// Service is idle: no live conversations, no steps in flight and no admission in progress.
 #[allow(clippy::too_many_arguments)]
-fn service_idle(convs: &[Conv], serv_vive: &[usize], in_volo: &VecDeque<usize>, corrente: Option<usize>, attesa_primo: &VecDeque<(usize, u64)>, amm: &Admission) -> bool {
+fn service_idle(
+    convs: &[Conv],
+    serv_vive: &[usize],
+    in_volo: &VecDeque<usize>,
+    corrente: Option<usize>,
+    attesa_primo: &VecDeque<(usize, u64, Instant)>,
+    riprovare: &VecDeque<usize>,
+    amm: &Admission,
+) -> bool {
     serv_vive.is_empty()
         && in_volo.is_empty()
         && corrente.is_none()
         && attesa_primo.is_empty()
+        && riprovare.is_empty()
         && !amm.pendenti()
         && amm.occupati() == 0
         && convs.iter().all(|c| c.done.is_some())
@@ -718,9 +740,14 @@ struct Head<'a> {
     passi: u64,
     /// Admission prefilling: `Open` sent, blocks remain.
     corrente: Option<usize>,
-    /// Admissions with all blocks sent and awaiting first token: (conversation, admission round).
-    attesa_primo: VecDeque<(usize, u64)>,
+    /// Cold prefill replays queued for paced admission (already holding a slot).
+    riprovare: VecDeque<usize>,
+    /// Admissions with all blocks sent and awaiting first token: (conversation, admission round, time
+    /// the last block was queued).
+    attesa_primo: VecDeque<(usize, u64, Instant)>,
     giro_amm: u64,
+    /// While the next prefill block is held back: queued bytes and when the queue last shrank.
+    prefill_fermo: Option<(usize, Instant)>,
     /// Measurements: time of last consumed group Token, whether a block was sent or first token awaited between group
     /// Tokens, and intervals (ms) between consecutive Tokens with and without interleaved prefill.
     ultimo_cons: Option<Instant>,
@@ -744,6 +771,7 @@ struct Head<'a> {
     parked: HashMap<u32, Parked>,
     slot_generation: u64,
     chain_epoch: u64,
+    activation_dump: Option<crate::activation_dump::ActivationDump>,
 }
 
 impl<'a> Head<'a> {
@@ -756,13 +784,34 @@ impl<'a> Head<'a> {
         let mut seed = [0; 8];
         SystemRandom::new().fill(&mut seed).map_err(|_| "could not initialize the chain epoch")?;
         let chain_epoch = (u64::from_le_bytes(seed) >> 1).max(1);
-        let head = Head { m, o, network, convs, valle, pronti: Vec::new(), t0: Instant::now(), esp: Vec::new(), top: Vec::new(), ctl_seme: Vec::new(), episodio: 0, tempi_stadi: Default::default(), rotta: false, registrati: 0, round: Vec::new(), in_volo: VecDeque::new(), membri_volo: Vec::new(), gen_avviata: false, amm, passi: 0, corrente: None, attesa_primo: VecDeque::new(), giro_amm: 0, ultimo_cons: None, lavoro_amm: false, int_con: Vec::new(), int_senza: Vec::new(), mis: Default::default(), prot: Protezioni::default(), serv: None, serv_vive: Vec::new(), serv_stato: None, prossimo_conv, posti_tot: slots, bozza_tot: ContatoriBozza::default(), park_enabled, parked: HashMap::new(), slot_generation: 0, chain_epoch };
+        let activation_dump = match (&o.dump_activations_dir, &valle) {
+            (Some(dir), Downstream::Rete(_)) if o.state_format == pb::StateFormat::Fp16Le => {
+                crate::activation_dump::ActivationDump::new(
+                    std::path::PathBuf::from(dir),
+                    m.n_embd,
+                    m.stream_count,
+                    o.dump_activations_max_mib,
+                )
+            }
+            (Some(_), _) if o.dump_activations_max_mib > 0 => {
+                eprintln!("[head] activation dump disabled: requires a chain head with --state-format fp16");
+                None
+            }
+            _ => None,
+        };
+        let head = Head { m, o, network, convs, valle, pronti: Vec::new(), t0: Instant::now(), esp: Vec::new(), top: Vec::new(), ctl_seme: Vec::new(), episodio: 0, tempi_stadi: Default::default(), rotta: false, registrati: 0, round: Vec::new(), in_volo: VecDeque::new(), membri_volo: Vec::new(), gen_avviata: false, amm, passi: 0, corrente: None, riprovare: VecDeque::new(), attesa_primo: VecDeque::new(), giro_amm: 0, prefill_fermo: None, ultimo_cons: None, lavoro_amm: false, int_con: Vec::new(), int_senza: Vec::new(), mis: Default::default(), prot: Protezioni::default(), serv: None, serv_vive: Vec::new(), serv_stato: None, prossimo_conv, posti_tot: slots, bozza_tot: ContatoriBozza::default(), park_enabled, parked: HashMap::new(), slot_generation: 0, chain_epoch, activation_dump };
         head.announce_epoch()?;
         Ok(head)
     }
 }
 
 impl Head<'_> {
+    fn flush_activation_dumps(&mut self) -> Result<(), String> {
+        if let Some(dump) = &mut self.activation_dump {
+            dump.flush()?;
+        }
+        Ok(())
+    }
     fn announce_epoch(&self) -> Result<(), String> {
         if let Downstream::Rete(v) = &self.valle {
             let reset = msg(Body::Reset(pb::Reset { chain_epoch: self.chain_epoch }));
@@ -874,6 +923,7 @@ impl Head<'_> {
         cv.passo_primo = cv.c.expected_step();
         cv.bz.calcolata = 0;
         cv.bz.in_volo = 0;
+        cv.bz.lookup_in_flight = false;
         cv.bz.mtp = None;
         let mut pos = 0;
         let mut prev = None;
@@ -947,39 +997,48 @@ impl Head<'_> {
         }
         let state = if self.o.prova_stato_int8 { state.map(|s| degrada_int8(&s, self.m.n_embd)) } else { state };
         // Send input token IDs alongside the residuals when the tail fills a draft context.
-        let token_blocco: Vec<i32> = if self.o.draft_source == DraftSource::Mtp { self.convs[c].da_inviare[off..off + n].to_vec() } else { Vec::new() };
+        let mtp_active = self.o.draft_source == DraftSource::Mtp && self.o.max_draft_tokens > 0;
+        let token_blocco: Vec<i32> = if mtp_active { self.convs[c].da_inviare[off..off + n].to_vec() } else { Vec::new() };
         // Only the final block asks the tail to draft after its first sample.
-        let k_blocco = if self.o.draft_source != DraftSource::Mtp {
+        let k_blocco = if !mtp_active {
             0
         } else if self.o.mtp_k_prova > 0 {
             self.o.mtp_k_prova
         } else {
-            self.convs[c].bz.state.k_corrente().max(1) as u32
+            // Size the first draft for the group this conversation is about to join.
+            let joined = self.membri(gruppo).len() + 1;
+            draft::mtp_group_depth(joined, self.o.max_draft_tokens as usize).max(1) as u32
         };
         self.convs[c].inviati += n;
         match (&self.valle, state) {
-            (Downstream::Rete(_), Some(s)) => self.manda(
-                false,
-                msg(Body::Block(pb::PrefillBlock {
-                    conversation_id: conv_id,
-                    attempt_id: tentativo,
-                    group_id: gruppo as u32,
-                    start_position: off as u32,
-                    n_token: n as u32,
-                    n_embd: self.m.n_embd as u32,
-                    format: self.o.state_format as i32,
-                    state: encode_state(&s, self.m.n_embd, self.m.stream_count, self.o.state_format),
-                    stream_count: crate::network::declared_stream_count(self.o.state_format, self.m.stream_count),
-                    last,
-                    first_token_step: passo_primo,
-                    token: token_blocco,
-                    draft_count: k_blocco,
-                    save_checkpoint,
-                    slot,
-                    slot_generation: generation,
-                })),
-                |head| head.convs[c].done.is_none(),
-            ),
+            (Downstream::Rete(_), Some(s)) => {
+                let encoded = encode_state(&s, self.m.n_embd, self.m.stream_count, self.o.state_format);
+                if let Some(dump) = &mut self.activation_dump {
+                    dump.record_prefill(&encoded);
+                }
+                self.manda(
+                    false,
+                    msg(Body::Block(pb::PrefillBlock {
+                        conversation_id: conv_id,
+                        attempt_id: tentativo,
+                        group_id: gruppo as u32,
+                        start_position: off as u32,
+                        n_token: n as u32,
+                        n_embd: self.m.n_embd as u32,
+                        format: self.o.state_format as i32,
+                        state: encoded,
+                        stream_count: crate::network::declared_stream_count(self.o.state_format, self.m.stream_count),
+                        last,
+                        first_token_step: passo_primo,
+                        token: token_blocco,
+                        draft_count: k_blocco,
+                        save_checkpoint,
+                        slot,
+                        slot_generation: generation,
+                    })),
+                    |head| head.convs[c].done.is_none(),
+                )
+            }
             (Downstream::Locale, None) => {
                 if last {
                     let l = self.m.logits(n - 1)?;
@@ -1021,15 +1080,15 @@ impl Head<'_> {
         let tetto = self.o.max_draft_rows.min(self.m.n_batch);
         let mut extra = tetto.saturating_sub(membri.len());
         let mtp = bozza_accesa && self.o.draft_source == DraftSource::Mtp;
+        let uniform = mtp && membri.iter().all(|&c| self.convs[c].bz.oracolo.is_none());
+        let lookup_cap = draft::HYBRID_LOOKUP_MAX_DRAFT.min(draft::effective_rewind_cap(self.o.max_draft_tokens) as usize);
         // Rewind rejected positions and find how many candidate tokens each
         // conversation can propose within its length and context limits.
-        let mut requested_depths: Vec<usize> = Vec::with_capacity(membri.len());
-        let mut candidate: Vec<Vec<i32>> = Vec::with_capacity(membri.len());
-        let mut voluti: Vec<usize> = Vec::with_capacity(membri.len());
+        let mut requested_depth = 0;
+        let mut candidates = Vec::with_capacity(membri.len());
+        let mut other_lengths = Vec::with_capacity(membri.len());
         for &c in membri {
-            // K for the step, taken once per step so pause steps are counted.
-            let k_prop = if bozza_accesa { self.convs[c].bz.state.k_da_proporre() } else { 0 };
-            let cv = &self.convs[c];
+            let cv = &mut self.convs[c];
             let pos = (cv.prompt.len() + cv.token.len() - 1) as i32;
             // Rewind the head's memory when starting again at a computed position after draft rejection.
             if (pos as u32) < cv.bz.calcolata {
@@ -1037,56 +1096,60 @@ impl Head<'_> {
                     return Err(Fail::GuastoConv(c, format!("conversation {}: {e}", cv.conv_id)));
                 }
             }
-            let (lista, volute) = if bozza_accesa {
-                // Bound by remaining tokens (row 0 produces one) and by the slot context.
-                let limite = cv.max_tokens.unwrap_or(self.o.max_tokens) as usize;
-                let restanti = limite.saturating_sub(cv.token.len());
-                let ctx_libero = (self.o.ctx_per_slot as usize).saturating_sub(pos as usize + 1);
-                let k = k_prop.min(restanti.saturating_sub(1)).min(ctx_libero);
-                // Each source returns a candidate prefix up to the requested depth.
-                let lista = if k == 0 {
-                    Vec::new()
-                } else if let Some(or) = &cv.bz.oracolo {
-                    draft::draft_oracle(or, cv.token.len(), k, self.o.draft_oracle_corrupt_every)
-                } else if self.o.draft_source == DraftSource::Mtp {
-                    // Use the tail proposal paired with the last committed token.
-                    draft::bozza_mtp(cv.bz.mtp.as_ref().map(|(n, d)| (*n, d.as_slice())), cv.token.len(), k, self.m.n_vocab)
-                } else {
-                    let storia: Vec<i32> = cv.prompt.iter().chain(cv.token.iter()).copied().collect();
-                    draft::prompt_lookup(&storia, k, draft::N_MAX)
-                };
-                (lista, k)
+            // Row zero emits one token even when no proposal is accepted.
+            let remaining = (cv.max_tokens.unwrap_or(self.o.max_tokens) as usize).saturating_sub(cv.token.len());
+            let free_context = (self.o.ctx_per_slot as usize).saturating_sub(pos as usize + 1);
+            let room = remaining.saturating_sub(1).min(free_context);
+            if mtp && self.o.lookup_min_match > 0 && cv.bz.oracolo.is_none() {
+                let k = cv.bz.lookup_state.k_da_proporre().min(lookup_cap).min(room).min(extra);
+                let tokens = draft::hybrid_prompt_lookup(&cv.prompt, &cv.token, k, self.o.lookup_min_match);
+                if !tokens.is_empty() {
+                    // Spend rows on the exact match first. The remaining MTP
+                    // conversations share the budget at a uniform depth.
+                    extra -= tokens.len();
+                    candidates.push((tokens, true));
+                    continue;
+                }
+            }
+            let k = if bozza_accesa { cv.bz.state.k_da_proporre().min(room) } else { 0 };
+            requested_depth = requested_depth.max(k);
+            let tokens = if k == 0 {
+                Vec::new()
+            } else if let Some(or) = &cv.bz.oracolo {
+                draft::draft_oracle(or, cv.token.len(), k, self.o.draft_oracle_corrupt_every)
+            } else if mtp {
+                // Use the tail proposal paired with the last committed token.
+                draft::bozza_mtp(cv.bz.mtp.as_ref().map(|(n, d)| (*n, d.as_slice())), cv.token.len(), k, self.m.n_vocab)
             } else {
-                (Vec::new(), 0)
+                let storia: Vec<i32> = cv.prompt.iter().chain(cv.token.iter()).copied().collect();
+                draft::prompt_lookup(&storia, k, draft::N_MAX)
             };
-            voluti.push(lista.len());
-            candidate.push(lista);
-            requested_depths.push(volute);
+            other_lengths.push(tokens.len());
+            candidates.push((tokens, false));
         }
-        // Allocate spare rows across depth for tail proposals. Prompt lookup
-        // consumes the budget in conversation order.
-        let budget = extra;
-        let quote: Vec<usize> = if mtp {
-            draft::distribute_rows(&voluti, extra)
+        // Test drafts from a recorded run keep their own depths.
+        let k_target = if uniform { draft::mtp_group_depth(other_lengths.len(), self.o.max_draft_tokens as usize) } else { usize::MAX };
+        let max_requested = requested_depth.min(extra / other_lengths.len().max(1));
+        let mut quotes = if uniform {
+            draft::uniform_group_quotes(&other_lengths, k_target, extra)
+        } else if mtp {
+            draft::distribute_rows(&other_lengths, extra)
         } else {
-            voluti.iter().map(|&v| { let q = v.min(extra); extra -= q; q }).collect()
+            other_lengths.iter().map(|&v| { let q = v.min(extra); extra -= q; q }).collect()
+        }.into_iter();
+        // Keep the tail ready to propose after lookup ends or the budget is full.
+        let k_chiesta = if !mtp {
+            0
+        } else if self.o.mtp_k_prova > 0 {
+            self.o.mtp_k_prova
+        } else {
+            k_target.min(max_requested).max(1) as u32
         };
-        // Drafts the head asks the tail for per conversation (`RigaPasso.bozza_k`). Ask for all desired drafts if
-        // the rows fit, otherwise only what the row budget allows, so the tail does not compute unused drafts
-        // under load. At least 1.
-        let chiede_tutto = requested_depths.iter().sum::<usize>() <= budget;
-        for (i, &c) in membri.iter().enumerate() {
+        for (&c, (mut draft, lookup)) in membri.iter().zip(candidates) {
             let pos = (self.convs[c].prompt.len() + self.convs[c].token.len() - 1) as i32;
-            let draft: Vec<i32> = candidate[i][..quote[i]].to_vec();
-            let k_chiesta = if !mtp {
-                0
-            } else if self.o.mtp_k_prova > 0 {
-                self.o.mtp_k_prova
-            } else if chiede_tutto {
-                requested_depths[i].max(1) as u32
-            } else {
-                quote[i].max(1) as u32
-            };
+            if !lookup {
+                draft.truncate(quotes.next().unwrap());
+            }
             let cv = &mut self.convs[c];
             if bozza_accesa {
                 if draft.is_empty() {
@@ -1095,9 +1158,14 @@ impl Head<'_> {
                 } else {
                     cv.bz.cont.proposta(draft.len());
                     self.bozza_tot.proposta(draft.len());
+                    if lookup {
+                        cv.bz.cont.lookup_proposal(draft.len());
+                        self.bozza_tot.lookup_proposal(draft.len());
+                    }
                 }
             }
             cv.bz.in_volo = draft.len();
+            cv.bz.lookup_in_flight = lookup;
             cv.bz.calcolata = pos as u32 + 1 + draft.len() as u32;
             let cv = &self.convs[c];
             rows.push(Row { token: *cv.token.last().unwrap(), pos, seq: cv.slot as i32, logits: true });
@@ -1126,20 +1194,26 @@ impl Head<'_> {
             }
         }
         match (&self.valle, state) {
-            (Downstream::Rete(_), Some(s)) => self.manda(
-                true,
-                msg(Body::Step(pb::Step {
-                    group_id: g as u32,
-                    group_round: round,
-                    chain_epoch: self.chain_epoch,
-                    rows: rp,
-                    n_embd: self.m.n_embd as u32,
-                    format: self.o.state_format as i32,
-                    state: encode_state(&s, self.m.n_embd, self.m.stream_count, self.o.state_format),
-                    stream_count: crate::network::declared_stream_count(self.o.state_format, self.m.stream_count),
-                })),
-                |head| membri.iter().any(|&c| head.convs[c].done.is_none()),
-            ),
+            (Downstream::Rete(_), Some(s)) => {
+                let encoded = encode_state(&s, self.m.n_embd, self.m.stream_count, self.o.state_format);
+                if let Some(dump) = &mut self.activation_dump {
+                    dump.record_decode(&encoded);
+                }
+                self.manda(
+                    true,
+                    msg(Body::Step(pb::Step {
+                        group_id: g as u32,
+                        group_round: round,
+                        chain_epoch: self.chain_epoch,
+                        rows: rp,
+                        n_embd: self.m.n_embd as u32,
+                        format: self.o.state_format as i32,
+                        state: encoded,
+                        stream_count: crate::network::declared_stream_count(self.o.state_format, self.m.stream_count),
+                    })),
+                    |head| membri.iter().any(|&c| head.convs[c].done.is_none()),
+                )
+            }
             (Downstream::Locale, None) => {
                 let mut logit: Vec<&[f32]> = Vec::with_capacity(rp.len());
                 for i in 0..rp.len() {
@@ -1238,19 +1312,7 @@ impl Head<'_> {
             let r = v.rx.recv_timeout(resto.min(intervallo));
             crate::timings::aggiungi(crate::timings::Fase::Attesa, t_att.elapsed());
             match r {
-                Ok(HeadEvent::Token(t, q)) if t.chain_epoch == self.chain_epoch => {
-                    self.pronti.push((t, q));
-                    self.pulisci_pronti();
-                }
-                Ok(HeadEvent::Token(_, _)) => {}
-                Ok(HeadEvent::Confirmation(c)) if c.kind == pb::AckKind::Timings as i32 => self.record_timings(&c),
-                Ok(HeadEvent::Confirmation(c)) => self.confirmation(c)?,
-                Ok(HeadEvent::Guasto(f, e)) => {
-                    if self.current_fault(f) {
-                        self.rotta = true;
-                        return Err(Fail::Guasto(format!("connection lost while waiting for {cosa}: {e}")));
-                    }
-                }
+                Ok(event) => self.chain_event(event, cosa)?,
                 Err(RecvTimeoutError::Timeout) => {
                     if Instant::now() >= limite {
                         return Err(Fail::Guasto(format!("work deadline ({} s) exceeded while waiting for {cosa}", self.o.t_lavoro_s)));
@@ -1258,6 +1320,36 @@ impl Head<'_> {
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err(Fail::Fatale(format!("token stream closed while waiting for {cosa}"))),
             }
+        }
+    }
+
+    /// Handle one event from the chain, received while waiting for `cosa`.
+    fn chain_event(&mut self, event: HeadEvent, cosa: &str) -> R {
+        match event {
+            HeadEvent::Token(t, q) => {
+                if t.chain_epoch == self.chain_epoch {
+                    self.pronti.push((t, q));
+                    self.pulisci_pronti();
+                }
+            }
+            HeadEvent::Confirmation(c) if c.kind == pb::AckKind::Timings as i32 => self.record_timings(&c),
+            HeadEvent::Confirmation(c) => self.confirmation(c)?,
+            HeadEvent::Guasto(f, e) => {
+                if self.current_fault(f) {
+                    self.rotta = true;
+                    return Err(Fail::Guasto(format!("connection lost while waiting for {cosa}: {e}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle what the chain has already delivered, without waiting.
+    fn drain_chain(&mut self) -> R {
+        loop {
+            let Downstream::Rete(v) = &self.valle else { return Ok(()) };
+            let Ok(event) = v.rx.try_recv() else { return Ok(()) };
+            self.chain_event(event, "chain events")?;
         }
     }
 
@@ -1419,7 +1511,7 @@ impl Head<'_> {
     /// Other groups stay in flight and their tokens wait in `pronti`.
     fn giro(&mut self) -> R {
         let n = self.convs.len();
-        let da_aprire: Vec<usize> = (0..n).filter(|&c| self.convs[c].done.is_none() && self.convs[c].ammessa && self.convs[c].da_aprire.is_some()).collect();
+        let da_aprire: Vec<usize> = (0..n).filter(|&c| self.convs[c].done.is_none() && self.convs[c].ammessa && !self.in_ammissione(c) && self.convs[c].da_aprire.is_some()).collect();
         for &c in &da_aprire {
             self.poll_service();
             if self.convs[c].done.is_none() {
@@ -1553,7 +1645,7 @@ impl Head<'_> {
                         let acc = n_righe.saturating_sub(1).min(k);
                         cv.bz.cont.esito(k, n_righe);
                         self.bozza_tot.esito(k, n_righe);
-                        cv.bz.state.esito(k, acc);
+                        cv.bz.update_acceptance(k, acc, &mut self.bozza_tot);
                     }
                 }
                 // A missing row from the step was dropped by a stage. Wait for its error `Confirmation`.
@@ -1571,14 +1663,14 @@ impl Head<'_> {
                     self.in_volo.push_back(g);
                 }
                 self.admission(false)?;
-            } else if self.amm.pendenti() || self.corrente.is_some() || !self.attesa_primo.is_empty() {
+            } else if self.amm.pendenti() || self.corrente.is_some() || !self.attesa_primo.is_empty() || !self.riprovare.is_empty() {
                 // No step in flight, so generation stops and admission proceeds on its own.
                 self.ultimo_cons = None;
                 if !self.admission(true)? {
                     if self.convs.iter().any(|c| c.done.is_none() && c.orfana) {
                         break; // Wait for the error below.
                     }
-                    if !self.amm.pendenti() && self.corrente.is_none() && self.attesa_primo.is_empty() {
+                    if !self.amm.pendenti() && self.corrente.is_none() && self.attesa_primo.is_empty() && self.riprovare.is_empty() {
                         break;
                     }
                     return Err(Fail::Fatale("admission blocked: no work in flight, no free slots and no pending arrivals".into()));
@@ -1599,9 +1691,14 @@ impl Head<'_> {
         Ok(())
     }
 
-    /// `ammissione()` owns this conversation while it is prefilling or waiting for its first token.
+    /// `ammissione()` owns this conversation while it is prefilling, queued for
+    /// cold replay, or waiting for its first token.
     fn in_ammissione(&self, c: usize) -> bool {
-        self.corrente == Some(c) || self.attesa_primo.iter().any(|&(x, _)| x == c)
+        self.corrente == Some(c) || self.riprovare.contains(&c) || self.attesa_primo.iter().any(|&(x, ..)| x == c)
+    }
+
+    fn paced_admission(&self) -> bool {
+        self.o.prefill_order == PrefillOrder::Fifo || self.park_enabled && self.serv.is_some()
     }
 
     /// Assign group and slot, create the state machine (`Open` action) and mark the conversation admitted.
@@ -1652,7 +1749,7 @@ impl Head<'_> {
             self.poll_service();
         }
         // 1. Arrivals
-        let fermo = fermo && self.corrente.is_none() && self.attesa_primo.is_empty();
+        let fermo = fermo && self.corrente.is_none() && self.attesa_primo.is_empty() && self.riprovare.is_empty();
         let nuovi = self.amm.arriva(self.passi, fermo);
         let t = self.ms(Instant::now());
         for &c in &nuovi {
@@ -1660,36 +1757,8 @@ impl Head<'_> {
         }
         fatto |= !nuovi.is_empty();
         // 2. First tokens for admissions whose last block went out in an earlier round.
-        let ritardo = if self.o.ritardo_primo == 0 { (2 * self.o.groups as u64).max(2) } else { self.o.ritardo_primo };
-        while let Some(&(c, it)) = self.attesa_primo.front() {
-            if it + ritardo > self.giro_amm {
-                // Consumption point still ahead. Count this round as progress for the loop with no steps in flight.
-                fatto = true;
-                break;
-            }
-            let key = self.convs[c].slot_key();
-            let Some((tk, q)) = self.attendi(
-                |t| first_token_for(t, key),
-                |head| head.convs[c].done.is_some(),
-                "the first token of an admitted conversation",
-            )? else { fatto = true; continue };
-            self.attesa_primo.pop_front();
-            for r in &tk.rows {
-                self.registra(r, q, tk.stage)?;
-            }
-            // Join the group's next step, or restart the group if it has no step in flight.
-            let g = self.convs[c].gruppo;
-            if !self.in_volo.contains(&g) {
-                let m = self.membri(g);
-                if !m.is_empty() {
-                    let r = self.round[g];
-                    self.step(g, r, &m)?;
-                    self.in_volo.push_back(g);
-                }
-            }
-            fatto = true;
-            self.lavoro_amm = true;
-        }
+        self.drain_chain()?;
+        fatto |= self.take_first_tokens()?;
         // Interrupt batch prefill for queued interactive work. If a slot is
         // still needed, choose the active batch with the shortest prefix to replay.
         if self.amm.in_coda_interattive() > 0 {
@@ -1712,7 +1781,22 @@ impl Head<'_> {
                 }
             }
         }
-        // 3. If no admission is in progress, open the first queued conversation.
+        // 3. If no admission is in progress, resume a queued cold replay (already holding a slot)
+        // or open the first queued conversation.
+        if self.corrente.is_none() {
+            while let Some(c) = self.riprovare.pop_front() {
+                if self.convs[c].done.is_some() || self.convs[c].da_aprire.is_none() {
+                    continue;
+                }
+                self.open(c)?;
+                if self.convs[c].done.is_none() {
+                    self.corrente = Some(c);
+                    self.prefill_fermo = None;
+                }
+                fatto = true;
+                break;
+            }
+        }
         if self.corrente.is_none() {
             match self.next_admission() {
                 Ok(Some((c, g, locale))) => {
@@ -1720,6 +1804,8 @@ impl Head<'_> {
                     self.open(c)?;
                     if self.convs[c].done.is_none() {
                         self.corrente = Some(c);
+                        // A cancelled admission may have left a stall timer behind.
+                        self.prefill_fermo = None;
                     }
                     fatto = true;
                 }
@@ -1742,15 +1828,181 @@ impl Head<'_> {
                 }
                 return Ok(true);
             }
+            if let Some(limit) = self.hold_prefill()? {
+                // With steps in flight, go back to them. Otherwise wait a little for room,
+                // returning often enough to notice cancellations and arrivals.
+                if self.in_volo.is_empty() {
+                    self.wait_prefill(limit)?;
+                    fatto = true;
+                }
+                return Ok(fatto);
+            }
             self.block(c)?;
             self.lavoro_amm = true;
             fatto = true;
             if self.corrente == Some(c) && self.convs[c].inviati >= self.convs[c].da_inviare.len() {
                 self.corrente = None;
-                self.attesa_primo.push_back((c, self.giro_amm));
+                self.attesa_primo.push_back((c, self.giro_amm, Instant::now()));
             }
         }
+        // 5. With no step in flight and nothing else to do, only a first token can make progress.
+        if !fatto && self.in_volo.is_empty() && self.corrente.is_none() && self.riprovare.is_empty() && !self.attesa_primo.is_empty() {
+            self.wait_first_token()?;
+            fatto = true;
+        }
         Ok(fatto)
+    }
+
+    /// If the prefill link has enough queued, return the backlog to wait for before
+    /// the next block. Queuing more would block compute inside `manda`, so that
+    /// generation advances only as fast as the link takes prompt blocks.
+    /// With a fixed first-token delay, never hold: pacing depends on the network.
+    fn hold_prefill(&mut self) -> R<Option<usize>> {
+        if self.o.ritardo_primo > 0 {
+            return Ok(None);
+        }
+        let Downstream::Rete(v) = &self.valle else { return Ok(None) };
+        // Upper bound of one encoded block, including its token IDs.
+        let row = network::bytes_per_row(self.m.n_embd, self.m.stream_count, self.o.state_format) + 5;
+        let limit = network::prefill_pace_limit(self.o.block.min(self.m.n_batch) * row + network::MARGINE_FRAME);
+        let queued = v.col.prefill.queued_bytes();
+        // Without steps to compute, allow a deeper queue.
+        let allowed = if self.in_volo.is_empty() { 2 * limit } else { limit };
+        let lost = self.rotta || v.col.caduto.load(Ordering::SeqCst) || v.col.prefill.failed();
+        if !lost && queued <= allowed {
+            self.prefill_fermo = None;
+            return Ok(None);
+        }
+        let timeout = Writer::queue_timeout();
+        let reason = if lost {
+            "prefill link lost".to_string()
+        } else {
+            match self.prefill_fermo {
+                Some((before, since)) if queued >= before => {
+                    if since.elapsed() < timeout {
+                        return Ok(Some(limit));
+                    }
+                    format!("stage writer queue full for {timeout:?}")
+                }
+                _ => {
+                    self.prefill_fermo = Some((queued, Instant::now()));
+                    return Ok(Some(limit));
+                }
+            }
+        };
+        self.rotta = true;
+        Err(Fail::Guasto(reason))
+    }
+
+    fn wait_prefill(&mut self, limit: usize) -> R {
+        let Downstream::Rete(v) = &self.valle else { return Ok(()) };
+        if let Err(e) = v.col.prefill.wait_queued_below(limit, Duration::from_millis(50)) {
+            self.rotta = true;
+            return Err(Fail::Guasto(e));
+        }
+        self.poll_service();
+        if self.serv.as_ref().is_some_and(Service::pipe_closed) {
+            return Err(Fail::Fatale("agent pipe closed".into()));
+        }
+        Ok(())
+    }
+
+    /// Position in `pronti` of the first token of conversation `c`.
+    fn first_token_ready(&self, c: usize) -> Option<usize> {
+        let key = self.convs[c].slot_key();
+        self.pronti.iter().position(|(t, _)| first_token_for(t, key))
+    }
+
+    /// Record the first tokens that have arrived and are due, and drop finished
+    /// conversations from the queue. Never wait: a late token must not stall the
+    /// groups in flight, nor the conversations admitted after it. Return whether
+    /// the queue changed. A fixed first-token delay waits instead.
+    fn take_first_tokens(&mut self) -> R<bool> {
+        if self.o.ritardo_primo > 0 {
+            return self.take_first_tokens_on_round();
+        }
+        let ritardo = (2 * self.o.groups as u64).max(2);
+        let mut changed = false;
+        // Recording a token can cancel conversations, so search again after each one.
+        loop {
+            let due = self.attesa_primo.iter().position(|&(c, it, _)| {
+                self.convs[c].done.is_some() || (it + ritardo <= self.giro_amm && self.first_token_ready(c).is_some())
+            });
+            let Some((c, ..)) = due.and_then(|i| self.attesa_primo.remove(i)) else { break };
+            changed = true;
+            if self.convs[c].done.is_some() {
+                continue;
+            }
+            if let Some(i) = self.first_token_ready(c) {
+                let (token, at) = self.pronti.remove(i);
+                self.record_first_token(c, token, at)?;
+            }
+        }
+        let limite = Duration::from_secs(self.o.t_lavoro_s);
+        if self.attesa_primo.iter().any(|&(c, _, sent)| sent.elapsed() >= limite && self.first_token_ready(c).is_none()) {
+            return Err(Fail::Guasto(format!("work deadline ({} s) exceeded while waiting for the first token of an admitted conversation", self.o.t_lavoro_s)));
+        }
+        Ok(changed)
+    }
+
+    /// Take each first token in admission order at its fixed round, waiting for it
+    /// if needed. Return `true` while the queue has work, so that rounds keep
+    /// advancing with no step in flight.
+    fn take_first_tokens_on_round(&mut self) -> R<bool> {
+        let mut progress = false;
+        while let Some(&(c, it, _)) = self.attesa_primo.front() {
+            progress = true;
+            if it + self.o.ritardo_primo > self.giro_amm {
+                break;
+            }
+            let key = self.convs[c].slot_key();
+            let reply = self.attendi(
+                |t| first_token_for(t, key),
+                |head| head.convs[c].done.is_some(),
+                "the first token of an admitted conversation",
+            )?;
+            // Cancelling or recovering a conversation may have removed it already.
+            self.attesa_primo.retain(|&(x, ..)| x != c);
+            if let Some((token, at)) = reply {
+                self.record_first_token(c, token, at)?;
+            }
+        }
+        Ok(progress)
+    }
+
+    /// Wait for the first token of any admitted conversation and record it.
+    /// In service mode a new request ends the wait, so it can be admitted.
+    fn wait_first_token(&mut self) -> R {
+        let waiting: Vec<(usize, SlotKey)> = self.attesa_primo.iter().map(|&(c, ..)| (c, self.convs[c].slot_key())).collect();
+        let reply = self.attendi(
+            |t| waiting.iter().any(|&(_, key)| first_token_for(t, key)),
+            |head| waiting.iter().any(|&(c, _)| head.convs[c].done.is_some()) || head.serv.is_some() && head.amm.has_new_arrivals(),
+            "the first token of an admitted conversation",
+        )?;
+        // `None` means a conversation finished or a request arrived. The next round handles it.
+        let Some((token, at)) = reply else { return Ok(()) };
+        let Some(&(c, _)) = waiting.iter().find(|&&(_, key)| first_token_for(&token, key)) else { return Ok(()) };
+        self.attesa_primo.retain(|&(x, ..)| x != c);
+        self.record_first_token(c, token, at)
+    }
+
+    /// Record the first token of `c`. The conversation joins its group's next
+    /// step, or restarts a group with no step in flight.
+    fn record_first_token(&mut self, c: usize, token: pb::Token, at: Instant) -> R {
+        for r in &token.rows {
+            self.registra(r, at, token.stage)?;
+        }
+        let g = self.convs[c].gruppo;
+        if !self.in_volo.contains(&g) {
+            let m = self.membri(g);
+            if !m.is_empty() {
+                let r = self.round[g];
+                self.step(g, r, &m)?;
+                self.in_volo.push_back(g);
+            }
+        }
+        self.lavoro_amm = true;
+        Ok(())
     }
 
     fn next_admission(&mut self) -> Result<Option<(usize, usize, u32)>, usize> {
@@ -1790,7 +2042,8 @@ impl Head<'_> {
         if self.corrente == Some(c) {
             self.corrente = None;
         }
-        self.attesa_primo.retain(|&(x, _)| x != c);
+        self.riprovare.retain(|&x| x != c);
+        self.attesa_primo.retain(|&(x, ..)| x != c);
         self.m.svuota_posto(slot);
         for (tk, _) in self.pronti.iter_mut() {
             tk.rows.retain(|r| r.conversation_id != id);
@@ -1896,7 +2149,9 @@ impl Head<'_> {
         }
         // Recover ongoing admissions like other admitted conversations.
         self.corrente = None;
+        self.riprovare.clear();
         self.attesa_primo.clear();
+        self.prefill_fermo = None;
         self.ultimo_cons = None;
         eprintln!("[head] chain fault ({reason}); recovery {} at {:.1} s", self.episodio, adesso.as_secs_f64());
         let n = self.convs.len();
@@ -1964,8 +2219,14 @@ impl Head<'_> {
         if self.corrente == Some(c) {
             self.corrente = None;
         }
-        self.attesa_primo.retain(|&(idx, _)| idx != c);
+        self.riprovare.retain(|&idx| idx != c);
+        self.attesa_primo.retain(|&(idx, ..)| idx != c);
+        let id = self.convs[c].conv_id;
+        self.pronti.retain(|(t, _)| !t.prefill || !t.rows.iter().any(|r| r.conversation_id == id));
         self.applica(c, actions);
+        if self.paced_admission() && self.convs[c].done.is_none() && self.convs[c].da_aprire.is_some() {
+            self.riprovare.push_back(c);
+        }
         Ok(())
     }
 
@@ -1990,7 +2251,8 @@ impl Head<'_> {
         if self.corrente == Some(c) {
             self.corrente = None;
         }
-        self.attesa_primo.retain(|&(x, _)| x != c);
+        self.riprovare.retain(|&x| x != c);
+        self.attesa_primo.retain(|&(x, ..)| x != c);
         let slot = self.convs[c].slot;
         self.m.svuota_posto(slot);
         for (tk, _) in self.pronti.iter_mut() {
@@ -2007,7 +2269,7 @@ impl Head<'_> {
     /// Admit the initial queue immediately in round-robin mode. FIFO mode
     /// leaves requests for the admission loop to open between steps.
     fn admit_initial(&mut self) {
-        if self.o.prefill_order == PrefillOrder::Fifo || self.park_enabled && self.serv.is_some() {
+        if self.paced_admission() {
             return;
         }
         while let Some((c, g, locale)) = self.amm.prossima() {
@@ -2181,7 +2443,7 @@ impl Head<'_> {
         if self.serv.is_none() || self.convs.len() <= SOGLIA_COMPATTAZIONE {
             return;
         }
-        if !service_idle(&self.convs, &self.serv_vive, &self.in_volo, self.corrente, &self.attesa_primo, &self.amm) {
+        if !service_idle(&self.convs, &self.serv_vive, &self.in_volo, self.corrente, &self.attesa_primo, &self.riprovare, &self.amm) {
             return;
         }
         eprintln!("[head] service idle; compacting {} completed conversations", self.convs.len());
@@ -2352,7 +2614,8 @@ impl Head<'_> {
         if self.corrente == Some(c) {
             self.corrente = None;
         }
-        self.attesa_primo.retain(|&(idx, _)| idx != c);
+        self.riprovare.retain(|&idx| idx != c);
+        self.attesa_primo.retain(|&(idx, ..)| idx != c);
         let id = cv.conv_id;
         self.pronti.retain(|(t, _)| !t.prefill || !t.rows.iter().any(|r| r.conversation_id == id));
     }
@@ -2506,6 +2769,7 @@ fn run_service(mut engine: Engine, o: &HeadOptions, network: Option<&HeadLinks>,
         Fail::Guasto(m) | Fail::GuastoConv(_, m) | Fail::Fatale(m) => m,
         Fail::Replay { .. } => "prefill replay was not handled".into(),
     });
+    let dump_esito = t.flush_activation_dumps();
     t.clear_parked();
     for cv in &mut t.convs {
         cv.clear_weights();
@@ -2519,7 +2783,7 @@ fn run_service(mut engine: Engine, o: &HeadOptions, network: Option<&HeadLinks>,
         v.col.gen.abort();
         let _ = v.col.control.shutdown(std::net::Shutdown::Both);
     }
-    if pipe_closed { Ok(()) } else { esito }
+    if pipe_closed { dump_esito } else { esito.and(dump_esito) }
 }
 
 pub fn run(mut engine: Engine, mut options: HeadOptions, network: Option<&HeadLinks>, slots: u32) -> Result<(), String> {
@@ -2721,6 +2985,7 @@ pub fn run(mut engine: Engine, mut options: HeadOptions, network: Option<&HeadLi
             Fail::Guasto(m) | Fail::GuastoConv(_, m) | Fail::Fatale(m) => m,
         Fail::Replay { .. } => "prefill replay was not handled".into(),
         });
+        let dump_esito = t.flush_activation_dumps();
         let durata = t0.elapsed().as_secs_f64();
         misure_amm = if o.arrivi.is_some() { Some(t.misure_ammissione()) } else { None };
         misure_gruppi = Some(t.mis.json(o.groups.max(1).min(t.convs.len())));
@@ -2730,8 +2995,8 @@ pub fn run(mut engine: Engine, mut options: HeadOptions, network: Option<&HeadLi
             m["k_max"] = serde_json::json!(o.max_draft_tokens);
             m["max_rows"] = serde_json::json!(o.max_draft_rows);
             if o.draft_source == DraftSource::Mtp {
-                // Tail draft statistics appear only for that draft source.
                 m["source"] = serde_json::json!(o.draft_source.name());
+                m["lookup_min_match"] = serde_json::json!(o.lookup_min_match);
             }
             bozza_riepilogo = Some(m);
         }
@@ -2747,6 +3012,7 @@ pub fn run(mut engine: Engine, mut options: HeadOptions, network: Option<&HeadLi
             v.col.gen.terminate();
         }
         esito?;
+        dump_esito?;
         (convs, esp, top, durata)
     };
     if let Some(p) = &o.experts {
@@ -2828,8 +3094,9 @@ pub fn run(mut engine: Engine, mut options: HeadOptions, network: Option<&HeadLi
         for c in convs.iter().filter(|c| c.bz.cont.passi > 0) {
             let b = &c.bz.cont;
             eprintln!(
-                "[head] MTP draft {}: accepted {} of {} proposals ({} steps, {} without drafts, {} discarded rows)",
-                c.prompt_id, b.token_accettati, b.token_proposti, b.passi, b.passi_senza_bozza, b.righe_buttate
+                "[head] draft {}: accepted {} of {} tokens (lookup {} of {}, {} steps, {} without drafts, {} discarded rows)",
+                c.prompt_id, b.token_accettati, b.token_proposti, b.lookup_accepted_tokens, b.lookup_proposed_tokens,
+                b.passi, b.passi_senza_bozza, b.righe_buttate
             );
         }
     }
@@ -3118,7 +3385,7 @@ mod test {
         }
         assert_eq!(convs.len(), 2000);
         let vuote = VecDeque::new();
-        assert!(service_idle(&convs, &[], &vuote, None, &VecDeque::new(), &amm));
+        assert!(service_idle(&convs, &[], &vuote, None, &VecDeque::new(), &VecDeque::new(), &amm));
         // Compaction: reset admission with the same slots.
         convs = Vec::new();
         amm.azzera_conversazioni();
@@ -3156,7 +3423,7 @@ mod test {
         }
         for i in 0..50u64 {
             service_lifetime(&mut amm, &mut convs, i + 1, 2);
-            assert!(!service_idle(&convs, &[idx], &VecDeque::new(), None, &VecDeque::new(), &amm));
+            assert!(!service_idle(&convs, &[idx], &VecDeque::new(), None, &VecDeque::new(), &VecDeque::new(), &amm));
         }
         // The live conversation retains tokens, transcript and state.
         assert_eq!(convs[idx].token.len(), 3);
@@ -3169,10 +3436,11 @@ mod test {
         let mut finita = Vec::new();
         service_lifetime(&mut Admission::new(Vec::new(), 1, 1, 1), &mut finita, 1, 1);
         let amm2 = Admission::new(Vec::new(), 1, 1, 1);
-        assert!(service_idle(&finita, &[], &VecDeque::new(), None, &VecDeque::new(), &amm2));
-        assert!(!service_idle(&finita, &[], &VecDeque::from([0usize]), None, &VecDeque::new(), &amm2));
-        assert!(!service_idle(&finita, &[], &VecDeque::new(), Some(0), &VecDeque::new(), &amm2));
-        assert!(!service_idle(&finita, &[], &VecDeque::new(), None, &VecDeque::from([(0usize, 1u64)]), &amm2));
+        assert!(service_idle(&finita, &[], &VecDeque::new(), None, &VecDeque::new(), &VecDeque::new(), &amm2));
+        assert!(!service_idle(&finita, &[], &VecDeque::from([0usize]), None, &VecDeque::new(), &VecDeque::new(), &amm2));
+        assert!(!service_idle(&finita, &[], &VecDeque::new(), Some(0), &VecDeque::new(), &VecDeque::new(), &amm2));
+        assert!(!service_idle(&finita, &[], &VecDeque::new(), None, &VecDeque::from([(0usize, 1u64, Instant::now())]), &VecDeque::new(), &amm2));
+        assert!(!service_idle(&finita, &[], &VecDeque::new(), None, &VecDeque::new(), &VecDeque::from([0usize]), &amm2));
     }
 
     #[test]

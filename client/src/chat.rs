@@ -1,7 +1,7 @@
 //! Account commands and streaming chat use the coordinator's HTTP API directly.
 
 mod session;
-mod stream;
+pub(crate) mod stream;
 pub(crate) mod terminal;
 
 use std::{
@@ -33,10 +33,11 @@ use terminal::{AnswerOutput, Input, Interrupt};
 pub(crate) const NOT_LOGGED_IN: &str = "not logged in, run publicompute login";
 const DEFAULT_API: &str = "https://api.publicompute.com:8444";
 const MAX_MESSAGES: usize = 200;
-const MAX_REQUEST: usize = 1024 * 1024;
+const MAX_CHAT_HISTORY: usize = 1024 * 1024;
+pub(crate) const MAX_REQUEST: usize = 2 * 1024 * 1024;
 // Starts before the POST. The coordinator gives quota 75s and seats 100s to
 // find a lease across all attempts, leaving at least 20s to deliver no_capacity.
-const CHAT_IDLE: Duration = Duration::from_secs(120);
+pub(crate) const CHAT_IDLE: Duration = Duration::from_secs(120);
 const FIRST_DELTA_TIMEOUT: &str = "chat timed out waiting for the first delta";
 const NEXT_DELTA_TIMEOUT: &str = "chat timed out waiting for the next delta";
 
@@ -72,7 +73,7 @@ fn http() -> Agent {
     http_with_timeout(Some(Duration::from_secs(60)))
 }
 
-fn chat_http() -> Agent {
+pub(crate) fn chat_http() -> Agent {
     http_with_timeout(None)
 }
 
@@ -209,6 +210,7 @@ pub fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
     chat.conversation()
 }
 
+#[derive(Clone)]
 pub(crate) struct Account {
     api: Endpoint,
     session: Session,
@@ -249,7 +251,7 @@ pub(crate) struct CatalogModel {
     pub id: String,
     pub room_id: Option<String>,
     #[serde(alias = "arch")]
-    architecture: Option<String>,
+    pub(crate) architecture: Option<String>,
     #[serde(default)]
     pub availability: Availability,
 }
@@ -278,6 +280,46 @@ impl Account {
         Ok(Some(Self { api, session, http: http() }))
     }
 
+    pub(crate) fn reload_session(&mut self) -> Result<(), String> {
+        let session = SessionDir::open(&directory()?, false)
+            .and_then(|dir| dir.load())
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    NOT_LOGGED_IN.to_owned()
+                } else {
+                    format!("cannot read session: {error}")
+                }
+            })?;
+        session.check(&self.api)?;
+        self.session = session;
+        Ok(())
+    }
+
+    pub(crate) fn session_token(&self) -> &str {
+        self.session.token()
+    }
+
+    pub(crate) fn post_chat(
+        &self,
+        agent: &Agent,
+        body: &[u8],
+        trace: &mut ChatTrace,
+    ) -> Result<Response<Body>, String> {
+        let reply = agent
+            .post(self.api.url("/v1/chat/completions"))
+            .header("Cookie", self.session.cookie())
+            .header("Accept", "text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("X-Client-Request-ID", &trace.client_id)
+            .send(body)
+            .map_err(|_| "cannot reach the API for chat")?;
+        trace.server_id = reply.headers().get("X-Request-ID").and_then(|h| h.to_str().ok())
+            .filter(|id| id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .map(|id| self.text(id));
+        trace.log("first_byte", reply.status().as_str());
+        Ok(reply)
+    }
+
     pub(crate) fn text(&self, text: &str) -> String {
         terminal::single_line(&self.session.redact(text)).into_owned()
     }
@@ -297,7 +339,7 @@ impl Account {
         reply.body_mut().read_json().map_err(|_| HttpError::Uncertain)
     }
 
-    fn response_error(&self, mut reply: Response<Body>) -> HttpError {
+    pub(crate) fn response_error(&self, mut reply: Response<Body>) -> HttpError {
         let status = reply.status().as_u16();
         if status == 401 {
             return HttpError::Response { status, code: String::new(), message: String::new() };
@@ -401,7 +443,7 @@ fn trim_history(model: &str, room_id: Option<&str>, messages: &mut Vec<Message>)
     let mut bytes = sizes.iter().sum::<usize>();
     let mut skip = 0;
     while messages.len() - skip >= 2
-        && (messages.len() - skip > MAX_MESSAGES || envelope + bytes.saturating_sub(1) > MAX_REQUEST)
+        && (messages.len() - skip > MAX_MESSAGES || envelope + bytes.saturating_sub(1) > MAX_CHAT_HISTORY)
     {
         bytes -= sizes[skip] + sizes[skip + 1];
         skip += 2;
@@ -412,7 +454,7 @@ fn trim_history(model: &str, room_id: Option<&str>, messages: &mut Vec<Message>)
 
 // Only a content delta renews the deadline. Agent shutdown also interrupts a read
 // blocked on HTTP headers, a partial SSE event, or a stream of keepalives.
-fn with_chat_deadline<T>(
+pub(crate) fn with_chat_deadline<T>(
     agent: &Agent,
     limit: Duration,
     cancel: &AtomicBool,
@@ -448,7 +490,7 @@ fn with_chat_deadline<T>(
     })
 }
 
-struct ChatTrace {
+pub(crate) struct ChatTrace {
     enabled: bool,
     client_id: String,
     server_id: Option<String>,
@@ -456,7 +498,7 @@ struct ChatTrace {
 }
 
 impl ChatTrace {
-    fn new(enabled: bool) -> Self {
+    pub(crate) fn new(enabled: bool) -> Self {
         static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
         let started = Instant::now();
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -513,7 +555,7 @@ impl Chat {
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<String>, String> {
         let body = request_body(&self.model, self.room_id.as_deref(), messages);
-        if body.len() > MAX_REQUEST {
+        if body.len() > MAX_CHAT_HISTORY {
             return Err("the question exceeds the 1 MiB chat request limit".into());
         }
         self.account.session.check_expiry()?;
@@ -543,18 +585,7 @@ impl Chat {
         trace: &mut ChatTrace,
         progress: &mpsc::Sender<Instant>,
     ) -> Result<Option<String>, String> {
-        let reply = agent
-            .post(self.account.api.url("/v1/chat/completions"))
-            .header("Cookie", self.account.session.cookie())
-            .header("Accept", "text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("X-Client-Request-ID", &trace.client_id)
-            .send(body)
-            .map_err(|_| "cannot reach the API for chat")?;
-        trace.server_id = reply.headers().get("X-Request-ID").and_then(|h| h.to_str().ok())
-            .filter(|id| id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-            .map(|id| self.account.text(id));
-        trace.log("first_byte", reply.status().as_str());
+        let reply = self.account.post_chat(agent, body, trace)?;
         if !reply.status().is_success() {
             trace.log("http_error", reply.status().as_str());
             return Err(self.chat_error(reply));
@@ -566,7 +597,7 @@ impl Chat {
             stdout.write(text)?;
             printed = true;
             if let Some(saved) = &mut answer {
-                if saved.len() + text.len() <= MAX_REQUEST {
+                if saved.len() + text.len() <= MAX_CHAT_HISTORY {
                     saved.push_str(text);
                 } else {
                     answer = None;
@@ -616,7 +647,7 @@ impl Chat {
                 Input::Interrupted => continue,
             };
             let user = Message::user(question);
-            if request_body(&self.model, self.room_id.as_deref(), std::slice::from_ref(&user)).len() > MAX_REQUEST {
+            if request_body(&self.model, self.room_id.as_deref(), std::slice::from_ref(&user)).len() > MAX_CHAT_HISTORY {
                 eprintln!("! the question exceeds the 1 MiB chat request limit");
                 continue;
             }
@@ -782,7 +813,7 @@ mod tests {
     fn trims_exact_request_size_with_model_and_escaped_content() {
         let mut history = vec![
             Message::user("old".into()),
-            assistant(&"\"".repeat(MAX_REQUEST / 2)),
+            assistant(&"\"".repeat(MAX_CHAT_HISTORY / 2)),
             Message::user("latest".into()),
         ];
         assert!(trim_history(MODEL, None, &mut history));
@@ -790,8 +821,8 @@ mod tests {
         assert_eq!(history[0].content, "latest");
 
         let overhead = request_body(MODEL, None, &[Message::user(String::new()), assistant("")]).len();
-        let mut boundary = vec![Message::user("a".repeat(MAX_REQUEST - overhead)), assistant("")];
-        assert_eq!(request_body(MODEL, None, &boundary).len(), MAX_REQUEST);
+        let mut boundary = vec![Message::user("a".repeat(MAX_CHAT_HISTORY - overhead)), assistant("")];
+        assert_eq!(request_body(MODEL, None, &boundary).len(), MAX_CHAT_HISTORY);
         assert!(!trim_history(MODEL, None, &mut boundary));
         assert!(trim_history("longer-model-id", None, &mut boundary.clone()));
         boundary[0].content.push('b');

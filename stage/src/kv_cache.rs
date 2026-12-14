@@ -153,9 +153,32 @@ impl CacheConfig {
     }
 }
 
+/// Largest physical batch of a draft context.
+pub const MTP_MAX_UBATCH: u32 = 128;
+
+/// Logical batch, physical batch and output rows of a draft context. A prompt
+/// block adds one row to the main batch and runs in small physical batches.
+/// Logits are requested for at most one row per sequence in the group, and
+/// the engine would otherwise reserve a vocabulary row for the whole batch.
+pub fn mtp_context_limits(n_batch: u32, per_ctx: u32) -> (u32, u32, u32) {
+    let batch = n_batch.saturating_add(1);
+    let ubatch = batch.min(MTP_MAX_UBATCH).max(1);
+    let outputs_max = per_ctx.max(1);
+    (batch, ubatch, outputs_max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mtp_context_limits_bound_physical_batch_and_outputs() {
+        assert_eq!(mtp_context_limits(512, 2), (513, MTP_MAX_UBATCH, 2));
+        assert_eq!(mtp_context_limits(8, 1), (9, 9, 1));
+        assert_eq!(mtp_context_limits(127, 3), (128, 128, 3));
+        assert_eq!(mtp_context_limits(0, 0), (1, 1, 1));
+        assert_eq!(mtp_context_limits(u32::MAX, 4), (u32::MAX, MTP_MAX_UBATCH, 4));
+    }
 
     #[test]
     fn cache_types_reject_quantized_v_without_flash_attention() {

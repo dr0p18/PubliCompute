@@ -245,6 +245,12 @@ impl Admission {
         !self.tail.is_empty() || !self.coda_b.is_empty() || self.st.contains(&St::Futura)
     }
 
+    /// Whether an arrival has not joined a queue yet. Unlike `pendenti`, this is
+    /// false for requests already queued, which may be waiting for a slot.
+    pub fn has_new_arrivals(&self) -> bool {
+        self.st.contains(&St::Futura)
+    }
+
     pub fn in_coda(&self) -> usize {
         self.tail.len() + self.coda_b.len()
     }
@@ -346,6 +352,27 @@ mod test {
         assert!(a.cancel(c4));
         assert!(a.arriva(100, false).is_empty());
         assert!(!a.pendenti());
+    }
+
+    #[test]
+    fn only_arrivals_outside_the_queues_are_new() {
+        let mut a = Admission::new(Vec::new(), 1, 1, 1);
+        assert!(!a.has_new_arrivals());
+        let c0 = a.aggiungi(Class::Interactive);
+        assert!(a.has_new_arrivals());
+        a.arriva(0, false);
+        assert!(!a.has_new_arrivals());
+        assert_eq!(a.prossima().map(|x| x.0), Some(c0));
+        // With every slot taken the request stays pending, but it is not new again.
+        let c1 = a.aggiungi(Class::Interactive);
+        assert!(a.has_new_arrivals());
+        a.arriva(0, false);
+        assert_eq!(a.prossima(), None);
+        assert!(a.pendenti() && !a.has_new_arrivals());
+        let c2 = a.aggiungi(Class::Batch);
+        assert!(a.cancel(c2));
+        assert!(!a.has_new_arrivals());
+        assert!(a.cancel(c1));
     }
 
     #[test]

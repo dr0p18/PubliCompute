@@ -1,0 +1,13 @@
+# Rust and package build output
+/target/
+/tools/pacchetto/build/
+/tools/pacchetto/out/
+
+# Model weights
+*.gguf
+
+# Secrets stay on this machine
+.env
+.env.*
+*.pem
+*.key

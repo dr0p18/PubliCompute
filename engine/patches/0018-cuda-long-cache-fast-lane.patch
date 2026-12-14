@@ -1,0 +1,37 @@
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include <cstring>
+ #include "common.cuh"
+ #include "fattn-common.cuh"
+ #include "fattn-mma-f16.cuh"
+@@ -801,13 +803,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+                     return BEST_FATTN_KERNEL_VEC;
+                 }
+             } else {
+-                if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+-                    if (Q->ne[1] <= 2) {
+-                        return BEST_FATTN_KERNEL_VEC;
+-                    }
+-                } else {
+-                    if (Q->ne[1] == 1) {
+-                        return BEST_FATTN_KERNEL_VEC;
++                // With many query heads per K/V head and a long cache, converting K/V to f16 once for the MMA kernel
++                // is cheaper than dequantizing them for every query head in the vec kernel.
++                static const char * const fast_env = getenv("PUBLICOMPUTE_FA_FAST");
++                static const bool fast_lane = fast_env != nullptr && strcmp(fast_env, "1") == 0;
++                const bool long_gqa = fast_lane && gqa_opt_applies && gqa_ratio > 4 && K->ne[1] >= 8192;
++                if (!long_gqa) {
++                    if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
++                        if (Q->ne[1] <= 2) {
++                            return BEST_FATTN_KERNEL_VEC;
++                        }
++                    } else {
++                        if (Q->ne[1] == 1) {
++                            return BEST_FATTN_KERNEL_VEC;
++                        }
+                     }
+                 }
+             }

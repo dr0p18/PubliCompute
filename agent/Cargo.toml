@@ -1,6 +1,6 @@
 [package]
 name = "publicompute-agent"
-version = "0.3.0"
+version = "0.4.0"
 description = "Registers a node and runs inference assignments"
 edition.workspace = true
 license.workspace = true
@@ -51,6 +51,8 @@ rand = "0.9.5"
 flate2 = "1.1.10"
 # Chain links use a configured relay without discovery or a default relay.
 iroh = "1.4.1"
+# The QUIC implementation under iroh, which does not re-export the settings of its congestion controller.
+noq-proto = { version = "1.4.0", default-features = false }
 
 # Process-group signals let the supervisor stop engine descendants on Unix.
 [target.'cfg(unix)'.dependencies]

@@ -132,6 +132,20 @@ impl Contribution {
         Ok(())
     }
 
+    /// A release may change the weights of a standard model. Keep a saved USE
+    /// choice whose weights left the manifest if its ID and quantization still
+    /// name exactly one entry. The new weights are verified before use.
+    pub fn refresh_model(&self) -> Result<()> {
+        let Preference { modo, model, .. } = self.preference();
+        let Some(saved) = model.filter(|m| modo == PreferenceMode::Usage && m.manifest_entry().is_none()) else {
+            return Ok(());
+        };
+        match crate::models::find_unique(&crate::models::MANIFEST, &saved.id, &saved.quant) {
+            Some(entry) => self.align_model(entry.into()),
+            None => Ok(()),
+        }
+    }
+
     /// Subscribe to preference changes so the session can publish them.
     pub fn subscribe(&self) -> watch::Receiver<Preference> {
         self.tx.subscribe()
@@ -288,6 +302,36 @@ mod tests {
         saved = reopened.imposta(PreferenceMode::Free, None).unwrap();
         reopened.align_model(chosen).unwrap();
         assert_eq!(reopened.preference(), saved);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn refresh_replaces_only_stale_standard_weights() {
+        let d = temp_dir("refresh");
+        let entry = &crate::models::MANIFEST[0];
+        let current = ModelSelection::from(entry);
+        let stale = ModelSelection { weights_sha256: Some("0".repeat(64)), ..current.clone() };
+        let c = Contribution::open(&d, usage("unused")).unwrap();
+
+        for kept in [
+            current.clone(),
+            ModelSelection { id: "custom".into(), ..stale.clone() },
+            ModelSelection { quant: "other".into(), ..stale.clone() },
+        ] {
+            let saved = c.imposta(PreferenceMode::Usage, Some(kept)).unwrap();
+            c.refresh_model().unwrap();
+            assert_eq!(c.preference(), saved);
+        }
+        let free = c.imposta(PreferenceMode::Free, None).unwrap();
+        c.refresh_model().unwrap();
+        assert_eq!(c.preference(), free);
+
+        let old = c.imposta(PreferenceMode::Usage, Some(stale)).unwrap();
+        c.refresh_model().unwrap();
+        let refreshed = c.preference();
+        assert_eq!(refreshed.model, Some(current));
+        assert!(refreshed.revision > old.revision);
+        assert_eq!(Contribution::open(&d, usage("unused")).unwrap().preference(), refreshed);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

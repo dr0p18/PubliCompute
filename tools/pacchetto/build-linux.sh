@@ -117,6 +117,8 @@ cargo build --locked --release -p publicompute-agent -p publicompute-stage -p pu
 echo "== 4. collect files"
 mkdir -p "$PKG/share"
 cp tools/install/publicompute-agent.service tools/install/uninstall.sh "$PKG/share/"
+# publicompute update runs this installer from the installed package.
+cp install.sh "$PKG/share/install.sh"
 cp "$B/target/release/publicompute-agent" "$B/target/release/publicompute-stage" "$B/target/release/publicompute" "$PKG/bin/"
 cp "$LLAMA_BIN/llama-server" "$PKG/bin/"
 # Preserve library symlink chains so SONAMEs resolve to the bundled binaries.

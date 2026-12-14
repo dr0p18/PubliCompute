@@ -1,5 +1,6 @@
 #!/bin/sh
 # Exercise install and uninstall with Podman. The container runs systemd as PID 1.
+# Pass PACKAGE.tar.zst to also check the installer in a release archive.
 set -eu
 
 if [ "${1:-}" != --inside ]; then
@@ -12,6 +13,14 @@ if [ "${1:-}" != --inside ]; then
     }
     trap cleanup 0
     trap 'exit 130' HUP INT TERM
+    if [ "$#" -gt 0 ]; then
+        archive=$1
+        # The other checks use a stand-in package. The real one must ship this installer unchanged.
+        tar --zstd -xOf "$archive" --wildcards 'publicompute-linux-x86_64-*/share/install.sh' > "$build/packaged-install.sh" ||
+            { printf 'Missing share/install.sh in %s.\n' "$archive" >&2; exit 1; }
+        cmp "$repo/install.sh" "$build/packaged-install.sh" ||
+            { printf 'share/install.sh in %s differs from install.sh.\n' "$archive" >&2; exit 1; }
+    fi
     cat > "$build/Containerfile" <<'IMAGE'
 FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -356,7 +365,7 @@ grep -Fx 'PUBLICOMPUTE_REGION=EU-IT' "$conf/agent.conf"
 grep -Fx 'PUBLICOMPUTE_RELAY=https://relay.publicompute.com:8443' "$conf/agent.conf"
 test "$(stat -c %u "$legacy_lock")" = "$(id -u fixture)"
 runuser -u fixture -- rm -- "$legacy_lock"
-model=$state/models/qwen3.5-9b-Q4_K_M.gguf
+model=$state/models/retained-weights.gguf
 preference=$state/contributo.json
 expect_preference() {
     python3 - "$preference" "$@" <<'PYFIX'
@@ -373,7 +382,7 @@ PYFIX
 test -z "$(ls -A "$state/models")"
 expect_preference libera
 # Retained weights must survive subsequent updates and uninstall --keep-models.
-printf 'legacy weights\n' > "$model"
+printf 'retained weights\n' > "$model"
 chown publicompute-agent:publicompute-agent "$model"
 socket=/run/publicompute-agent/agent.sock
 test "$(stat -c %a "$socket")" = 660
@@ -487,19 +496,18 @@ identity=$(cat "$state/identity.bin")
 PUBLICOMPUTE_LINK_CODE=fixture-relinked-code sh "$installer" --relink
 test "$(cat "$state/identity.bin")" != "$identity"
 
-# Recreate the model settings and preference left by a 0.1.3 installation.
-printf '%s\n' "$older_version" > "$prefix/VERSION"
-sed -i -e '/^PUBLICOMPUTE_REGION=/d' -e '/^PUBLICOMPUTE_RELAY=/d' "$conf/agent.conf"
-printf 'MODEL_PATH=%s\nMODEL_ID=qwen3.5-9b\nQUANTIZATION=Q4_K_M\n' "$model" >> "$conf/agent.conf"
-printf '%s\n' '{"modo":"uso","modello":{"id":"qwen3.5-9b","quant":"Q4_K_M"},"revisione":900}' > "$preference"
 partial=$state/models/Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf.agent.part
 printf 'resumable service download\n' > "$partial"
 chown publicompute-agent:publicompute-agent "$partial"
 sha256sum "$model" "$partial" > "$work/model-state-before"
-for step in migration double-quoted single-quoted; do
+# The configured region wins over --region, in either quoting. A missing one gets the default.
+for step in missing double-quoted single-quoted; do
     expected_region=EU
     set --
     case "$step" in
+        missing)
+            sed -i -e '/^PUBLICOMPUTE_REGION=/d' -e '/^PUBLICOMPUTE_RELAY=/d' "$conf/agent.conf"
+            ;;
         double-quoted)
             sed -i 's/^PUBLICOMPUTE_REGION=.*/PUBLICOMPUTE_REGION="EU-IT"/' "$conf/agent.conf"
             expected_region=EU-IT
@@ -512,7 +520,6 @@ for step in migration double-quoted single-quoted; do
     esac
     sh "$installer" "$@"
     expect_preference libera
-    test -z "$(sed -n '/^MODEL_/p; /^QUANTIZATION=/p' "$conf/agent.conf")"
     grep -Fx "PUBLICOMPUTE_REGION=$expected_region" "$conf/agent.conf"
     grep -Fx 'PUBLICOMPUTE_RELAY=https://relay.publicompute.com:8443' "$conf/agent.conf"
 done
@@ -520,6 +527,40 @@ test "$(cat "$prefix/VERSION")" = "$version"
 test "$(stat -c %i "$model")" = "$model_inode"
 PUBLICOMPUTE_MODEL=qwen4 sh "$installer"
 expect_preference uso qwen4-35b-a3b Q4_K
+PUBLICOMPUTE_MODEL=free sh "$installer"
+expect_preference libera
+
+# Upgrade a node with a private coordinator by rerunning the installer without
+# overrides. Every choice of the member must survive byte for byte.
+printf 'private fixture CA\n' > "$work/private-ca.pem"
+PUBLICOMPUTE_VERSION=$older_version PUBLICOMPUTE_BASE_URL=$url/older PUBLICOMPUTE_MODEL=qwen4 \
+    PUBLICOMPUTE_COORDINATOR=localhost:7777 PUBLICOMPUTE_SERVER_NAME=private.example \
+    PUBLICOMPUTE_CA_FILE=$work/private-ca.pem sh "$installer" --allow-downgrade
+test "$(cat "$prefix/VERSION")" = "$older_version"
+expect_preference uso qwen4-35b-a3b Q4_K
+grep -Fx 'COORDINATOR=localhost:7777' "$conf/agent.conf"
+grep -Fx 'SERVER_NAME=private.example' "$conf/agent.conf"
+cmp "$work/private-ca.pem" "$conf/ca.pem"
+# A layout the installer never writes, so that rewriting the preference cannot go unnoticed.
+printf '{ "modo": "uso", "modello": { "id": "qwen4-35b-a3b", "quant": "Q4_K" }, "revisione": 900 }\n' > "$preference"
+cp "$preference" "$work/preference-before"
+cp "$conf/agent.conf" "$work/agent.conf-before"
+identity=$(cat "$state/identity.bin")
+env -u PUBLICOMPUTE_MODEL -u PUBLICOMPUTE_COORDINATOR -u PUBLICOMPUTE_SERVER_NAME \
+    -u PUBLICOMPUTE_CA_FILE -u PUBLICOMPUTE_LINK_CODE sh "$installer"
+test "$(cat "$prefix/VERSION")" = "$version"
+cmp "$work/preference-before" "$preference"
+cmp "$work/agent.conf-before" "$conf/agent.conf"
+cmp "$work/private-ca.pem" "$conf/ca.pem"
+test "$(cat "$state/identity.bin")" = "$identity"
+systemctl is-active --quiet publicompute-agent.service
+
+# Explicit values replace the saved ones and leave the preference alone.
+PUBLICOMPUTE_COORDINATOR=127.0.0.1:7778 sh "$installer"
+grep -Fx 'COORDINATOR=127.0.0.1:7778' "$conf/agent.conf"
+grep -Fx 'SERVER_NAME=127.0.0.1' "$conf/agent.conf"
+cmp "$work/ca.pem" "$conf/ca.pem"
+cmp "$work/preference-before" "$preference"
 PUBLICOMPUTE_MODEL=free sh "$installer"
 expect_preference libera
 sha256sum -c "$work/model-state-before"

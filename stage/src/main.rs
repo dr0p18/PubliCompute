@@ -68,7 +68,10 @@ Head and reference:
   --arrivals LIST               Admit each prompt after the listed number of generation steps.
                                 Requests wait in arrival order when the slots are full.
   --first-token-delay N         Admission rounds before recording a new conversation's first token.
-                                Zero uses twice the number of groups and one waits for the first token.
+                                Zero uses twice the number of groups. A token that has not
+                                arrived is taken later, without stalling steps in flight.
+                                A positive N waits for the token at that round and does not
+                                pace prefill, so runs can be compared bit for bit.
   --prefill-order MODE          Prefill in arrival order (fifo, default) or round-robin.
   --output PREFIX               Write PREFIX.jsonl and PREFIX.summary.json.
 
@@ -82,6 +85,8 @@ Head of a chain:
   --next ADDR                   Next stage's listen address.
   --listen-token ADDR           Listen for the tail's token stream.
   --park-grace-s N              Protect parked member slots from public eviction for N seconds (default 0).
+  --dump-activations-dir DIR    Write raw FP16 prefill and decode activation samples to DIR on exit.
+  --dump-activations-max-mib N  Per-phase memory cap in MiB for activation dumps (default 64, 0 disables).
   --test-state-int8             Test only: quantize each outgoing row to int8 and restore FP32.
 
 Head and middle stage:
@@ -89,11 +94,12 @@ Head and middle stage:
                                 or int8-stream (scale per residual stream).
 
 Speculative decoding:
-  --draft-max-tokens N          Draft tokens per conversation per step (default 0, disabled).
+  --draft-max-tokens N          MTP or standalone ngram depth (default 0, disables drafting).
                                 Use the same maximum at every stage. Recurrent state uses
                                 additional snapshots so the tail can reject a draft without
                                 changing the sampled sequence.
   --draft-source F              Head: ngram (default, prompt lookup) or mtp (drafts from the tail).
+  --lookup-min-match N          Head with mtp: minimum exact match for prompt lookup (default 8, 0 disables).
   --test-draft-oracle FILE      Test only: take draft tokens from a reference transcript.
   --test-draft-corrupt-every N   Test only: change every Nth reference draft token.
   --draft-max-rows N            Head: stop adding draft rows once a batch reaches N rows (default 64).
@@ -161,12 +167,12 @@ fn parse(v: &[String]) -> Result<Args, String> {
                     | "prompt" | "n-prompt" | "skip" | "max-tokens" | "block" | "temperature" | "seed"
                     | "classes" | "interactive-reserve" | "arrivals" | "first-token-delay" | "prefill-order" | "output"
                     | "work-timeout-s" | "recovery-timeout-s" | "max-recoveries" | "service" | "next" | "listen-token"
-                    | "state-format" | "draft-max-tokens" | "draft-source" | "test-draft-oracle"
+                    | "state-format" | "draft-max-tokens" | "draft-source" | "lookup-min-match" | "test-draft-oracle"
                     | "test-draft-corrupt-every" | "draft-max-rows" | "test-mtp-depth" | "log-mtp"
                     | "hello-timeout-s" | "write-timeout-s" | "read-timeout-s" | "queue-max-mib" | "ingress-max-mib"
                     | "tls-cert" | "tls-key" | "tls-ca" | "capability" | "capability-pub" | "clock-offset-s"
                     | "input-format" | "index" | "listen" | "head-token" | "reconnect-grace-s"
-                    | "reserve-timeout-s" | "idle-timeout-s" | "park-ttl-s" | "park-grace-s" | "test-conv-error" | "test-pilot"
+                    | "reserve-timeout-s" | "idle-timeout-s" | "park-ttl-s" | "park-grace-s" | "dump-activations-dir" | "dump-activations-max-mib" | "test-conv-error" | "test-pilot"
                     | "tolerance" | "conversations" | "g-max" | "stages" | "shares" | "latency-ms" | "min-per-conv"
                     | "exclude-g" | "json"
             ) {
@@ -192,6 +198,7 @@ fn parse(v: &[String]) -> Result<Args, String> {
     if args.num("slots", 1_u32)? == 0 {
         return Err("--slots must be positive".into());
     }
+    args.num("dump-activations-max-mib", publicompute_stage::activation_dump::DEFAULT_MAX_MIB)?;
     // Check the cache options up front, before any model is read.
     args.cache()?;
     Ok(args)
@@ -424,7 +431,10 @@ mod execution {
             draft_oracle: a.text("test-draft-oracle").map(String::from),
             draft_oracle_corrupt_every: a.num("test-draft-corrupt-every", 0)?,
             draft_source: publicompute_stage::draft::DraftSource::da_testo(a.text("draft-source").unwrap_or("ngram"))?,
+            lookup_min_match: a.num("lookup-min-match", publicompute_stage::draft::HYBRID_LOOKUP_MIN_MATCH)?,
             mtp_k_prova: a.num("test-mtp-depth", 0)?,
+            dump_activations_dir: a.text("dump-activations-dir").map(String::from),
+            dump_activations_max_mib: a.num("dump-activations-max-mib", publicompute_stage::activation_dump::DEFAULT_MAX_MIB)?,
         };
         if let Some(flag) = a.mtp_flag() {
             return Err(format!("{flag} requires the tail; use --draft-source mtp on the head"));
@@ -581,5 +591,26 @@ mod tests {
         let err_auto = args(&["--cache-type-v", "q4_0"]).err().unwrap();
         assert!(err_auto.contains("requires --flash-attn on"), "{err_auto}");
         assert!(args(&["--cache-type-k", "q9"]).is_err());
+    }
+
+    #[test]
+    fn parse_accepts_and_validates_activation_dump_options() {
+        let def = args(&["--slots", "3"]).unwrap();
+        assert_eq!(def.text("dump-activations-dir"), None);
+        assert_eq!(
+            def.num("dump-activations-max-mib", publicompute_stage::activation_dump::DEFAULT_MAX_MIB).unwrap(),
+            64
+        );
+
+        let custom = args(&["--dump-activations-dir", "/tmp/acts", "--dump-activations-max-mib", "16"]).unwrap();
+        assert_eq!(custom.text("dump-activations-dir"), Some("/tmp/acts"));
+        assert_eq!(custom.num::<usize>("dump-activations-max-mib", 64).unwrap(), 16);
+
+        let disabled = args(&["--dump-activations-dir", "/tmp/acts", "--dump-activations-max-mib", "0"]).unwrap();
+        assert_eq!(disabled.num::<usize>("dump-activations-max-mib", 64).unwrap(), 0);
+
+        assert!(args(&["--dump-activations-dir", "--slots", "3"]).is_err());
+        assert!(args(&["--dump-activations-max-mib", "abc"]).is_err());
+        assert!(args(&["--dump-activations-max-mib", "-1"]).is_err());
     }
 }

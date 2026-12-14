@@ -12,8 +12,7 @@ use crate::{
 const NAME: &str = "PubliCompute";
 const KEYS: [&str; 5] = ["[U] use a model", "[F] free card", "[P] pause/resume", "[C] chat link", "[Q] quit"];
 
-// The 12×11 MARK from tools/sito/pixel-art.py (also in site/favicon.svg).
-// Each terminal cell holds two vertical pixels.
+// Each terminal cell packs two vertical pixels of the 12×11 mark.
 const MARK: [&str; 6] = [
     "█▀▀█    █▀▀█",
     "█▄▄█▀▀▀▀█▄▄█",
@@ -30,7 +29,6 @@ const LOGO: [&str; 4] = [
     "▀      ▀▀▀  ▀▀▀▀  ▀▀▀▀▀ ▀▀▀  ▀▀▀▀  ▀▀▀  ▀   ▀ ▀      ▀▀▀    ▀   ▀▀▀▀▀",
 ];
 
-// Almonds, irises and lids from eyes() in tools/sito/pixel-art.py.
 // Crop the empty space around and between the eyes to fit a narrow terminal.
 const EYES_WIDTH: usize = 29;
 const EYES_BLANK: [&str; 5] = [""; 5];

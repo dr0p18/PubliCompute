@@ -3,7 +3,7 @@
 //! vector per row. A non-tail stage returns residuals for all rows, and a
 //! tail exposes logits for the requested rows.
 
-use crate::kv_cache::{CacheConfig, CacheType, EffectiveCacheConfig, FlashAttn};
+use crate::kv_cache::{mtp_context_limits, CacheConfig, CacheType, EffectiveCacheConfig, FlashAttn};
 use publicompute_llama_sys as sys;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -379,16 +379,21 @@ impl Engine {
             }
             // Allocate context memory for exactly the configured slots, not groups x ceil(slots / groups).
             let per_gruppo = crate::admission::slots_per_group(o.slots, o.groups);
+            let rewind_cap = crate::draft::effective_rewind_cap(o.max_draft_tokens);
+            // The recurrent batch splitter needs room for the rollback suffix
+            // and its anchor, plus one row. Keep the public batch limit in Engine.
+            let min_native_batch = if rewind_cap == 0 { 0 } else { rewind_cap.saturating_add(2) };
+            let native_batch = o.n_batch.max(min_native_batch);
             for (group, &per_ctx) in per_gruppo.iter().enumerate() {
                 let mut cp = sys::llama_context_default_params();
-                cp.n_ctx = o.ctx_per_slot * per_ctx;
-                cp.n_batch = o.n_batch;
-                cp.n_ubatch = o.n_batch;
+                cp.n_ctx = (o.ctx_per_slot * per_ctx).max(min_native_batch);
+                cp.n_batch = native_batch;
+                cp.n_ubatch = native_batch;
                 cp.n_seq_max = per_ctx;
                 cp.n_threads = o.threads;
                 cp.n_threads_batch = o.threads;
                 cp.kv_unified = false;
-                cp.n_rs_seq = o.max_draft_tokens;
+                cp.n_rs_seq = rewind_cap;
                 cp.type_k = ggml_type(o.cache.k);
                 cp.type_v = ggml_type(o.cache.v);
                 cp.flash_attn_type = flash_attn_type(flash_attn_requested);
@@ -409,8 +414,10 @@ impl Engine {
                     let mut cm = sys::llama_context_default_params();
                     cm.n_ctx = o.ctx_per_slot * per_ctx;
                     // The last prefill batch may feed the first sampled token as one extra row.
-                    cm.n_batch = o.n_batch + 1;
-                    cm.n_ubatch = o.n_batch + 1;
+                    let (batch, ubatch, outputs_max) = mtp_context_limits(o.n_batch, per_ctx);
+                    cm.n_batch = batch;
+                    cm.n_ubatch = ubatch;
+                    cm.n_outputs_max = outputs_max;
                     cm.n_seq_max = per_ctx;
                     cm.n_threads = o.threads;
                     cm.n_threads_batch = o.threads;
@@ -535,6 +542,11 @@ impl Engine {
         }
         if n > self.n_batch + 1 {
             return Err(format!("MTP batch of {n} rows exceeds n_batch + 1 = {}", self.n_batch + 1));
+        }
+        // The engine aborts the process if a batch overflows its output buffer.
+        let outputs = rows.iter().filter(|r| r.logits).count();
+        if outputs > self.per_ctx[g] as usize {
+            return Err(format!("MTP batch requests {outputs} logit rows; its context holds {}", self.per_ctx[g]));
         }
         if stati.len() != n * self.mtp_state_width {
             return Err("wrong state width in MTP batch".into());

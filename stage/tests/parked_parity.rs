@@ -230,7 +230,6 @@ impl Chain {
     }
 
     fn chat_for_member(&mut self, id: u64, owner: u8, member: u8, messages: Vec<pb::Message>) -> Reply {
-        let mut frame = BytesMut::new();
         let request = pb::Request {
             id,
             messages,
@@ -245,6 +244,14 @@ impl Chain {
             member_key: if member == 0 { vec![] } else { vec![member; 16] },
             ..Default::default()
         };
+        let reply = self.request(request);
+        assert!(!reply.tokens.is_empty());
+        reply
+    }
+
+    fn request(&mut self, request: pb::Request) -> Reply {
+        let id = request.id;
+        let mut frame = BytesMut::new();
         wire::encode_frame(
             &pb::FromAgent {
                 body: Some(pb::from_agent::Body::Request(request)),
@@ -272,7 +279,6 @@ impl Chain {
                 pb::from_head::Body::Done(done) => {
                     assert_eq!(done.id, id);
                     assert!(matches!(done.reason.as_str(), "eog" | "max_token"), "{done:?}");
-                    assert!(!tokens.is_empty());
                     assert_eq!(
                         admission.map(|a| (a.slot, a.generation)),
                         done.slot_report.as_ref().map(|r| (r.slot, r.generation)),
@@ -1069,6 +1075,26 @@ const QWEN4_STAGES: u32 = 3;
 /// PLE table as a shard, the middle and the tail load only the trunk, and the
 /// tail drafts from the sidecar MTP model when `mtp` is set.
 fn start_qwen4_chain(format: &str, ttl: u32, mtp: bool, block: usize) -> Chain {
+    start_qwen4_chain_with(format, ttl, block, 1, u32::from(mtp))
+}
+
+/// The same chain with a choice of slots and draft depth (zero disables MTP).
+fn start_qwen4_chain_with(format: &str, ttl: u32, block: usize, slots: u32, depth: u32) -> Chain {
+    start_qwen4_chain_with_args(format, ttl, block, slots, depth, QWEN4_STAGES, &[], &[])
+}
+
+fn start_qwen4_chain_with_args(
+    format: &str,
+    ttl: u32,
+    block: usize,
+    slots: u32,
+    depth: u32,
+    stages: u32,
+    head_args: &[&str],
+    tail_args: &[&str],
+) -> Chain {
+    let mtp = depth > 0;
+    let (slots, depth) = (slots.to_string(), depth.to_string());
     let fixture = |name| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
     let (trunk, ple, sidecar) = (
         fixture("PUBLICOMPUTE_QWEN4_TRUNK_GGUF"),
@@ -1078,15 +1104,15 @@ fn start_qwen4_chain(format: &str, ttl: u32, mtp: bool, block: usize) -> Chain {
     let threads = std::env::var("PUBLICOMPUTE_TEST_THREADS").unwrap_or_else(|_| "2".into());
     let ngl = std::env::var("PUBLICOMPUTE_TEST_NGL").unwrap_or_else(|_| "0".into());
     let addresses: Vec<_> = {
-        let listeners: Vec<_> = (0..QWEN4_STAGES).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        let listeners: Vec<_> = (0..stages).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
         listeners.iter().map(|socket| socket.local_addr().unwrap().to_string()).collect()
     };
     let (layers, _) = engine::info_gguf(&trunk).unwrap();
     // The first cut leaves the PLE layers in the head.
-    let cut = layers / QWEN4_STAGES;
+    let cut = layers / stages;
     assert!(cut >= 2);
     let command = |role: &str, index: u32| {
-        let tail = index + 1 == QWEN4_STAGES;
+        let tail = index + 1 == stages;
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_publicompute-stage"));
         cmd.args([role, "--model", &trunk]);
         if index == 0 {
@@ -1098,7 +1124,7 @@ fn start_qwen4_chain(format: &str, ttl: u32, mtp: bool, block: usize) -> Chain {
             "--layer-end",
             &(if tail { -1 } else { ((index + 1) * cut) as i32 }).to_string(),
             "--slots",
-            "1",
+            &slots,
             "--groups",
             "1",
             "--ctx-per-slot",
@@ -1120,7 +1146,7 @@ fn start_qwen4_chain(format: &str, ttl: u32, mtp: bool, block: usize) -> Chain {
             "--park-ttl-s",
             &ttl.to_string(),
             "--draft-max-tokens",
-            if mtp { "1" } else { "0" },
+            &depth,
             "--stop-on-stdin-eof",
         ])
         .stdin(Stdio::piped())
@@ -1145,6 +1171,7 @@ fn start_qwen4_chain(format: &str, ttl: u32, mtp: bool, block: usize) -> Chain {
         "--draft-source",
         if mtp { "mtp" } else { "ngram" },
     ])
+    .args(head_args)
     .stdout(Stdio::piped());
     let mut head = head.spawn().unwrap();
     let input = head.stdin.take().unwrap();
@@ -1155,10 +1182,10 @@ fn start_qwen4_chain(format: &str, ttl: u32, mtp: bool, block: usize) -> Chain {
         pipes: Vec::new(),
         output,
     };
-    for index in 1..QWEN4_STAGES {
-        let mut cmd = command(if index + 1 == QWEN4_STAGES { "tail" } else { "middle" }, index);
-        if index + 1 == QWEN4_STAGES {
-            cmd.args(["--head-token", &addresses[0]]);
+    for index in 1..stages {
+        let mut cmd = command(if index + 1 == stages { "tail" } else { "middle" }, index);
+        if index + 1 == stages {
+            cmd.args(["--head-token", &addresses[0]]).args(tail_args);
             if mtp {
                 cmd.args(["--mtp-model", &sidecar]);
             }
@@ -1269,4 +1296,125 @@ fn qwen4_sidecar_process_chain_fp32() {
 #[cfg_attr(not(qwen4_sidecar_fixture), ignore = "requires Qwen4 trunk, PLE and MTP fixtures")]
 fn qwen4_sidecar_process_chain_int8_stream() {
     qwen4_process_chain("int8-stream");
+}
+
+/// Send the requests together and collect the tokens of each until all end.
+fn chat_together(chain: &mut Chain, sampling: pb::Sampling, questions: &[&str]) -> Vec<Vec<i32>> {
+    for (i, question) in questions.iter().enumerate() {
+        let request = pb::Request {
+            id: i as u64 + 1,
+            messages: vec![message("user", question)],
+            max_tokens: 32,
+            sampling: Some(sampling.clone()),
+            owner_key: vec![i as u8 + 1; 16],
+            ..Default::default()
+        };
+        let mut frame = BytesMut::new();
+        wire::encode_frame(&pb::FromAgent { body: Some(pb::from_agent::Body::Request(request)) }, &mut frame).unwrap();
+        chain.input.as_mut().unwrap().write_all(&frame).unwrap();
+    }
+    let mut tokens = vec![Vec::new(); questions.len()];
+    let mut pending = questions.len();
+    while pending > 0 {
+        match chain.recv() {
+            pb::from_head::Body::Status(_) | pb::from_head::Body::Admission(_) => {}
+            pb::from_head::Body::Token(token) => tokens[token.id as usize - 1].push(token.token),
+            pb::from_head::Body::Done(done) => {
+                assert!(matches!(done.reason.as_str(), "eog" | "max_token"), "{done:?}");
+                pending -= 1;
+            }
+            event => panic!("unexpected response: {event:?}"),
+        }
+    }
+    tokens
+}
+
+/// Two conversations sharing a group get the same tokens with and without MTP
+/// drafts three deep, greedy or sampled, with or without a nucleus cutoff.
+#[test]
+#[cfg_attr(not(qwen4_sidecar_fixture), ignore = "requires Qwen4 trunk, PLE and MTP fixtures")]
+fn qwen4_sampled_requests_match_with_and_without_drafts() {
+    let _serial = NATIVE_CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let questions = [QUESTION, FOLLOW_UP];
+    for (temperature, top_p) in [(0.0f32, 0.0f32), (0.7, 0.0), (0.7, 0.9)] {
+        let sampling = pb::Sampling { temperature, top_p, seed: 11, ..Default::default() };
+        let run = |depth| {
+            let mut chain = start_qwen4_chain_with("fp32", 0, N_BATCH as usize, 2, depth);
+            let tokens = chat_together(&mut chain, sampling.clone(), &questions);
+            chain.finish();
+            tokens
+        };
+        let (plain, drafted) = (run(0), run(3));
+        assert!(plain.iter().all(|t| t.len() > 1), "{plain:?}");
+        assert_eq!(drafted, plain, "T={temperature}, top_p={top_p}");
+    }
+}
+
+#[test]
+#[cfg_attr(not(qwen4_sidecar_fixture), ignore = "requires Qwen4 trunk, PLE and MTP fixtures")]
+fn qwen4_lookup_rewinds_six_to_eight_rows_without_changing_tokens() {
+    use publicompute_stage::draft::hybrid_prompt_lookup;
+
+    let _serial = NATIVE_CHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let start = |head_args: &[&str], tail_args: &[&str]| {
+        start_qwen4_chain_with_args("fp32", 0, N_BATCH as usize, 1, 2, 2, head_args, tail_args)
+    };
+    let mut baseline = start(&["--lookup-min-match", "0"], &[]);
+    let mut id = 0;
+    for temperature in [0.0, 0.7] {
+        let request = |id, prompt_token| pb::Request {
+            id,
+            prompt_token,
+            max_tokens: 16,
+            sampling: Some(pb::Sampling { temperature, seed: 11, ..Default::default() }),
+            ..Default::default()
+        };
+        // The mini model has synthetic weights. Probe prompts ending in a
+        // seven-token marker until the first sample completes an earlier
+        // eight-token match and the next sample rejects its continuation.
+        let (prompt, expected) = (0..64).find_map(|probe| {
+            let marker = [1, 2, 3, 4, 5, 6, 7];
+            let mut prompt = Vec::new();
+            for candidate in 0..24 {
+                prompt.extend(marker);
+                prompt.push(8 + (probe * 24 + candidate) % 248);
+                prompt.extend([0; 8]);
+            }
+            prompt.extend(marker);
+            id += 1;
+            let reply = baseline.request(request(id, prompt.clone()));
+            let tokens: Vec<_> = reply.tokens.iter().map(|&(token, _)| token).collect();
+            if tokens.len() != 16 {
+                return None;
+            }
+            let lookup = hybrid_prompt_lookup(&prompt, &tokens[..1], 8, 8);
+            (lookup.len() == 8 && lookup[0] != tokens[1]).then_some((prompt, tokens))
+        }).expect("no rejected lookup found in the miniature fixture");
+
+        for depth in 6..=8 {
+            let dir = tempfile::tempdir().unwrap();
+            let trace = dir.path().join("drafts.bin");
+            let mut hybrid = start(
+                &["--lookup-min-match", "8", "--draft-max-rows", &(depth + 1).to_string()],
+                &["--log-mtp", trace.to_str().unwrap()],
+            );
+            let reply = hybrid.request(request(1, prompt.clone()));
+            hybrid.finish();
+            let tokens: Vec<_> = reply.tokens.iter().map(|&(token, _)| token).collect();
+            assert_eq!(tokens, expected, "T={temperature}, rewind {depth}");
+
+            let bytes = std::fs::read(trace).unwrap();
+            assert_eq!(&bytes[..4], b"MTPL");
+            let vocab = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let entries: Vec<_> = bytes[8..].chunks_exact(24 + vocab * 4).map(|row| {
+                let step = u32::from_le_bytes(row[8..12].try_into().unwrap());
+                let discarded = u32::from_le_bytes(row[20..24].try_into().unwrap()) & 0xff_ffff;
+                (step, discarded)
+            }).collect();
+            assert!(entries.contains(&(1, depth)), "missing rejection at T={temperature}: {entries:?}");
+            assert!(entries.iter().any(|&(step, _)| step > 1), "missing MTP proposal after lookup: {entries:?}");
+            println!("T={temperature}: {depth} rejected lookup rows, {} identical output tokens", tokens.len());
+        }
+    }
+    baseline.finish();
 }

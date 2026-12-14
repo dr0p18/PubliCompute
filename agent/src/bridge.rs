@@ -23,10 +23,11 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use iroh::{
-    endpoint::{presets, Connection, RecvStream, SendStream, VarInt},
+    endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt},
     protocol::{AcceptError, ProtocolHandler, Router},
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr,
 };
+use noq_proto::congestion::CubicConfig;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -35,6 +36,23 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 pub const ALPN: &[u8] = b"publicompute/catena/0";
+
+/// Congestion window of a new network path. Chain traffic comes in bursts of
+/// tens to hundreds of KiB that rarely grow the window, and from the default of
+/// about 12 KiB each burst would take extra round trips.
+const INITIAL_WINDOW: u64 = 256 * 1024;
+/// Often enough to keep home router UDP mappings open between turns.
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+
+/// iroh's transport defaults with a larger initial window, on the same congestion controller.
+fn transport_config() -> QuicTransportConfig {
+    let mut cubic = CubicConfig::default();
+    cubic.initial_window(INITIAL_WINDOW);
+    QuicTransportConfig::builder()
+        .congestion_controller_factory(Arc::new(cubic))
+        .keep_alive_interval(KEEP_ALIVE)
+        .build()
+}
 
 const WIRE_VERSION: u8 = 1;
 /// Stream reset reasons reported to the peer that opened the stream.
@@ -304,6 +322,7 @@ impl Bridge {
             .relay_mode(RelayMode::custom([url.clone()]))
             .clear_address_lookup()
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .transport_config(transport_config())
             .bind()
             .await
             .map_err(|e| anyhow!("open iroh endpoint: {e}"))?;
@@ -789,6 +808,19 @@ pub mod tests {
             }
         });
         a
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connections_start_with_the_larger_window() {
+        use iroh::endpoint::PathId;
+        let (_server, url) = relay_di_prova().await;
+        let (a, b) = (ponte_di_prova(&url).await, ponte_di_prova(&url).await);
+        let peer = EndpointAddr::from_parts(b.router.endpoint().id(), [TransportAddr::Relay(a.relay.clone())]);
+        let conn = a.router.endpoint().connect(peer, ALPN).await.unwrap();
+        let path = conn.congestion_state(PathId::ZERO).expect("first path");
+        assert_eq!(path.initial_window(), INITIAL_WINDOW);
+        a.close().await;
+        b.close().await;
     }
 
     #[test]

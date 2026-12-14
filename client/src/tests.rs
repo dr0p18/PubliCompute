@@ -731,8 +731,8 @@ fn blocked_agent_displays_update_reason_in_status_and_dashboard() {
     status["connected"] = json!(false);
     status["engine"] = json!("blocked");
     status["gpu_lost"] = json!(true);
-    status["update_required"] = json!("the coordinator requires agent version 0.3.0");
-    let expected = "Update required: the coordinator requires agent version 0.3.0 — run the installer again";
+    status["update_required"] = json!("the coordinator requires agent version 0.4.0");
+    let expected = "Update required: the coordinator requires agent version 0.4.0 — run the installer again";
     for (name, args) in [("blocked-default", vec![]), ("blocked-status", vec!["status".into()])] {
         let p = temp_socket(name);
         let rx = fake_agent(&p, json!({"ok": true, "status": status}));

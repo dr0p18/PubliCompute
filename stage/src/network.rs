@@ -7,6 +7,7 @@ use crate::tls::{TlsError, StageSecurity};
 use prost::{encoding, Message};
 use publicompute_proto::stage::{self as pb, message::Body};
 use publicompute_proto::wire::{encode_frame, FrameError, MAX_FRAME_SIZE};
+use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -165,7 +166,8 @@ impl Reader {
                 pb::Stream::Prefill => len.min(n_batch).max(4) * 2 * size_of::<i32>(),
                 _ => 0,
             };
-            budget.reserve(3 * len + repeated + INGRESS_EVENT_OVERHEAD, wait)
+            let spare = if stream == pb::Stream::Prefill { budget.prefill_spare } else { (0, 0) };
+            budget.reserve_leaving(3 * len + repeated + INGRESS_EVENT_OVERHEAD, spare, wait)
         });
         self.set_read_deadline(seconds(&T_LETTURA_S));
         let Some((payload, mut permit)) = frame? else { return Ok(None) };
@@ -292,22 +294,38 @@ pub struct IngressBudget {
     available: Condvar,
     bytes: usize,
     events: usize,
+    /// Bytes and events that the prefill reader leaves free for generation.
+    prefill_spare: (usize, usize),
 }
 
 impl IngressBudget {
     pub fn new(bytes: usize, events: usize) -> Arc<Self> {
-        Arc::new(Self { used: Mutex::new((0, 0)), available: Condvar::new(), bytes, events })
+        Self::with_prefill_spare(bytes, events, (0, 0))
+    }
+
+    /// A budget for a stage that may hold prefill work for a long time. Without
+    /// a share of its own, generation would stall behind the held blocks.
+    pub fn with_prefill_spare(bytes: usize, events: usize, prefill_spare: (usize, usize)) -> Arc<Self> {
+        Arc::new(Self { used: Mutex::new((0, 0)), available: Condvar::new(), bytes, events, prefill_spare })
     }
 
     pub fn reserve(self: &Arc<Self>, bytes: usize, wait: Duration) -> Result<IngressPermit, String> {
+        self.reserve_leaving(bytes, (0, 0), wait)
+    }
+
+    /// Reserve while keeping `spare` bytes and events free. An empty budget
+    /// admits any frame it can hold, so a small budget cannot deadlock.
+    fn reserve_leaving(self: &Arc<Self>, bytes: usize, spare: (usize, usize), wait: Duration) -> Result<IngressPermit, String> {
         if bytes > self.bytes {
             return Err(format!("frame of {bytes} bytes exceeds the ingress budget of {} bytes", self.bytes));
         }
+        let full = |usage: &(usize, usize)| {
+            let (spare_bytes, spare_events) = if usage.1 == 0 { (0, 0) } else { spare };
+            bytes > self.bytes.saturating_sub(spare_bytes).saturating_sub(usage.0) || usage.1 >= self.events.saturating_sub(spare_events)
+        };
         let usage = self.used.lock().unwrap();
-        let (mut usage, _) = self.available.wait_timeout_while(usage, wait, |usage| {
-            bytes > self.bytes - usage.0 || usage.1 >= self.events
-        }).unwrap();
-        if bytes > self.bytes - usage.0 || usage.1 >= self.events {
+        let (mut usage, _) = self.available.wait_timeout_while(usage, wait, |usage| full(usage)).unwrap();
+        if full(&usage) {
             return Err("ingress queue remained full".into());
         }
         usage.0 += bytes;
@@ -441,6 +459,28 @@ impl Writer {
         self.fault.load(Ordering::SeqCst)
     }
 
+    /// Bytes accepted but not yet written to the socket, including the frame being written.
+    pub fn queued_bytes(&self) -> usize {
+        *self.budget.in_coda.lock().unwrap()
+    }
+
+    /// Whether a middle stage may compute more prefill for this link. The mark is
+    /// at most half the queue cap, so a result no larger than the other half is
+    /// queued at once. With a cap smaller than that, sending it can still wait.
+    pub fn has_prefill_room(&self) -> bool {
+        self.queued_bytes() < MIDDLE_PREFILL_HIGH_WATER.min(self.budget.tetto / 2)
+    }
+
+    /// Wait until at most `limit` bytes are queued. Return `false` if `wait` ends first.
+    pub fn wait_queued_below(&self, limit: usize, wait: Duration) -> Result<bool, String> {
+        let queued = self.budget.in_coda.lock().unwrap();
+        let (queued, _) = self.budget.cv.wait_timeout_while(queued, wait, |queued| *queued > limit && !self.failed()).unwrap();
+        if self.failed() {
+            return Err(format!("connection {} lost", self.name));
+        }
+        Ok(*queued <= limit)
+    }
+
     pub fn abort(&self) {
         let _ = self.socket.shutdown(std::net::Shutdown::Both);
     }
@@ -451,6 +491,65 @@ impl Writer {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+/// Queued bytes above which the head holds back the next prefill block, where
+/// `block_bytes` bounds one encoded block. One queued block still admits
+/// another, so the link stays busy with at most two blocks waiting. A deeper
+/// queue would only make the compute thread wait on it, stalling generation.
+/// The floor keeps small blocks from being sent one at a time.
+pub fn prefill_pace_limit(block_bytes: usize) -> usize {
+    block_bytes.max(1 << 20)
+}
+
+/// Queued bytes on the successor's prefill link above which a middle stage
+/// holds further prefill work instead of computing it.
+pub const MIDDLE_PREFILL_HIGH_WATER: usize = 16 << 20;
+
+/// Order and backpressure for work entering a middle stage. A slow successor
+/// must hold back prefill without stalling generation or looking like a dead
+/// link. Held items keep whatever they own, such as their ingress permit, so
+/// the predecessor's reader stops once the budget is full and TCP pushes back.
+/// Everything on the prefill stream (reset, open, block, close) leaves in
+/// arrival order. Generation steps are never held. All held work belongs to one
+/// link: the caller clears the gate when the link changes.
+pub struct PrefillGate<T> {
+    held: VecDeque<T>,
+}
+
+impl<T> Default for PrefillGate<T> {
+    fn default() -> Self {
+        Self { held: VecDeque::new() }
+    }
+}
+
+impl<T> PrefillGate<T> {
+    /// Take new work. Return it if it can run now, or keep it. `room` says
+    /// whether the successor's prefill link can take more.
+    pub fn offer(&mut self, generation: bool, item: T, room: bool) -> Option<T> {
+        if generation || (self.held.is_empty() && room) {
+            return Some(item);
+        }
+        self.held.push_back(item);
+        None
+    }
+
+    /// The oldest held item, once the successor has room.
+    pub fn release(&mut self, room: bool) -> Option<T> {
+        if room {
+            self.held.pop_front()
+        } else {
+            None
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.held.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
     }
 }
 
@@ -1014,6 +1113,130 @@ mod test {
         assert!(data.reserve(2, Duration::ZERO).is_err());
         drop(decoded);
         assert!(data.reserve(10, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn held_prefill_leaves_room_for_generation() {
+        let budget = IngressBudget::with_prefill_spare(100, 8, (40, 2));
+        let spare = budget.prefill_spare;
+        let first = budget.reserve_leaving(50, spare, Duration::ZERO).unwrap();
+        assert!(budget.reserve_leaving(11, spare, Duration::ZERO).is_err());
+        let second = budget.reserve_leaving(10, spare, Duration::ZERO).unwrap();
+        let step = budget.reserve(40, Duration::ZERO).unwrap();
+        drop((first, second, step));
+        // A frame larger than the prefill share still enters an empty budget.
+        assert!(budget.reserve_leaving(90, spare, Duration::ZERO).is_ok());
+        let held: Vec<_> = (0..6).map(|_| budget.reserve_leaving(1, spare, Duration::ZERO).unwrap()).collect();
+        assert!(budget.reserve_leaving(1, spare, Duration::ZERO).is_err());
+        assert!(budget.reserve(1, Duration::ZERO).is_ok());
+        drop(held);
+    }
+
+    #[test]
+    fn prefill_pacing_allows_one_block_in_reserve() {
+        let block = 8 << 20;
+        let limit = prefill_pace_limit(block);
+        // One queued block admits the next one, two do not.
+        assert!(block <= limit);
+        assert!(2 * block > limit);
+        assert_eq!(prefill_pace_limit(4096), 1 << 20);
+    }
+
+    #[test]
+    fn writer_reports_its_backlog_and_waits_for_room() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let writer = Writer::con_tetto(stream, "test", 64 << 20);
+        assert_eq!(writer.queued_bytes(), 0);
+        assert_eq!(writer.wait_queued_below(0, Duration::ZERO), Ok(true));
+
+        // Larger than the socket buffers, so it stays queued until the peer reads.
+        let size = 32 << 20;
+        assert!(writer.send_frame_with_wait(vec![0; size], Duration::ZERO).unwrap().is_none());
+        assert_eq!(writer.queued_bytes(), size);
+        assert_eq!(writer.wait_queued_below(1 << 20, Duration::from_millis(20)), Ok(false));
+
+        let reader = std::thread::spawn(move || std::io::copy(&mut peer, &mut std::io::sink()).unwrap());
+        assert_eq!(writer.wait_queued_below(0, Duration::from_secs(20)), Ok(true));
+        assert_eq!(writer.queued_bytes(), 0);
+        writer.terminate();
+        assert_eq!(reader.join().unwrap(), size as u64);
+    }
+
+    #[test]
+    fn waiting_for_room_fails_when_the_link_drops() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let writer = Writer::con_tetto(stream, "test", 64 << 20);
+        writer.send_frame_with_wait(vec![0; 32 << 20], Duration::ZERO).unwrap();
+        writer.abort();
+        assert!(writer.wait_queued_below(0, Duration::from_secs(20)).is_err());
+    }
+
+    /// Held work as the stage keeps it: a name for the order and its ingress permit.
+    fn held(budget: &Arc<IngressBudget>, name: &'static str) -> (&'static str, IngressPermit) {
+        (name, budget.reserve(1, Duration::ZERO).unwrap())
+    }
+
+    #[test]
+    fn prefill_gate_keeps_the_prefill_stream_in_order() {
+        let budget = IngressBudget::new(16, 16);
+        let mut gate = PrefillGate::default();
+        assert_eq!(gate.offer(false, held(&budget, "reset"), true).unwrap().0, "reset");
+        assert!(gate.offer(false, held(&budget, "open"), false).is_none());
+        // Room on the successor must not let later work overtake held work.
+        assert!(gate.offer(false, held(&budget, "block"), true).is_none());
+        assert!(gate.offer(false, held(&budget, "close"), true).is_none());
+        assert!(gate.release(false).is_none());
+        for expected in ["open", "block", "close"] {
+            assert_eq!(gate.release(true).unwrap().0, expected);
+        }
+        assert!(gate.is_empty());
+        assert!(gate.release(true).is_none());
+    }
+
+    #[test]
+    fn prefill_gate_never_holds_a_generation_step() {
+        let budget = IngressBudget::new(16, 16);
+        let mut gate = PrefillGate::default();
+        assert!(gate.offer(false, held(&budget, "block"), false).is_none());
+        for room in [false, true] {
+            assert_eq!(gate.offer(true, held(&budget, "step"), room).unwrap().0, "step");
+        }
+        assert_eq!(gate.release(true).unwrap().0, "block");
+    }
+
+    #[test]
+    fn clearing_the_prefill_gate_releases_its_permits() {
+        let budget = IngressBudget::new(2, 16);
+        let mut gate = PrefillGate::default();
+        gate.offer(false, held(&budget, "a"), false);
+        gate.offer(false, held(&budget, "b"), false);
+        // Held work fills the budget, which is what stops the predecessor's reader.
+        assert!(budget.reserve(1, Duration::ZERO).is_err());
+        let waiting = budget.clone();
+        let reader = std::thread::spawn(move || waiting.reserve(1, Duration::from_secs(5)).map(drop));
+        gate.clear();
+        assert!(reader.join().unwrap().is_ok());
+        assert!(gate.is_empty());
+        assert!(budget.reserve(2, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn prefill_room_stays_under_the_queue_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for (cap, limit) in [(64 << 20, MIDDLE_PREFILL_HIGH_WATER), (8 << 20, 4 << 20)] {
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (_peer, _) = listener.accept().unwrap();
+            let writer = Writer::con_tetto(stream, "test", cap);
+            assert!(writer.has_prefill_room());
+            // The peer never reads, so a frame past the socket buffers stays queued.
+            writer.send_frame_with_wait(vec![0; limit.max(32 << 20)], Duration::ZERO).unwrap();
+            assert!(!writer.has_prefill_room());
+            writer.abort();
+        }
     }
 
     #[test]
