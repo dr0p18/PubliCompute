@@ -211,6 +211,26 @@ fn custom_rows(s: &Status, width: u16, color: bool) -> Vec<String> {
         field("Room", single_line(room.unwrap_or("unknown"))),
         field("Model", single_line(model.map_or("unknown", String::as_str))),
     ], width, color));
+    if let Some(c) = contribution {
+        let mut fields = Vec::new();
+        if let Some(chains) = c.room_chains_text() {
+            fields.push(field("Chains", chains));
+        }
+        if let Some(queue) = c.room_queue_text() {
+            fields.push(field("Queue", queue));
+        }
+        if !fields.is_empty() {
+            rows.extend(finish(fields, width, color));
+        }
+    }
+    if let Some(limits) = contribution.and_then(|c| c.room_limits.as_ref()) {
+        let mut fields = vec![field("Max RTT", limits.rtt_text()), field("Min VRAM", limits.vram_text())];
+        if !limits.locality.is_empty() {
+            fields.insert(0, field("Locality", limits.locality_text()));
+        }
+        rows.extend(finish(fields, width, color));
+        rows.extend(message(&format!("Estimate: {}", limits.estimate_text()), width, Style::Plain, color));
+    }
     if let Some(d) = download {
         let (bar, progress) = if d.total_bytes == 0 {
             (None, format!("{} GiB (total unknown)", gib(d.bytes)))
@@ -259,6 +279,9 @@ fn status_rows(s: &Status, width: u16, now: i64, color: bool) -> Vec<String> {
     }
     if let Some(error) = &s.model_error {
         rows.extend(message(&format!("! {}", single_line(error)), width, Style::Warn, color));
+    }
+    if let Some(line) = s.update_available_line() {
+        rows.extend(message(&line, width, Style::Plain, color));
     }
     if let Some(until) = s.contribution.as_ref().and_then(|c| c.stable_until).filter(|u| *u > now) {
         rows.extend(message(&format!("change pending until {} UTC", hhmm_utc(until)), width, Style::Dim, color));

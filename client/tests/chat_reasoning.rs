@@ -37,12 +37,12 @@ fn chat(model: Value, question: &[&str], input: &[u8], replies: &[(&[&str], &str
 
     thread::scope(|scope| {
         let id = model["id"].as_str().unwrap();
-        let model = &model;
-        let discovery_requests = if model["room_id"].is_string() { 1 } else { 2 };
+        let mut catalog = model.clone();
+        catalog["mode"] = json!("OPEN");
         let server = scope.spawn(move || {
             let mut requests = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(5);
-            for index in 0..replies.len() + discovery_requests {
+            while requests.len() < replies.len() {
                 let (mut socket, _) = loop {
                     match listener.accept() {
                         Ok(connection) => break connection,
@@ -67,19 +67,19 @@ fn chat(model: Value, question: &[&str], input: &[u8], replies: &[(&[&str], &str
                         size = value.trim().parse().unwrap();
                     }
                 }
-                if index < discovery_requests {
-                    let (path, body) = if index == 0 {
-                        ("/v1/models", json!({"data":[model]}))
-                    } else {
-                        ("/v1/custom", json!({"room":null}))
-                    };
-                    assert_eq!(request_line.trim(), format!("GET {path} HTTP/1.1"));
+                // Discovery happens at startup and again before every turn.
+                let discovery = match request_line.trim() {
+                    "GET /v1/models HTTP/1.1" => Some(json!({"data":[catalog]})),
+                    "GET /v1/custom HTTP/1.1" => Some(json!({"room":null})),
+                    _ => None,
+                };
+                if let Some(body) = discovery {
                     let body = body.to_string();
                     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                     continue;
                 }
                 assert_eq!(request_line.trim(), "POST /v1/chat/completions HTTP/1.1");
-                let (chunks, reason) = replies[index - discovery_requests];
+                let (chunks, reason) = replies[requests.len()];
                 let mut body = vec![0; size];
                 reader.read_exact(&mut body).unwrap();
                 requests.push(serde_json::from_slice::<Value>(&body).unwrap());
@@ -153,16 +153,13 @@ fn chat_hides_only_reasoning_opened_in_the_prompt_or_stream() {
     let visible = ["an", "swer"];
     for (model, chunks) in [
         (json!({"id":"qwen4-35b-a3b"}), &implicit[..]),
-        (json!({"id":"custom-42","room_id":"room","architecture":"qwen4exp"}), &implicit[..]),
-        (json!({"id":"custom-42","room_id":"room","architecture":"qwen3"}), &visible[..]),
-        (json!({"id":"custom-42","room_id":"room","architecture":"llama"}), &visible[..]),
-        (json!({"id":"custom-42","room_id":"room"}), &visible[..]),
-        (json!({"id":"custom-42","room_id":"room"}), &["<th", "ink>private</th", "ink> answer"][..]),
+        (json!({"id":"m42"}), &visible[..]),
+        (json!({"id":"m42"}), &["<th", "ink>private</th", "ink> answer"][..]),
     ] {
         let (output, requests) = chat(model.clone(), &["question"], b"", &[(chunks, "stop")]);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(output.stdout, b"answer", "{model}");
         assert_eq!(requests[0]["model"], model["id"]);
-        assert_eq!(requests[0]["room_id"], model["room_id"]);
+        assert!(requests[0].get("room_id").is_none());
     }
 }

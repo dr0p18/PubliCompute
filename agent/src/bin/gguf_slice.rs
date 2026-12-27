@@ -37,6 +37,9 @@ enum Command {
         layer_end: LayerEnd,
         #[arg(long)]
         external_ple: bool,
+        /// Keep the fused MTP block in a tail slice.
+        #[arg(long)]
+        include_mtp: bool,
         #[arg(long = "drop-tensor")]
         drop_tensors: Vec<String>,
     },
@@ -81,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
             layer_start,
             layer_end,
             external_ple,
+            include_mtp,
             drop_tensors,
         } => {
             let mut source = open_inputs(input).await?;
@@ -88,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
                 layer_start,
                 layer_end: layer_end.0,
                 external_ple,
+                include_mtp,
                 drop_tensors,
                 expected_header_sha256: None,
             };

@@ -11,7 +11,10 @@ use publicompute_proto::wire::{encode_frame, try_decode_frame};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 /// Each entry carries a token ID, its display text, and the end-of-generation flag.
@@ -131,6 +134,8 @@ fn head() {
     manda(&mut stdout, pb::FromHead { body: Some(pb::from_head::Body::Status(pb::Status { free_slots: 4, pending: 0 })) });
     let write = Arc::new(Mutex::new(stdout));
     let annullate: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+    let room_admission = std::env::var("FAKE_STAGE_ROOM_ADMISSION").as_deref() == Ok("1");
+    let next_gen = Arc::new(AtomicU64::new(1));
     let mut stdin = std::io::stdin().lock();
     let (mut buf, mut tmp) = (BytesMut::new(), vec![0u8; 4096]);
     loop {
@@ -142,7 +147,8 @@ fn head() {
                         close_stdout_and_wait();
                     }
                     let (write, annullate) = (write.clone(), annullate.clone());
-                    std::thread::spawn(move || request(r, ritardo, &write, &annullate));
+                    let generation = next_gen.fetch_add(1, Ordering::Relaxed);
+                    std::thread::spawn(move || request(r, ritardo, room_admission, generation, &write, &annullate));
                 }
                 Some(pb::from_agent::Body::Cancel(a)) => {
                     eprintln!("[fake-stage] Cancel received for request {}", a.id);
@@ -163,24 +169,43 @@ fn testo_di(r: &pb::Request) -> String {
     r.messages.iter().rev().find(|m| m.role == "user").map(|m| m.text.clone()).unwrap_or_else(|| r.text.clone())
 }
 
-fn request(r: pb::Request, ritardo: Duration, write: &Arc<Mutex<std::io::Stdout>>, annullate: &Arc<Mutex<HashSet<u64>>>) {
+fn request(
+    r: pb::Request,
+    ritardo: Duration,
+    room_admission: bool,
+    generation: u64,
+    write: &Arc<Mutex<std::io::Stdout>>,
+    annullate: &Arc<Mutex<HashSet<u64>>>,
+) {
     let text = testo_di(&r);
     let send = |m: pb::FromHead| {
         let mut w = write.lock().unwrap();
         manda(&mut *w, m)
     };
-    let cached = text == "cached-ciao" && r.owner_key == [0x1f; 16] && r.member_seat && r.member_key == [0x3f; 16];
-    if cached {
-        send(pb::FromHead { body: Some(pb::from_head::Body::Admission(pb::Admission {
-            id: r.id,
-            slot_taken: Some(publicompute_proto::common::SlotTaken { slot: 0, generation: 1 }),
-        })) });
-    }
     if text.contains("rifiuta") || text == "capacity-unavailable" {
         let error = if text == "capacity-unavailable" { "capacity_unavailable" } else { "context_length_exceeded" };
         send(pb::FromHead { body: Some(pb::from_head::Body::Done(pb::Done { id: r.id, reason: "error".into(), error: error.into(), ..Default::default() })) });
         return;
     }
+    let cached = text == "cached-ciao" && r.owner_key == [0x1f; 16] && r.member_seat && r.member_key == [0x3f; 16];
+    let slot_taken = if cached {
+        Some(publicompute_proto::common::SlotTaken { slot: 0, generation: 1 })
+    } else if room_admission {
+        Some(publicompute_proto::common::SlotTaken { slot: ((generation - 1) % 4) as u32, generation })
+    } else {
+        None
+    };
+    if let Some(taken) = slot_taken {
+        send(pb::FromHead { body: Some(pb::from_head::Body::Admission(pb::Admission {
+            id: r.id,
+            slot_taken: Some(taken),
+        })) });
+    }
+    let slot_report = slot_taken.map(|taken| publicompute_proto::common::SlotReport {
+        slot: taken.slot,
+        generation: taken.generation,
+        parked: cached || (room_admission && !r.owner_key.is_empty()),
+    });
     if matches!(text.as_str(), "stall-chat-output" | "flood-chat-output") {
         let count = if text == "stall-chat-output" { 1 } else { 16 };
         for step in 0..count {
@@ -195,7 +220,7 @@ fn request(r: pb::Request, ritardo: Duration, write: &Arc<Mutex<std::io::Stdout>
         while !annullate.lock().unwrap().remove(&r.id) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        send(pb::FromHead { body: Some(pb::from_head::Body::Done(pb::Done { id: r.id, reason: "cancelled".into(), ..Default::default() })) });
+        send(pb::FromHead { body: Some(pb::from_head::Body::Done(pb::Done { id: r.id, reason: "cancelled".into(), slot_report, ..Default::default() })) });
         return;
     }
     // Hold this request until cancellation to simulate a prefill that never finishes.
@@ -203,7 +228,7 @@ fn request(r: pb::Request, ritardo: Duration, write: &Arc<Mutex<std::io::Stdout>
         while !annullate.lock().unwrap().remove(&r.id) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        send(pb::FromHead { body: Some(pb::from_head::Body::Done(pb::Done { id: r.id, reason: "cancelled".into(), ..Default::default() })) });
+        send(pb::FromHead { body: Some(pb::from_head::Body::Done(pb::Done { id: r.id, reason: "cancelled".into(), slot_report, ..Default::default() })) });
         return;
     }
     let max = if r.max_tokens == 0 { u32::MAX } else { r.max_tokens } as usize;
@@ -237,7 +262,7 @@ fn request(r: pb::Request, ritardo: Duration, write: &Arc<Mutex<std::io::Stdout>
             usage: Some(pb::Usage { prompt_tokens: prompt.len() as u32, generated_tokens: generati, cached_prompt_tokens: if cached { 4 } else { 0 } }),
             timings: Some(pb::Timings { wait_ms: 1.0, ttft_ms: 5.0, total_ms: 10.0 }),
             prompt_token: prompt,
-            slot_report: cached.then_some(publicompute_proto::common::SlotReport { slot: 0, generation: 1, parked: true }),
+            slot_report,
             ..Default::default()
         })),
     });

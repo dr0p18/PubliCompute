@@ -1,11 +1,10 @@
 //! Drafting puts consecutive rows of one conversation in a group step. The
-//! head proposes continuation tokens from prompt lookup or from the tail.
+//! head proposes continuation tokens from exact prompt lookup or from the tail.
 //! A row is valid only when its input matches the sample from the previous
 //! valid row. The tail uses the same per-step seed for draft verification
 //! and ordinary generation. Remove rejected rows from context before decoding
 //! their replacement tokens.
 
-pub const N_MAX: usize = 4;
 pub const HYBRID_LOOKUP_MIN_MATCH: usize = 8;
 pub const HYBRID_LOOKUP_MAX_DRAFT: usize = 8;
 pub const SOGLIA_MEDIA: f64 = 0.15;
@@ -51,28 +50,22 @@ pub fn hybrid_prompt_lookup(prompt: &[i32], generated: &[i32], k: usize, min_mat
     Vec::new()
 }
 
-/// Match the longest available suffix against earlier tokens, preferring
-/// the most recent occurrence at the same length. Return up to k tokens
-/// that followed the match. No match or a zero limit gives an empty draft.
-pub fn prompt_lookup(storia: &[i32], k: usize, n_max: usize) -> Vec<i32> {
-    let len = storia.len();
-    if k == 0 || len < 2 {
-        return Vec::new();
-    }
-    for n in (1..=n_max.min(len - 1)).rev() {
-        let suffisso = &storia[len - n..];
-        // Start before the suffix so lookup cannot match it against itself.
-        for i in (0..len - n).rev() {
-            if &storia[i..i + n] == suffisso {
-                let da = i + n;
-                let a = (da + k).min(len);
-                if a > da {
-                    return storia[da..a].to_vec();
-                }
-            }
-        }
-    }
-    Vec::new()
+/// Largest exact lookup burst. Standalone drafting stays within the configured
+/// depth. Alongside MTP the burst may use the whole rewind reserve.
+pub fn lookup_cap(source: DraftSource, max_draft_tokens: u32) -> usize {
+    let depth = match source {
+        DraftSource::Ngram => max_draft_tokens,
+        DraftSource::Mtp => effective_rewind_cap(max_draft_tokens),
+    };
+    HYBRID_LOOKUP_MAX_DRAFT.min(depth as usize)
+}
+
+/// One conversation's exact lookup for a step. The limit covers the burst cap,
+/// the response and context room and the spare batch rows. Calling it consumes
+/// one step of a lookup pause. No shorter match is tried.
+pub fn exact_lookup(state: &mut DraftState, prompt: &[i32], generated: &[i32], min_match: usize, limit: usize) -> Vec<i32> {
+    let k = state.k_da_proporre().min(limit);
+    hybrid_prompt_lookup(prompt, generated, k, min_match)
 }
 
 #[derive(Debug, Clone)]
@@ -206,7 +199,7 @@ pub fn rewind_boundary(timeout: u32, pos: u32) -> Option<u32> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DraftSource {
-    /// Look up a continuation in the head's token history.
+    /// Look up an exact match in the head's token history.
     #[default]
     Ngram,
     /// Use the continuation returned by the tail, with exact lookup at the head.
@@ -613,28 +606,61 @@ mod test {
     }
 
     #[test]
-    fn lookup_finds_longest_ngram_and_continuation() {
-        // The longest match is the final four-token suffix. Its earlier occurrence supplies the draft.
-        let s = [5, 1, 2, 3, 4, 9, 9, 7, 1, 2, 3, 4];
-        assert_eq!(prompt_lookup(&s, 3, 4), vec![9, 9, 7]);
-        assert_eq!(prompt_lookup(&s, 2, 4), vec![9, 9]);
-        assert_eq!(prompt_lookup(&[1, 2, 3, 1, 2], 8, 4), vec![3, 1, 2]);
+    fn exact_lookup_needs_the_whole_minimum_match() {
+        // The earlier occurrence of 1..=8 is followed by 42, 43.
+        let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 42, 43];
+        let mut state = DraftState::new(HYBRID_LOOKUP_MAX_DRAFT);
+        let eight = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(exact_lookup(&mut state, &prompt, &eight, HYBRID_LOOKUP_MIN_MATCH, 2), [42, 43]);
+        // Seven matching tokens propose nothing: there is no shorter fallback.
+        let seven = [99, 2, 3, 4, 5, 6, 7, 8];
+        assert!(exact_lookup(&mut state, &prompt, &seven, HYBRID_LOOKUP_MIN_MATCH, 2).is_empty());
+        assert!(exact_lookup(&mut state, &prompt, &eight, 0, 2).is_empty());
+        assert!(exact_lookup(&mut state, &prompt, &eight, HYBRID_LOOKUP_MIN_MATCH, 0).is_empty());
     }
 
     #[test]
-    fn lookup_tries_lengths_four_to_one_and_skips_without_match() {
-        let s = [8, 3, 4, 7, 8];
-        assert_eq!(prompt_lookup(&s, 2, 4), vec![3, 4]);
-        assert!(prompt_lookup(&[1, 2, 3, 4], 4, 4).is_empty());
-        assert!(prompt_lookup(&[1, 1, 1], 0, 4).is_empty());
-        assert!(prompt_lookup(&[1], 4, 4).is_empty());
-        assert!(prompt_lookup(&[], 4, 4).is_empty());
+    fn lookup_cap_follows_the_draft_source() {
+        assert_eq!(lookup_cap(DraftSource::Ngram, 0), 0);
+        assert_eq!(lookup_cap(DraftSource::Ngram, 1), 1);
+        assert_eq!(lookup_cap(DraftSource::Ngram, 5), 5);
+        assert_eq!(lookup_cap(DraftSource::Ngram, 12), 8);
+        assert_eq!(lookup_cap(DraftSource::Mtp, 0), 0);
+        assert_eq!(lookup_cap(DraftSource::Mtp, 1), 8);
+        assert_eq!(lookup_cap(DraftSource::Mtp, 12), 8);
+
+        let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 42, 43];
+        let mut state = DraftState::new(HYBRID_LOOKUP_MAX_DRAFT);
+        let cap = lookup_cap(DraftSource::Ngram, 1);
+        assert_eq!(exact_lookup(&mut state, &prompt, &prompt[..8], HYBRID_LOOKUP_MIN_MATCH, cap), [42]);
     }
 
     #[test]
-    fn lookup_prefers_latest_match_at_equal_length() {
-        let s = [1, 2, 10, 1, 2, 20, 1, 2];
-        assert_eq!(prompt_lookup(&s, 1, 2), vec![20]);
+    fn rejected_lookup_shrinks_then_pauses_at_depth_one() {
+        let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 42, 43];
+        let generated = &prompt[..8];
+        let mut conv = BozzaConv::new(1);
+        let mut total = ContatoriBozza::default();
+        let mut proposals = 0;
+        loop {
+            let draft = exact_lookup(&mut conv.lookup_state, &prompt, generated, HYBRID_LOOKUP_MIN_MATCH, 1);
+            if draft.is_empty() {
+                break;
+            }
+            assert_eq!(draft, [42]);
+            proposals += 1;
+            assert!(proposals < 16, "rejections never paused the lookup");
+            conv.lookup_in_flight = true;
+            conv.update_acceptance(draft.len(), 0, &mut total);
+        }
+        assert_eq!(proposals, 6);
+        assert_eq!(conv.state.k_da_proporre(), 1, "the other draft state is untouched");
+        assert_eq!(total.lookup_accepted_tokens, 0);
+        // The call that returned nothing consumed the first paused step.
+        for _ in 1..PASSI_PAUSA {
+            assert!(exact_lookup(&mut conv.lookup_state, &prompt, generated, HYBRID_LOOKUP_MIN_MATCH, 1).is_empty());
+        }
+        assert_eq!(exact_lookup(&mut conv.lookup_state, &prompt, generated, HYBRID_LOOKUP_MIN_MATCH, 1), [42]);
     }
 
     #[test]

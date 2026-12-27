@@ -251,6 +251,35 @@ struct LegacyModelInventory {
     models: Vec<node::InstalledModel>,
 }
 
+/// Legacy CachedCustomStage schema without include_mtp (before field 9).
+#[derive(Clone, PartialEq, prost::Message)]
+struct LegacyCachedCustomStage {
+    #[prost(bytes = "vec", tag = "1")]
+    weights_sha256: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    layer_start: u32,
+    #[prost(uint32, tag = "3")]
+    layer_end: u32,
+    #[prost(bool, tag = "4")]
+    is_head: bool,
+    #[prost(bool, tag = "5")]
+    is_tail: bool,
+    #[prost(bool, tag = "6")]
+    has_ple: bool,
+    #[prost(string, tag = "7")]
+    commit_sha: String,
+    #[prost(string, tag = "8")]
+    header_sha256: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct LegacyCachedModelInventory {
+    #[prost(message, repeated, tag = "1")]
+    models: Vec<node::InstalledModel>,
+    #[prost(message, repeated, tag = "2")]
+    cached_custom_stages: Vec<LegacyCachedCustomStage>,
+}
+
 #[test]
 fn model_inventory_cached_custom_stages_round_trip_and_wire_compat() {
     use prost::Message;
@@ -271,11 +300,12 @@ fn model_inventory_cached_custom_stages_round_trip_and_wire_compat() {
         weights_sha256: vec![0xbb; 32],
         layer_start: 0,
         layer_end: 18,
-        is_head: true,
-        is_tail: false,
+        is_head: false,
+        is_tail: true,
         has_ple: true,
         commit_sha: "a".repeat(40),
         header_sha256: "b".repeat(64),
+        include_mtp: true,
     };
     let inv = node::ModelInventory {
         models: vec![installed.clone()],
@@ -292,8 +322,87 @@ fn model_inventory_cached_custom_stages_round_trip_and_wire_compat() {
     let legacy = LegacyModelInventory::decode(bytes.as_slice()).unwrap();
     assert_eq!(legacy.models, vec![installed.clone()]);
 
+    // Legacy CachedCustomStage decoders skip field 9 cleanly.
+    let legacy_with_stage = LegacyCachedModelInventory::decode(bytes.as_slice()).unwrap();
+    assert_eq!(legacy_with_stage.cached_custom_stages.len(), 1);
+    assert_eq!(legacy_with_stage.cached_custom_stages[0].commit_sha, stage.commit_sha);
+
+    // Legacy payloads omitting field 9 decode with include_mtp == false.
+    let decoded_without_field9 =
+        node::ModelInventory::decode(legacy_with_stage.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded_without_field9.cached_custom_stages.len(), 1);
+    assert!(!decoded_without_field9.cached_custom_stages[0].include_mtp);
+
     // Legacy payloads omitting field 2 decode with an empty cached_custom_stages list.
     let from_legacy = node::ModelInventory::decode(legacy.encode_to_vec().as_slice()).unwrap();
     assert_eq!(from_legacy.models, vec![installed]);
     assert!(from_legacy.cached_custom_stages.is_empty());
+}
+
+/// Legacy ContributionStatus schema without fields 11-13 (multi-chain room status).
+#[derive(Clone, PartialEq, prost::Message)]
+struct LegacyContributionStatus {
+    #[prost(enumeration = "node::ContributionMode", tag = "1")]
+    effective_mode: i32,
+    #[prost(message, optional, tag = "2")]
+    serving: Option<common::ModelRef>,
+    #[prost(bool, tag = "3")]
+    in_chain: bool,
+    #[prost(bool, tag = "4")]
+    free_seat: bool,
+    #[prost(enumeration = "node::FreeSeatReason", tag = "5")]
+    reason: i32,
+    #[prost(message, optional, tag = "6")]
+    stable_until: Option<prost_types::Timestamp>,
+    #[prost(uint64, tag = "7")]
+    revision: u64,
+    #[prost(string, tag = "8")]
+    detail: String,
+    #[prost(string, tag = "9")]
+    room_id: String,
+    #[prost(message, optional, tag = "10")]
+    room_limits: Option<node::RoomLimits>,
+}
+
+#[test]
+fn contribution_status_room_queue_round_trip_and_wire_compat() {
+    use prost::Message;
+
+    let status = node::ContributionStatus {
+        effective_mode: node::ContributionMode::Custom as i32,
+        serving: Some(common::ModelRef {
+            model_id: "qwen4-35b-a3b".into(),
+            quantization: "Q4_K".into(),
+            weights_sha256: vec![0x11; 32],
+        }),
+        in_chain: false,
+        free_seat: false,
+        reason: node::FreeSeatReason::WaitingPeers as i32,
+        revision: 7,
+        detail: "Queued for another room chain.".into(),
+        room_id: "cr_room1".into(),
+        room_active_chains: 2,
+        room_queue_position: 3,
+        room_queue_size: 5,
+        ..Default::default()
+    };
+    check_round_trip(status.clone());
+    check_round_trip(node::CoordinatorMessage {
+        seq: 99,
+        body: Some(node::coordinator_message::Body::ContributionStatus(status.clone())),
+    });
+
+    // Legacy decoders without fields 11-13 skip them cleanly.
+    let encoded = status.encode_to_vec();
+    let legacy = LegacyContributionStatus::decode(encoded.as_slice()).unwrap();
+    assert_eq!(legacy.room_id, "cr_room1");
+    assert_eq!(legacy.revision, 7);
+    assert_eq!(legacy.detail, "Queued for another room chain.");
+
+    // Legacy messages without fields 11-13 decode to zeros.
+    let decoded = node::ContributionStatus::decode(legacy.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.room_id, "cr_room1");
+    assert_eq!(decoded.room_active_chains, 0);
+    assert_eq!(decoded.room_queue_position, 0);
+    assert_eq!(decoded.room_queue_size, 0);
 }

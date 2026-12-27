@@ -180,6 +180,53 @@ pub struct Tagli {
     pub top_k: u32,
 }
 
+/// Per-conversation sampling parameters shared by tail verification and drafting.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub root_seed: u64,
+    pub cutoffs: Tagli,
+    pub ignore_eos: bool,
+}
+
+/// Copy logits with every listed token index forced to negative infinity.
+/// Out-of-bounds indices are ignored.
+pub fn mask_logits(logits: &[f32], masked_ids: &[usize]) -> Vec<f32> {
+    let mut out = logits.to_vec();
+    for &id in masked_ids {
+        if let Some(slot) = out.get_mut(id) {
+            *slot = f32::NEG_INFINITY;
+        }
+    }
+    out
+}
+
+/// Return the original slice without copying when masking is disabled, or a
+/// masked copy when `ignore_eos` is enabled and end-of-generation IDs exist.
+pub fn apply_eog_mask<'a>(logits: &'a [f32], ignore_eos: bool, eog_ids: &[usize]) -> std::borrow::Cow<'a, [f32]> {
+    if ignore_eos && !eog_ids.is_empty() {
+        std::borrow::Cow::Owned(mask_logits(logits, eog_ids))
+    } else {
+        std::borrow::Cow::Borrowed(logits)
+    }
+}
+
+/// Pick a draft token from the draft block's logits for the step that will
+/// check it. A sampled conversation draws with the cutoffs, seed and step of
+/// that check, so the two distributions see the same noise and agree as often
+/// as they overlap. Greedy and unknown conversations take the maximum.
+pub fn select_draft_token(sampling: Option<&SamplingParams>, logits: &[f32], step: u32, eog_ids: &[usize]) -> Result<i32, String> {
+    let ignore_eos = sampling.is_some_and(|s| s.ignore_eos);
+    let masked = apply_eog_mask(logits, ignore_eos, eog_ids);
+    match sampling {
+        Some(s) if s.temperature > 0.0 => campiona_tagli(&masked, s.temperature, s.root_seed, step, s.cutoffs).map(|(t, _)| t as i32),
+        _ => {
+            riga_valida(&masked)?;
+            Ok(argmax(&masked) as i32)
+        }
+    }
+}
+
 impl Tagli {
     pub fn nessuno(&self) -> bool {
         !self.attivo_k_su(usize::MAX) && !self.attivo_p()
@@ -575,7 +622,7 @@ pub fn pilota(l: &[f32], scelto: usize, root_seed: u64, step: u32, frazione: f64
     }
     let mut best: Option<usize> = None;
     for (i, &v) in l.iter().enumerate() {
-        if i == scelto || v.is_nan() {
+        if i == scelto || !v.is_finite() {
             continue;
         }
         if best.is_none_or(|b| v > l[b]) {
@@ -1224,6 +1271,74 @@ mod test {
             println!("{tagli:?}: {} survivors, chi-square {chi:.2}", kept.len());
             assert!(chi < critical[kept.len() - 1], "{tagli:?}: chi-square {chi}");
         }
+    }
+
+    #[test]
+    fn ignore_eos_false_samples_highest_eog_token() {
+        let logits = [0.5f32, 1.0, 9.0, 2.0];
+        let eog_ids = [2usize];
+        let masked = apply_eog_mask(&logits, false, &eog_ids);
+        assert!(matches!(masked, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(campiona_tagli(&masked, 0.0, 7, 0, Tagli::default()).unwrap().0, 2);
+        assert_eq!(
+            campiona_tagli(&masked, 0.8, 7, 0, Tagli { top_p: 0.9, top_k: 2 }).unwrap().0,
+            2
+        );
+    }
+
+    #[test]
+    fn ignore_eos_true_masks_eog_for_greedy_and_sampled_draws() {
+        let logits = [0.5f32, 1.0, 9.0, 4.0, 3.5];
+        let eog_ids = [2usize];
+        let masked = apply_eog_mask(&logits, true, &eog_ids);
+        assert!(matches!(masked, std::borrow::Cow::Owned(_)));
+        assert_eq!(masked[2], f32::NEG_INFINITY);
+
+        // Greedy selects the highest non-EOG token (index 3).
+        assert_eq!(campiona_tagli(&masked, 0.0, 7, 0, Tagli::default()).unwrap().0, 3);
+
+        // Positive temperature with top_k and top_p never selects the EOG token.
+        for step in 0..200u32 {
+            let (tok, _) = campiona_tagli(&masked, 1.0, 13, step, Tagli { top_p: 0.9, top_k: 3 }).unwrap();
+            assert_ne!(tok, 2, "step {step} sampled masked EOG token");
+        }
+        // top_k = 1 picks the best remaining token rather than EOG.
+        assert_eq!(campiona_tagli(&masked, 1.0, 13, 0, Tagli { top_p: 0.0, top_k: 1 }).unwrap().0, 3);
+
+        // When every token is masked, sampling returns a clean row-validation error.
+        let all_eog = [0usize, 1, 2, 3, 4];
+        let empty = apply_eog_mask(&logits, true, &all_eog);
+        assert!(campiona_tagli(&empty, 0.0, 7, 0, Tagli::default()).unwrap_err().contains("invalid logit row"));
+        assert!(campiona_tagli(&empty, 0.8, 7, 0, Tagli::default()).unwrap_err().contains("invalid logit row"));
+    }
+
+    #[test]
+    fn ignore_eos_true_keeps_draft_token_and_acceptance_alive() {
+        let logits = [0.2f32, 8.0, 5.0, 4.5];
+        let eog_ids = [1usize];
+        let greedy = SamplingParams { temperature: 0.0, root_seed: 9, cutoffs: Tagli::default(), ignore_eos: true };
+        let sampled = SamplingParams {
+            temperature: 0.9,
+            root_seed: 9,
+            cutoffs: Tagli { top_p: 0.95, top_k: 2 },
+            ignore_eos: true,
+        };
+
+        assert_eq!(select_draft_token(Some(&greedy), &logits, 4, &eog_ids).unwrap(), 2);
+        for step in 0..100u32 {
+            let drafted = select_draft_token(Some(&sampled), &logits, step, &eog_ids).unwrap();
+            assert_ne!(drafted, 1, "step {step} drafted masked EOG token");
+        }
+        let all_eog = [0usize, 1, 2, 3];
+        assert!(select_draft_token(Some(&greedy), &logits, 4, &all_eog).unwrap_err().contains("invalid logit row"));
+
+        // With ignore_eos disabled, acceptance stops at the first EOG token.
+        let sampled_tokens = [1i32, 2, 3];
+        let draft_inputs = [0i32, 1, 2];
+        let is_eog = |t: i32| eog_ids.contains(&(t as usize));
+        assert_eq!(crate::draft::accepted_rows(&sampled_tokens, &draft_inputs, is_eog), 1);
+        // With ignore_eos enabled, acceptance does not stop early on EOG.
+        assert_eq!(crate::draft::accepted_rows(&sampled_tokens, &draft_inputs, |t| !greedy.ignore_eos && is_eog(t)), 3);
     }
 
     /// Cost of one row with top_p and no top_k on a large vocabulary. Run in

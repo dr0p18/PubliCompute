@@ -20,6 +20,11 @@ const POST_BLOCK: usize = 8 * 1024 * 1024;
 const FIRST_POST_BLOCK: usize = 512 * 1024;
 const NETWORK_FILE: &str = "network.json";
 const WEEK: u64 = 7 * 24 * 3600;
+// The network standard the coordinator applies to every host that joins a chain.
+pub const MIN_BANDWIDTH_BPS: u64 = 100_000_000;
+pub const MAX_RTT_MICROS: u32 = 60_000;
+// A bandwidth measurement older than this no longer counts, as for the coordinator.
+pub const FRESH_BANDWIDTH_SECS: u64 = 8 * 24 * 3600;
 const JITTER: u64 = 30 * 60;
 const RETRY: u64 = 3600;
 pub const RTT_SAMPLES: usize = 10;
@@ -46,6 +51,41 @@ pub struct Reading {
 }
 
 impl Reading {
+    fn bandwidth_is_fresh(&self, now: u64) -> bool {
+        self.bandwidth_measured_at
+            .is_some_and(|at| at <= now && now - at <= FRESH_BANDWIDTH_SECS)
+    }
+
+    /// Why this line misses the network standard, if it does. A stale or
+    /// missing bandwidth measurement or round trip time proves nothing.
+    pub fn below_standard(&self, now: u64) -> Option<String> {
+        let mut reasons = Vec::new();
+        if self.bandwidth_is_fresh(now)
+            && (self.download_bits_per_sec < MIN_BANDWIDTH_BPS
+                || self.upload_bits_per_sec < MIN_BANDWIDTH_BPS)
+        {
+            reasons.push(format!(
+                "bandwidth is {:.1} Mbit/s down and {:.1} Mbit/s up, the minimum is 100 Mbit/s both ways",
+                self.download_bits_per_sec as f64 / 1e6,
+                self.upload_bits_per_sec as f64 / 1e6,
+            ));
+        }
+        if let Some(rtt) = self.coordinator_rtt_micros.filter(|rtt| *rtt > MAX_RTT_MICROS) {
+            reasons.push(format!(
+                "round trip time to the coordinator is {:.0} ms, the maximum is 60 ms",
+                f64::from(rtt) / 1e3,
+            ));
+        }
+        if reasons.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "your line is below the PubliCompute network standard: {}. \
+             Run `publicompute use <model> --force` to download anyway",
+            reasons.join("; ")
+        ))
+    }
+
     fn to_proto(&self) -> NetworkInfo {
         let stamp = |seconds: u64| Timestamp {
             seconds: seconds.min(i64::MAX as u64) as i64,
@@ -125,6 +165,11 @@ impl Store {
         let state = self.state.lock().unwrap();
         let saved = &state.saved;
         (saved.reading != Reading::default()).then(|| saved.reading.clone())
+    }
+
+    /// The saved reading, only if its bandwidth measurement is recent enough to trust.
+    pub fn fresh_bandwidth(&self, now: u64) -> Option<Reading> {
+        self.reading().filter(|reading| reading.bandwidth_is_fresh(now))
     }
 
     pub fn report(&self) -> Option<NetworkInfo> {
@@ -845,5 +890,70 @@ mod tests {
             Some(1500)
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn line(down: u64, up: u64, measured_at: Option<u64>, rtt: Option<u32>) -> Reading {
+        Reading {
+            download_bits_per_sec: down,
+            upload_bits_per_sec: up,
+            bandwidth_measured_at: measured_at,
+            coordinator_rtt_micros: rtt,
+            coordinator_rtt_measured_at: rtt.map(|_| 1),
+        }
+    }
+
+    #[test]
+    fn standard_line_passes_at_the_exact_limits() {
+        let now = WEEK * 100;
+        let reading = line(MIN_BANDWIDTH_BPS, MIN_BANDWIDTH_BPS, Some(now), Some(MAX_RTT_MICROS));
+        assert_eq!(reading.below_standard(now), None);
+    }
+
+    #[test]
+    fn slow_download_or_upload_is_below_standard_and_names_the_override() {
+        let now = WEEK * 100;
+        for (down, up) in [(99_000_000, 300_000_000), (300_000_000, 99_999_999)] {
+            let reason = line(down, up, Some(now), None).below_standard(now).unwrap();
+            assert!(reason.contains("100 Mbit/s"), "{reason}");
+            assert!(reason.contains(&format!("{:.1} Mbit/s down", down as f64 / 1e6)), "{reason}");
+            assert!(reason.contains(&format!("{:.1} Mbit/s up", up as f64 / 1e6)), "{reason}");
+            assert!(reason.contains("--force"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn high_round_trip_time_is_below_standard() {
+        let now = WEEK * 100;
+        let reading = line(200_000_000, 200_000_000, Some(now), Some(MAX_RTT_MICROS + 1));
+        let reason = reading.below_standard(now).unwrap();
+        assert!(reason.contains("60 ms") && reason.contains("--force"), "{reason}");
+        // A slow round trip counts even when the bandwidth was never measured.
+        assert!(line(0, 0, None, Some(80_000)).below_standard(now).is_some());
+    }
+
+    #[test]
+    fn stale_future_or_missing_bandwidth_proves_nothing() {
+        let now = WEEK * 100;
+        let stale = now - FRESH_BANDWIDTH_SECS;
+        assert!(line(1, 1, Some(stale), None).below_standard(now).is_some());
+        for measured_at in [Some(stale - 1), Some(now + 1), None] {
+            assert_eq!(line(1, 1, measured_at, Some(10_000)).below_standard(now), None);
+        }
+    }
+
+    #[test]
+    fn a_missing_round_trip_time_is_allowed() {
+        let now = WEEK * 100;
+        assert_eq!(line(150_000_000, 150_000_000, Some(now), None).below_standard(now), None);
+    }
+
+    #[test]
+    fn fresh_bandwidth_returns_the_saved_reading_only_while_recent() {
+        let now = WEEK * 100;
+        let store = Store::default();
+        assert!(store.fresh_bandwidth(now).is_none());
+        store.state.lock().unwrap().saved.reading = line(5, 6, Some(now - 10), None);
+        assert_eq!(store.fresh_bandwidth(now).unwrap().download_bits_per_sec, 5);
+        assert!(store.fresh_bandwidth(now + FRESH_BANDWIDTH_SECS).is_none());
     }
 }

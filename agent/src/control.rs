@@ -58,12 +58,20 @@ pub struct Live {
     pub changes: crate::model_change::Changes,
     pub disk_reservations: Arc<DiskReservations>,
     reconnect: watch::Sender<u64>,
+    update_available: Mutex<Option<String>>,
 }
 
 impl Live {
     #[cfg(test)]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::with_pause(false))
+    }
+
+    #[cfg(test)]
+    pub fn with_network(network: crate::network::Store) -> Arc<Self> {
+        let mut live = Self::with_pause(false);
+        live.network = network;
+        Arc::new(live)
     }
 
     #[cfg(unix)]
@@ -101,6 +109,7 @@ impl Live {
             changes: Default::default(),
             disk_reservations: Arc::default(),
             reconnect: watch::channel(0).0,
+            update_available: Mutex::new(None),
         }
     }
 
@@ -132,6 +141,21 @@ impl Live {
 
     pub fn has_chain(&self) -> bool {
         self.chain.lock().unwrap().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn update_available(&self) -> Option<String> {
+        self.update_available.lock().unwrap().clone()
+    }
+
+    /// Newest release the coordinator accepts when it is newer than this one.
+    pub fn set_update_available(&self, version: Option<String>) {
+        let mut v = self.update_available.lock().unwrap();
+        if *v != version {
+            *v = version;
+            drop(v);
+            self.notify();
+        }
     }
 
     pub fn reconnect_rx(&self) -> watch::Receiver<u64> {
@@ -305,8 +329,17 @@ pub(crate) mod pause_file {
 enum Request {
     Status,
     Follow,
-    Preference { mode: String, model: Option<String>, quant: Option<String>, weights_sha256: Option<String> },
+    Preference {
+        mode: String,
+        model: Option<String>,
+        quant: Option<String>,
+        weights_sha256: Option<String>,
+        // Download even when the line is below the network standard.
+        #[serde(default)]
+        force: bool,
+    },
     Pause { active: bool },
+    Drain,
     Models,
     #[serde(rename = "custom_clean")]
     CustomClean { action: String, model_fp: Option<String> },
@@ -342,6 +375,21 @@ struct ContributionView {
     /// Earliest time for a preference change, in Unix seconds.
     stable_until: Option<i64>,
     revision: u64,
+    /// Quality limits of a private room, with the values computed from its model (zero = unknown).
+    room_limits: Option<RoomLimitsView>,
+    room_active_chains: u32,
+    room_queue_position: u32,
+    room_queue_size: u32,
+}
+
+#[derive(Serialize, Clone, PartialEq)]
+struct RoomLimitsView {
+    locality: String,
+    max_rtt_ms: u32,
+    min_vram_gib: u32,
+    recommended_min_vram_gib: u32,
+    est_tok_s_one_user: f32,
+    est_tok_s_full: f32,
 }
 
 #[derive(Serialize, Clone, PartialEq)]
@@ -360,6 +408,7 @@ struct Status {
     version: &'static str,
     connected: bool,
     update_required: Option<String>,
+    update_available: Option<String>,
     paused: bool,
     preference: PreferenceView,
     engine: &'static str,
@@ -407,6 +456,8 @@ pub struct Control {
     stage_only: bool,
     stages: OnceLock<Arc<crate::stages::Stages>>,
     update_required: OnceLock<String>,
+    shutdown: OnceLock<tokio::sync::mpsc::Sender<()>>,
+    draining: AtomicBool,
 }
 
 struct ModelState {
@@ -471,6 +522,17 @@ fn contribution_view(s: &ContributionStatus) -> ContributionView {
         detail: s.detail.clone(),
         stable_until: s.stable_until.as_ref().map(|t| t.seconds),
         revision: s.revision,
+        room_limits: s.room_limits.as_ref().map(|l| RoomLimitsView {
+            locality: l.locality.clone(),
+            max_rtt_ms: l.max_rtt_ms,
+            min_vram_gib: l.min_vram_gib,
+            recommended_min_vram_gib: l.recommended_min_vram_gib,
+            est_tok_s_one_user: l.est_tok_s_one_user,
+            est_tok_s_full: l.est_tok_s_full,
+        }),
+        room_active_chains: s.room_active_chains,
+        room_queue_position: s.room_queue_position,
+        room_queue_size: s.room_queue_size,
     }
 }
 
@@ -499,6 +561,8 @@ impl Control {
             contribution, gpu, live, engine, last_change: Mutex::new(None), store: None,
             stage_only: false, stages: OnceLock::new(),
             update_required: OnceLock::new(),
+            shutdown: OnceLock::new(),
+            draining: AtomicBool::new(false),
             model: Mutex::new(ModelState {
                 reference: model, paths, error: None, verifying: false, needs_repair: false,
             }),
@@ -514,9 +578,14 @@ impl Control {
         let _ = self.stages.set(stages);
     }
 
+    /// Share the channel that carries the stop signals, so a local client can ask for the same clean departure.
+    pub fn attach_shutdown(&self, signals: tokio::sync::mpsc::Sender<()>) {
+        let _ = self.shutdown.set(signals);
+    }
+
     // Keep the reason available to local clients because reconnecting cannot fix a release mismatch.
     pub fn require_update(&self, reason: String) {
-        tracing::warn!("update required: {reason} — run the installer again");
+        tracing::warn!("update required: {reason} — run publicompute update");
         let _ = self.update_required.set(reason);
         // A blocked agent never serves, so a weights download already under way is wasted bandwidth.
         self.live.changes.cancel();
@@ -626,6 +695,7 @@ impl Control {
             version: env!("CARGO_PKG_VERSION"),
             connected: update_required.is_none() && self.live.connected.load(Ordering::Relaxed),
             update_required: update_required.cloned(),
+            update_available: self.live.update_available.lock().unwrap().clone(),
             paused: self.live.is_paused(),
             preference: PreferenceView {
                 mode: mode_name(p.modo),
@@ -656,7 +726,7 @@ impl Control {
         }
     }
 
-    async fn set_preference(&self, mode: &str, model: Option<String>, quant: Option<String>, weights_sha256: Option<String>, reply: Option<tokio::sync::oneshot::Receiver<()>>) -> Result<Value, Refusal> {
+    async fn set_preference(&self, mode: &str, model: Option<String>, quant: Option<String>, weights_sha256: Option<String>, force: bool, reply: Option<tokio::sync::oneshot::Receiver<()>>) -> Result<Value, Refusal> {
         let bad = |t: &str| Refusal("bad_request", t.to_string());
         let internal = |e: anyhow::Error| Refusal("model_change_failed", format!("{e:#}"));
         let _commands = self.live.changes.commands.lock().await;
@@ -679,7 +749,7 @@ impl Control {
                     if self.live.is_paused() {
                         return Err(Refusal("paused", "resume the agent before changing models".into()));
                     }
-                    let (installed, missing) = self.live.changes.request(&self.live, store, model, reply).map_err(internal)?;
+                    let (installed, missing) = self.live.changes.request(&self.live, store, model, reply, force).map_err(internal)?;
                     return Ok(if installed {
                         json!({"ok": true, "state": "switching", "text": format!("switching to {id}")})
                     } else {
@@ -765,7 +835,7 @@ impl Control {
         let refused = |r: Refusal| json!({"ok": false, "error": r.0, "text": r.1});
         if matches!(req, Request::Pause { .. } | Request::Preference { .. }) {
             if let Some(reason) = self.update_required.get() {
-                return refused(Refusal("update_required", format!("Update required: {reason} — run the installer again")));
+                return refused(Refusal("update_required", format!("Update required: {reason} — run publicompute update")));
             }
         }
         match req {
@@ -775,8 +845,19 @@ impl Control {
                 let control = self.clone();
                 self.live.save_pause(active, move || control.resume_saved_model()).await
             }
-            Request::Preference { mode, model, quant, weights_sha256 } => {
-                self.set_preference(&mode, model, quant, weights_sha256, reply).await.unwrap_or_else(refused)
+            // Pausing stops the stage at once and cuts the chats in progress. A stop signal announces the
+            // departure and gives them time to finish; the process exits when the node is out of the chain.
+            Request::Drain => match self.shutdown.get() {
+                Some(signals) => {
+                    if !self.draining.swap(true, Ordering::Relaxed) {
+                        let _ = signals.try_send(());
+                    }
+                    json!({"ok": true})
+                }
+                None => refused(Refusal("unavailable", "the agent cannot stop itself here".into())),
+            },
+            Request::Preference { mode, model, quant, weights_sha256, force } => {
+                self.set_preference(&mode, model, quant, weights_sha256, force, reply).await.unwrap_or_else(refused)
             }
             Request::CustomClean { action, model_fp } => self.custom_clean(&action, model_fp.as_deref()).await.unwrap_or_else(refused),
             Request::Follow => unreachable!("follow is served by `follow`"),
@@ -1342,12 +1423,12 @@ mod tests {
         let control = Control::new(test.contribution.clone(), test.gpu.clone(), test.live.clone(),
             test.engine.clone(), test.model.lock().unwrap().reference.clone(), None).with_models(Some(store), None);
         for command in [
-            Request::Preference { mode: "free".into(), model: None, quant: None, weights_sha256: None },
+            Request::Preference { mode: "free".into(), model: None, quant: None, weights_sha256: None, force: false },
             Request::Pause { active: true },
         ] {
             let (sent, ready) = tokio::sync::oneshot::channel();
             let response = control.handle(Request::Preference {
-                mode: "use".into(), model: Some("qwen4-35b-a3b".into()), quant: None, weights_sha256: None,
+                mode: "use".into(), model: Some("qwen4-35b-a3b".into()), quant: None, weights_sha256: None, force: false,
             }, Some(ready)).await;
             assert_eq!(response["state"], "downloading");
             assert_eq!(control.live.changes.inventory().unwrap().status(), publicompute_proto::node::ModelStatus::Downloading);
@@ -1357,6 +1438,47 @@ mod tests {
         }
         assert!(control.live.is_paused());
         assert_eq!(control.contribution.preference().modo, PreferenceMode::Free);
+    }
+
+    #[test]
+    fn preference_requests_force_only_when_asked() {
+        let parse = |json: &str| match serde_json::from_str::<Request>(json).unwrap() {
+            Request::Preference { force, .. } => force,
+            _ => panic!("not a preference"),
+        };
+        assert!(!parse(r#"{"op":"preference","mode":"use","model":"qwen","quant":"Q4_K_M"}"#));
+        assert!(!parse(r#"{"op":"preference","mode":"use","model":"qwen","force":false}"#));
+        assert!(parse(r#"{"op":"preference","mode":"use","model":"qwen","force":true}"#));
+    }
+
+    #[tokio::test]
+    async fn use_over_a_slow_line_fails_before_downloading() {
+        let store = crate::models::tests::fixture_store("control-slow-line");
+        let model = crate::models::find("qwen4-35b-a3b", None).unwrap();
+        crate::models::tests::partial_weights(&store, model, 1);
+        let dir = super::pause_tests::data_dir("control-slow-line");
+        let (test, _) = test_control(&dir);
+        let network = fs::File::open(super::pause_tests::data_dir("control-slow-line-network")).unwrap();
+        let live = Live::with_network(crate::network::Store::open(Arc::new(network)));
+        let now = crate::network::unix_seconds();
+        live.network.record_bandwidth(crate::network::Bandwidth::Measured { down: 20_000_000, up: 20_000_000, complete: true }, now);
+        let control = Control::new(test.contribution.clone(), test.gpu.clone(), live.clone(),
+            test.engine.clone(), test.model.lock().unwrap().reference.clone(), None).with_models(Some(store), None);
+        let (sent, ready) = tokio::sync::oneshot::channel();
+        let request = Request::Preference {
+            mode: "use".into(), model: Some(model.id.clone()), quant: None, weights_sha256: None, force: false,
+        };
+        assert_eq!(control.handle(request, Some(ready)).await["state"], "downloading");
+        sent.send(()).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while live.changes.view().is_none_or(|view| view.state != "failed") {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let view = live.changes.view().unwrap();
+        assert_eq!(view.state, "failed");
+        assert!(view.error.unwrap().contains("--force"));
+        assert_eq!(view.bytes, model.total_bytes() - 1);
     }
 
     #[tokio::test]
@@ -1371,6 +1493,30 @@ mod tests {
         assert_eq!(c.ask(r#"{"op":"pause","active":false}"#).await["ok"], true);
         assert!(!r.control.live.is_paused());
         assert_eq!(c.ask(r#"{"op":"status"}"#).await["status"]["paused"], false);
+    }
+
+    #[tokio::test]
+    async fn drain_sends_one_stop_signal_and_leaves_the_node_unpaused() {
+        let r = rig("drain");
+        let mut c = Client::connect(&r.sock).await;
+        assert_eq!(c.ask(r#"{"op":"drain"}"#).await["error"], "unavailable");
+        let (tx, mut signals) = tokio::sync::mpsc::channel(4);
+        r.control.attach_shutdown(tx);
+        assert_eq!(c.ask(r#"{"op":"drain"}"#).await["ok"], true);
+        assert_eq!(c.ask(r#"{"op":"drain"}"#).await["ok"], true);
+        assert!(signals.try_recv().is_ok());
+        // A second signal would skip the wait for the chats in progress.
+        assert!(signals.try_recv().is_err());
+        assert!(!r.control.live.is_paused());
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_available_update() {
+        let r = rig("update-available");
+        let mut c = Client::connect(&r.sock).await;
+        assert!(c.ask(r#"{"op":"status"}"#).await["status"]["update_available"].is_null());
+        r.control.live.set_update_available(Some("0.5.0".into()));
+        assert_eq!(c.ask(r#"{"op":"status"}"#).await["status"]["update_available"], "0.5.0");
     }
 
     #[tokio::test]
@@ -1490,7 +1636,7 @@ mod pause_tests {
         let _worker = store.worker.lock().await;
         let response = control.handle(Request::Preference {
             mode: "use".into(), model: Some(model.id.clone()), quant: Some(model.quant.clone()),
-            weights_sha256: Some(model.weights_sha256()),
+            weights_sha256: Some(model.weights_sha256()), force: false,
         }, None).await;
         assert_eq!(response["state"], "downloading");
         let download = live.changes.inventory().unwrap();
@@ -1545,7 +1691,7 @@ mod pause_tests {
         let control = Control::new(contribution.clone(), Arc::new(Telemetria::default()), live.clone(), engine_rx, ModelRef::default(), None)
             .with_models(Some(store), None);
         let (sent, ready) = tokio::sync::oneshot::channel();
-        let reply = control.handle(Request::Preference { mode: "use".into(), model: Some(model.id.clone()), quant: None, weights_sha256: None }, Some(ready)).await;
+        let reply = control.handle(Request::Preference { mode: "use".into(), model: Some(model.id.clone()), quant: None, weights_sha256: None, force: false }, Some(ready)).await;
         assert_eq!(reply["state"], "downloading");
         let download = live.changes.inventory();
 
@@ -1555,7 +1701,7 @@ mod pause_tests {
         assert_eq!(live.changes.inventory(), download);
 
         fs::create_dir(dir.join("contributo.json.tmp")).unwrap();
-        let farm = Request::Preference { mode: "free".into(), model: None, quant: None, weights_sha256: None };
+        let farm = Request::Preference { mode: "free".into(), model: None, quant: None, weights_sha256: None, force: false };
         assert_eq!(control.handle(farm, None).await["error"], "model_change_failed");
         assert_eq!(contribution.preference().modo, PreferenceMode::Usage);
         assert_eq!(live.changes.inventory(), download);
@@ -1702,5 +1848,23 @@ mod pause_tests {
             assert_eq!(fs::read_to_string(dir.join("paused.json")).unwrap(), format!("{active}\n"));
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn contribution_view_serializes_room_chain_and_queue_fields() {
+        let st = ContributionStatus {
+            effective_mode: publicompute_proto::node::ContributionMode::Custom as i32,
+            room_id: "cr_abc".into(),
+            room_active_chains: 2,
+            room_queue_position: 3,
+            room_queue_size: 4,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(contribution_view(&st)).unwrap();
+        assert_eq!(value["effective_mode"], "custom");
+        assert_eq!(value["room_id"], "cr_abc");
+        assert_eq!(value["room_active_chains"], 2);
+        assert_eq!(value["room_queue_position"], 3);
+        assert_eq!(value["room_queue_size"], 4);
     }
 }

@@ -543,6 +543,7 @@ async fn run(mut args: Args, listener: control::Listener, live: Arc<control::Liv
     let (uscita_tx, mut uscita_rx) = tokio::sync::watch::channel(false);
     // The first signal gives the session time to announce departure. A second skips the wait.
     let (segnali_tx, segnali_rx) = tokio::sync::mpsc::channel::<()>(4);
+    control.attach_shutdown(segnali_tx.clone());
     tokio::spawn(inoltra_segnali(segnali_tx));
     tokio::spawn(arresto(segnali_rx, uscita_tx, stop_tx, session::ATTESA_USCITA + Duration::from_secs(5)));
 
@@ -942,8 +943,9 @@ async fn connect_loop(
         info!(node = %id.node_id, "connected to the coordinator");
         if let Some(s) = &cfg.stages {
             // Share the enrolled identity with stage processes for mutual TLS.
-            if let Err(e) = s.set_identity(&id) {
-                warn!("could not write stage TLS files: {e:#}");
+            match s.set_identity(&id) {
+                Ok(()) => s.configure_rooms(t.server_name(), t.address(), &id),
+                Err(e) => warn!("could not write stage TLS files: {e:#}"),
             }
         }
         backoff = Duration::from_secs(1);

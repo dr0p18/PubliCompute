@@ -15,18 +15,24 @@ pub(crate) struct Sse<R> {
     reader: R,
     skip_lf: bool,
     first_line: bool,
+    line_limit: usize,
 }
 
 impl<R: BufRead> Sse<R> {
     pub(crate) fn new(reader: R) -> Self {
+        Self::bounded(reader, MAX_EVENT)
+    }
+
+    pub(crate) fn bounded(reader: R, line_limit: usize) -> Self {
         Self {
             reader,
             skip_lf: false,
             first_line: true,
+            line_limit,
         }
     }
 
-    fn read_line(&mut self, line: &mut Vec<u8>) -> io::Result<bool> {
+    pub(crate) fn read_line(&mut self, line: &mut Vec<u8>) -> io::Result<bool> {
         line.clear();
         loop {
             let bytes = self.reader.fill_buf()?;
@@ -39,8 +45,8 @@ impl<R: BufRead> Sse<R> {
             }
             let end = bytes.iter().position(|&c| c == b'\r' || c == b'\n');
             let n = end.unwrap_or(bytes.len());
-            if line.len() + n > MAX_EVENT {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "SSE line exceeds 1 MiB"));
+            if line.len() + n > self.line_limit {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "SSE line exceeds its size limit"));
             }
             line.extend_from_slice(&bytes[..n]);
             self.skip_lf = end.is_some_and(|i| bytes[i] == b'\r');
@@ -104,13 +110,13 @@ pub(super) enum Progress {
     Error(&'static str),
 }
 
-struct Thinking {
-    terminal: bool,
-    shown: bool,
+pub(super) struct Thinking {
+    pub(super) terminal: bool,
+    pub(super) shown: bool,
 }
 
 impl Thinking {
-    fn update(&mut self, hidden: bool) {
+    pub(super) fn update(&mut self, hidden: bool) {
         if self.terminal && hidden != self.shown {
             if hidden {
                 eprint!("\rThinking…\x1b[K");
@@ -249,7 +255,7 @@ pub(super) fn consume(
     result
 }
 
-fn reasoning_error(hit_limit: Option<bool>) -> String {
+pub(super) fn reasoning_error(hit_limit: Option<bool>) -> String {
     if hit_limit == Some(true) {
         REASONING_TOKEN_LIMIT.into()
     } else {
@@ -371,28 +377,28 @@ impl ReasoningSplitter {
 }
 
 // Keep the terminal's whitespace and progress behavior while sharing tag parsing.
-struct Reasoning(ReasoningSplitter);
+pub(super) struct Reasoning(ReasoningSplitter);
 
 impl Reasoning {
-    fn new(model: &str, architecture: Option<&str>) -> Self {
+    pub(super) fn new(model: &str, architecture: Option<&str>) -> Self {
         let mut splitter = ReasoningSplitter::new(model, architecture);
         splitter.trim_after_reasoning = true;
         splitter.initial_open = false;
         Self(splitter)
     }
 
-    fn hidden(&self) -> bool {
+    pub(super) fn hidden(&self) -> bool {
         self.0.hidden()
     }
 
-    fn push(&mut self, text: &str) -> String {
+    pub(super) fn push(&mut self, text: &str) -> String {
         self.0.push(text).into_iter().filter_map(|segment| match segment {
             Segment::Text(text) => Some(text),
             Segment::Reasoning(_) => None,
         }).collect()
     }
 
-    fn finish(self) -> String {
+    pub(super) fn finish(self) -> String {
         match self.0.finish() {
             Some(Segment::Text(text)) => text,
             _ => String::new(),

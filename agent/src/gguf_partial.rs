@@ -927,7 +927,7 @@ struct HttpBudget {
     stall_timeout: Duration,
     no_progress_timeout: Duration,
     deadline: Instant,
-    // A restarted PLE response must pass the previous offset to renew the deadline.
+    // A restarted file response must pass the previous offset to renew the deadline.
     high_water: u64,
 }
 
@@ -1097,6 +1097,8 @@ pub struct StageSliceSpec {
     pub layer_start: u32,
     pub layer_end: Option<u32>,
     pub external_ple: bool,
+    /// Keep the draft block fused after the trunk layers. Only the tail loads it.
+    pub include_mtp: bool,
     pub drop_tensors: Vec<String>,
     pub expected_header_sha256: Option<String>,
 }
@@ -1135,7 +1137,15 @@ pub(crate) fn safe_local_name(name: &str) -> bool {
 
 pub struct ValidatedCustomSource {
     pub model_fp: String,
+    /// The files of the model and its PLE table, without the draft file.
     pub source: CustomStageSource,
+    /// Separate draft block, kept apart so that header inspection never requests it.
+    pub tail_mtp: Option<CustomStageFile>,
+}
+
+/// Stage weights and their reports share the cache directory with the files stored under their own name.
+pub(crate) fn is_stage_cache_name(name: &str) -> bool {
+    name.starts_with("stage_") && (name.ends_with(".gguf") || name.ends_with(".json"))
 }
 
 pub fn validate_custom_source(
@@ -1157,17 +1167,23 @@ pub fn validate_custom_source(
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         })
     });
-    if repo.is_none() || !(1..=MAX_SPLITS + 1).contains(&src.files.len()) {
+    // Only the last file may be the draft block.
+    let has_draft = src.files.last().is_some_and(|file| file.role == "tail_mtp");
+    let model_files = src.files.len() - usize::from(has_draft);
+    if repo.is_none() || !(1..=MAX_SPLITS + 1).contains(&model_files) {
         return Err(bad("invalid custom source repo or file count"));
     }
     let prefix = format!("/{}/resolve/", src.repo);
     let mut names = HashSet::new();
+    let mut paths = HashSet::new();
+    let mut hashes = HashSet::new();
     let mut weights = Vec::new();
     let mut total_size = 0u64;
-    for file in &src.files {
+    for (index, file) in src.files.iter().enumerate() {
         let role = match file.role.as_str() {
             "trunk" => FileRole::Trunk,
             "head_shard" => FileRole::HeadShard,
+            "tail_mtp" if index == model_files => FileRole::TailMtp,
             _ => return Err(bad("invalid custom source file role")),
         };
         if file.size == 0
@@ -1183,17 +1199,25 @@ pub fn validate_custom_source(
         if !models::allowed_url(&url) || !url.username().is_empty() || url.password().is_some() {
             return Err(bad("custom source URL not allowed"));
         }
-        let pinned = url
+        let Some((_, path)) = url
             .path()
             .strip_prefix(&prefix)
             .and_then(|path| path.split_once('/'))
-            .is_some_and(|(commit, name)| {
-                commit.eq_ignore_ascii_case(&src.commit_sha) && !name.is_empty()
-            });
-        if !pinned {
+            .filter(|(commit, path)| {
+                commit.eq_ignore_ascii_case(&src.commit_sha) && !path.is_empty()
+            })
+        else {
             return Err(bad(
                 "custom source URL must name the repo and pinned commit",
             ));
+        };
+        // The draft block is last, so this compares it with every file of the model.
+        let new_path = paths.insert(path.to_owned());
+        let new_hash = hashes.insert(file.sha256.to_ascii_lowercase());
+        if role == FileRole::TailMtp
+            && (!new_path || !new_hash || is_stage_cache_name(&file.local_name))
+        {
+            return Err(bad("custom draft file collides with another file"));
         }
         total_size = total_size
             .checked_add(file.size)
@@ -1204,9 +1228,12 @@ pub fn validate_custom_source(
     if model.weights_sha256 != fingerprint {
         return Err(bad("custom source model fingerprint does not match"));
     }
+    let mut source = src.clone();
+    let tail_mtp = has_draft.then(|| source.files.pop()).flatten();
     Ok(ValidatedCustomSource {
         model_fp: hex::encode(fingerprint),
-        source: src.clone(),
+        source,
+        tail_mtp,
     })
 }
 
@@ -1418,7 +1445,13 @@ fn select_stage_tensors<'a>(
     let layers = spec.layer_start..end;
     let is_head = layers.start == 0;
     let is_tail = end == n_layer;
-    let needs_embedding = is_head || (is_tail && !has_output_weight);
+    if spec.include_mtp && (!is_tail || model.info.effective_nextn != 1) {
+        return Err(RecomposeError::InvalidStage(
+            "the draft block needs the last stage of a model with one MTP layer".into(),
+        ));
+    }
+    // The engine reads the embeddings for the draft block too, even with a separate output matrix.
+    let needs_embedding = is_head || (is_tail && (!has_output_weight || spec.include_mtp));
     let takes_ple = is_head && !spec.external_ple;
     let drops: HashSet<_> = spec.drop_tensors.iter().map(String::as_str).collect();
     let mut selected = Vec::new();
@@ -1431,7 +1464,7 @@ fn select_stage_tensors<'a>(
                 present_layers[(layer - layers.start) as usize] = true;
                 true
             } else {
-                false
+                spec.include_mtp && layer == n_layer
             }
         } else if name.starts_with("token_embd.") {
             needs_embedding
@@ -1457,9 +1490,11 @@ fn select_stage_tensors<'a>(
         )));
     }
     let needs_ple = takes_ple && model.info.architecture == "qwen4exp" && model.has_ple;
+    let draft_probe = format!("blk.{n_layer}.nextn.eh_proj.weight");
     for (required, name) in [
         (needs_embedding, "token_embd.weight"),
         (needs_ple, "per_layer_token_embd.weight"),
+        (spec.include_mtp, draft_probe.as_str()),
     ] {
         if required && !selected_names.contains(name) && !drops.contains(name) {
             return Err(invalid(format!("missing required tensor {name}")));
@@ -2314,6 +2349,97 @@ fn local_header(path: &Path) -> Result<(Header, Vec<u8>)> {
     read_local_header(&mut file, size, &AtomicBool::new(false))
 }
 
+/// Draft block tensors of a qwen4exp model, named `blk.<layer>.<name>.weight`.
+const QWEN4_MTP_TENSORS: [&str; 30] = [
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_output",
+    "attn_q_norm",
+    "attn_k_norm",
+    "indexer.q_proj",
+    "indexer.k_proj",
+    "indexer.q_norm",
+    "indexer.k_norm",
+    "ffn_gate_inp",
+    "ffn_gate_exps",
+    "ffn_up_exps",
+    "ffn_down_exps",
+    "ffn_gate_inp_shexp",
+    "ffn_gate_shexp",
+    "ffn_up_shexp",
+    "ffn_down_shexp",
+    "hc_attn_norm",
+    "hc_attn_up",
+    "hc_attn_down_inject",
+    "hc_ffn_norm",
+    "hc_ffn_up",
+    "hc_ffn_down_inject",
+    "nextn.eh_proj",
+    "nextn.enorm",
+    "nextn.hnorm",
+    "nextn.hc_head_norm",
+    "nextn.hc_head_down",
+    "nextn.hc_head_up",
+];
+
+/// Check that a recomposed tail holds everything the stage reads to draft from the fused block.
+/// A missing tensor would otherwise surface only as a crash while the stage loads.
+pub fn verify_fused_mtp_tail_file(path: &Path) -> Result<()> {
+    let (header, bytes) = local_header(path)?;
+    let Some((KV_STRING, raw)) = header.value(&bytes, "general.architecture") else {
+        return Err(invalid("missing or invalid general.architecture"));
+    };
+    if &raw[8..] != b"qwen4exp" {
+        return Err(invalid(format!(
+            "fused MTP does not support the {:?} architecture",
+            String::from_utf8_lossy(&raw[8..])
+        )));
+    }
+    let key = |name: &str| header.uint(&bytes, &format!("qwen4exp.{name}"), KV_U32);
+    if key("nextn_predict_layers")? != Some(1) {
+        return Err(invalid("fused MTP needs one predictive layer"));
+    }
+    let block_count = key("block_count")?
+        .filter(|&count| count > 1)
+        .ok_or_else(|| invalid("missing or invalid block_count"))?;
+    let n_layer = block_count - 1;
+    let shape = |name: &str| {
+        header
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == name)
+            .map(|tensor| tensor.shape.as_slice())
+    };
+    let width = key("embedding_length")?.map(u64::from);
+    let embedding = shape("token_embd.weight")
+        .ok_or_else(|| invalid("fused MTP needs token_embd.weight on the tail"))?;
+    if !matches!(*embedding, [n, vocabulary] if Some(n) == width && vocabulary > 0) {
+        return Err(invalid("token_embd.weight has an invalid shape"));
+    }
+    if shape("output.weight").is_some_and(|output| output != embedding) {
+        return Err(invalid("output.weight has an invalid shape"));
+    }
+    let prefix = format!("blk.{n_layer}.");
+    let mut missing: HashSet<String> = QWEN4_MTP_TENSORS
+        .iter()
+        .map(|name| format!("{prefix}{name}.weight"))
+        .chain(["norm", "down", "up"].map(|part| format!("output_hc_{part}.weight")))
+        .collect();
+    for tensor in &header.tensors {
+        let name = tensor.name.as_str();
+        let layer = tensor_layer(name, block_count)?;
+        let known = missing.remove(name);
+        if !known && (layer == Some(n_layer) || name.contains("nextn.")) {
+            return Err(invalid(format!("unexpected draft tensor {name:?}")));
+        }
+    }
+    if let Some(name) = missing.iter().min() {
+        return Err(invalid(format!("missing draft tensor {name}")));
+    }
+    Ok(())
+}
+
 pub(crate) fn local_stage_gpu_bytes(path: &Path) -> Result<u64> {
     let (header, _) = local_header(path)?;
     Ok(gpu_tensor_bytes(&header.tensors))
@@ -2457,15 +2583,18 @@ pub(crate) async fn verify_cached_gguf(
     .await
 }
 
+/// A tail with the fused draft block is a different file from the same range without it.
 pub fn stage_cache_filename(
     layer_start: u32,
     layer_end: u32,
     is_head: bool,
     is_tail: bool,
+    include_mtp: bool,
 ) -> String {
     let head = if is_head { "_h" } else { "" };
     let tail = if is_tail { "_t" } else { "" };
-    format!("stage_{layer_start}_{layer_end}{head}{tail}.gguf")
+    let draft = if is_tail && include_mtp { "_mtp" } else { "" };
+    format!("stage_{layer_start}_{layer_end}{head}{tail}{draft}.gguf")
 }
 
 pub fn custom_stage_paths(
@@ -2475,6 +2604,7 @@ pub fn custom_stage_paths(
     layer_end: u32,
     is_head: bool,
     is_tail: bool,
+    include_mtp: bool,
 ) -> Result<(PathBuf, PathBuf)> {
     if model_fp_16hex.len() != 16 || !model_fp_16hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(RecomposeError::InvalidStage(
@@ -2489,6 +2619,7 @@ pub fn custom_stage_paths(
             layer_end,
             is_head,
             is_tail,
+            include_mtp,
         ));
     let report = gguf.with_extension("json");
     Ok((gguf, report))
@@ -2519,11 +2650,11 @@ pub async fn download_external_ple(
     .map(|_| ())
 }
 
-pub(crate) async fn verify_cached_ple(
+pub(crate) async fn verify_cached_file(
     dest: &Path,
     expected_sha256: &str,
     expected_size: u64,
-    cached: Option<&custom_cache::PleSidecar>,
+    cached: Option<&custom_cache::FileSidecar>,
     progress: &mut DownloadProgress<'_>,
 ) -> Result<Option<FileStamp>> {
     check_cancelled(progress.cancel)?;
@@ -2579,20 +2710,20 @@ pub(crate) async fn download_external_ple_with_progress(
     expected_size: u64,
     dest: &Path,
     space: &dyn SpaceChecker,
-    cached: Option<&custom_cache::PleSidecar>,
+    cached: Option<&custom_cache::FileSidecar>,
     progress: &mut DownloadProgress<'_>,
 ) -> Result<FileStamp> {
     download_url(url)?;
-    validate_ple_sha256(expected_sha256)?;
+    validate_file_sha256(expected_sha256)?;
     prepare_destination(dest)?;
     progress.report(0, expected_size);
     if let Some(stamp) =
-        verify_cached_ple(dest, expected_sha256, expected_size, cached, progress).await?
+        verify_cached_file(dest, expected_sha256, expected_size, cached, progress).await?
     {
         return Ok(stamp);
     }
     progress.next_phase(progress.extra_total_bytes);
-    transfer_external_ple(
+    transfer_external_file(
         client,
         url,
         expected_sha256,
@@ -2604,16 +2735,17 @@ pub(crate) async fn download_external_ple_with_progress(
     .await
 }
 
-fn validate_ple_sha256(expected_sha256: &str) -> Result<()> {
+fn validate_file_sha256(expected_sha256: &str) -> Result<()> {
     if !is_hex(expected_sha256, 64) {
         return Err(RecomposeError::Integrity(
-            "invalid expected PLE SHA-256".into(),
+            "invalid expected external file SHA-256".into(),
         ));
     }
     Ok(())
 }
 
-pub(crate) async fn transfer_external_ple(
+/// Download a whole file and install it only after its size and SHA-256 match.
+pub(crate) async fn transfer_external_file(
     client: &HttpDownloadClient,
     url: &str,
     expected_sha256: &str,
@@ -2624,7 +2756,7 @@ pub(crate) async fn transfer_external_ple(
 ) -> Result<FileStamp> {
     check_cancelled(progress.cancel)?;
     let url = download_url(url)?;
-    validate_ple_sha256(expected_sha256)?;
+    validate_file_sha256(expected_sha256)?;
     prepare_destination(dest)?;
     check_space(space, dest, expected_size, DISK_RESERVE_BYTES)?;
     let mut partial = PartialFile::open(dest)?;
@@ -2651,11 +2783,13 @@ pub(crate) async fn transfer_external_ple(
                 if !hex::encode(transfer.output.digest.finalize())
                     .eq_ignore_ascii_case(expected_sha256)
                 {
-                    return Err(RecomposeError::Integrity("incorrect PLE SHA-256".into()));
+                    return Err(RecomposeError::Integrity(
+                        "incorrect external file SHA-256".into(),
+                    ));
                 }
                 install_partial(partial, dest, progress).await?;
                 let stamp = file_stamp(dest, expected_size)?.ok_or_else(|| {
-                    RecomposeError::Integrity("installed PLE file changed".into())
+                    RecomposeError::Integrity("installed external file changed".into())
                 })?;
                 progress.report(expected_size, expected_size);
                 return Ok(stamp);
@@ -2697,7 +2831,7 @@ async fn download_ple_attempt(
         .header(header::ACCEPT_ENCODING, "identity");
     if offset != 0 {
         if transfer.etag.is_none() {
-            return Err(http("cannot resume PLE download without a strong ETag").into());
+            return Err(http("cannot resume a file download without a strong ETag").into());
         }
         request = request.header(header::RANGE, format!("bytes={offset}-"));
     }
@@ -2706,7 +2840,7 @@ async fn download_ple_attempt(
     }
     let mut response = until_cancelled(
         progress.cancel,
-        budget.wait(request.send(), "timed out waiting for the PLE response"),
+        budget.wait(request.send(), "timed out waiting for the file response"),
     )
     .await??;
     check_status(
@@ -2734,7 +2868,7 @@ async fn download_ple_attempt(
             != Some(&expected)
             || headers.get_all(header::CONTENT_RANGE).iter().count() != 1
         {
-            return Err(http("invalid Content-Range for the PLE download").into());
+            return Err(http("invalid Content-Range for the file download").into());
         }
     }
     validate_body_headers(headers, expected_size - offset)?;
@@ -2744,13 +2878,13 @@ async fn download_ple_attempt(
     let output = &mut transfer.output;
     while let Some(chunk) = until_cancelled(
         progress.cancel,
-        budget.wait(response.chunk(), "timed out reading the PLE body"),
+        budget.wait(response.chunk(), "timed out reading the file body"),
     )
     .await??
     {
         if chunk.len() as u64 > expected_size - output.written {
             return Err(RecomposeError::Integrity(
-                "PLE response exceeds the expected length".into(),
+                "file response exceeds the expected length".into(),
             )
             .into());
         }
@@ -2771,7 +2905,7 @@ async fn download_ple_attempt(
     }
     if output.written != expected_size {
         return Err(AttemptError::retry(
-            "PLE response ended before the expected length",
+            "file response ended before the expected length",
         ));
     }
     Ok(())
@@ -2857,6 +2991,8 @@ pub(crate) mod tests {
     struct Weight {
         name: String,
         bytes: Vec<u8>,
+        /// One byte per element; empty means one dimension as long as the payload.
+        shape: Vec<u64>,
         gap: usize,
     }
 
@@ -2864,6 +3000,7 @@ pub(crate) mod tests {
         Weight {
             name: name.into(),
             bytes: vec![value; len],
+            shape: Vec::new(),
             gap: 0,
         }
     }
@@ -2912,8 +3049,16 @@ pub(crate) mod tests {
         for weight in weights {
             data.resize(data.len() + weight.gap, 0xee);
             put_string(&mut header, &weight.name);
-            header.extend(1u32.to_le_bytes());
-            header.extend((weight.bytes.len() as u64).to_le_bytes());
+            let flat = [weight.bytes.len() as u64];
+            let shape = if weight.shape.is_empty() {
+                &flat[..]
+            } else {
+                &weight.shape
+            };
+            header.extend((shape.len() as u32).to_le_bytes());
+            for dim in shape {
+                header.extend(dim.to_le_bytes());
+            }
             header.extend(24u32.to_le_bytes());
             header.extend((data.len() as u64).to_le_bytes());
             data.extend(&weight.bytes);
@@ -2924,11 +3069,75 @@ pub(crate) mod tests {
         header
     }
 
+    /// Payload of the fused draft block and of the embeddings in `fused_qwen4`.
+    pub(crate) const FUSED_BLOCK_BYTES: u64 = 30 * 64;
+    pub(crate) const FUSED_EMBEDDING_BYTES: u64 = 32;
+
+    /// A qwen4exp model with three trunk layers and the draft block fused after them.
+    fn fused_weights(tied: bool) -> Vec<Weight> {
+        let matrix = |name: &str, value| Weight {
+            shape: vec![8, 4],
+            ..weight(name, 32, value)
+        };
+        let mut weights = vec![matrix("token_embd.weight", 1)];
+        if !tied {
+            weights.push(matrix("output.weight", 2));
+        }
+        for (name, value) in [
+            "output_norm",
+            "output_hc_norm",
+            "output_hc_down",
+            "output_hc_up",
+        ]
+        .iter()
+        .zip(3..)
+        {
+            weights.push(weight(&format!("{name}.weight"), 32, value));
+        }
+        for layer in 0..3 {
+            let name = format!("blk.{layer}.attn_norm.weight");
+            weights.push(weight(&name, 64, 10 + layer));
+        }
+        for (name, value) in QWEN4_MTP_TENSORS.iter().zip(20..) {
+            weights.push(weight(&format!("blk.3.{name}.weight"), 64, value));
+        }
+        weights
+    }
+
+    fn fused_metadata() -> Vec<Entry> {
+        let heads: Vec<u8> = [4u32; 4].iter().flat_map(|n| n.to_le_bytes()).collect();
+        let mut kvs = metadata("qwen4exp", 4, 32);
+        kvs.push(entry(
+            "qwen4exp.nextn_predict_layers",
+            KV_U32,
+            1u32.to_le_bytes(),
+        ));
+        kvs.push(entry(
+            "qwen4exp.embedding_length",
+            KV_U32,
+            8u32.to_le_bytes(),
+        ));
+        kvs.push(entry(
+            "qwen4exp.attention.head_count",
+            KV_ARRAY,
+            array(KV_U32, 4, &heads),
+        ));
+        kvs
+    }
+
+    /// The model file, optionally without one of its tensors.
+    pub(crate) fn fused_qwen4(tied: bool, without: &str) -> Vec<u8> {
+        let mut weights = fused_weights(tied);
+        weights.retain(|weight| weight.name != without);
+        gguf(3, 32, &fused_metadata(), &weights)
+    }
+
     fn stage(start: u32, end: Option<u32>) -> StageSliceSpec {
         StageSliceSpec {
             layer_start: start,
             layer_end: end,
             external_ple: false,
+            include_mtp: false,
             drop_tensors: Vec::new(),
             expected_header_sha256: None,
         }
@@ -3272,6 +3481,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .flat_map(f32::to_le_bytes)
                     .collect(),
+                shape: Vec::new(),
                 gap: 0,
             },
             weight("token_embd.weight", 32, 1),
@@ -4275,19 +4485,122 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn fused_draft_block_is_kept_only_in_a_drafting_tail() {
+        let dir = TempDir::new();
+        for tied in [false, true] {
+            let tensors = fused_weights(tied);
+            let file = gguf(3, 32, &fused_metadata(), &tensors);
+            let original = load(&file);
+            let mut source = MemorySource::new(vec![file.clone()]);
+            // Head, middle, plain tail and drafting tail.
+            for (case, (start, end, draft)) in
+                [(0, 1, false), (1, 2, false), (2, 3, false), (2, 3, true)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let dest = dir.path(&format!("{tied}-{case}.gguf"));
+                let spec = StageSliceSpec {
+                    include_mtp: draft,
+                    ..stage(start, Some(end))
+                };
+                let report = recompose(&mut source, &spec, &dest, &SPACE, &Default::default())
+                    .await
+                    .unwrap();
+                let embeddings = start == 0 || (end == 3 && (tied || draft));
+                assert_eq!(
+                    report.tensor_sha256.contains_key("token_embd.weight"),
+                    embeddings
+                );
+                let block = report
+                    .tensor_sha256
+                    .keys()
+                    .filter(|name| name.starts_with("blk.3."))
+                    .count();
+                assert_eq!(block, if draft { 30 } else { 0 });
+                assert_eq!(report.n_layer, 3);
+
+                // The engine counts the trunk as all layers minus the predictive one, in every slice.
+                let output = fs::read(&dest).unwrap();
+                let header = load(&output);
+                for kv in &original.kvs {
+                    let (kind, raw) = header.value(&output, &kv.key).unwrap();
+                    assert_eq!(
+                        (kind, raw),
+                        (kv.value_type, &file[kv.payload.clone()]),
+                        "{}",
+                        kv.key
+                    );
+                }
+                assert_eq!(
+                    verify_fused_mtp_tail_file(&dest).is_ok(),
+                    draft,
+                    "case {case}"
+                );
+            }
+            for (start, end) in [(0, 1), (1, 2)] {
+                let spec = StageSliceSpec {
+                    include_mtp: true,
+                    ..stage(start, Some(end))
+                };
+                assert!(matches!(
+                    recomposed_size(&inspect_model(&mut source).await.unwrap(), &spec),
+                    Err(RecomposeError::InvalidStage(_))
+                ));
+            }
+        }
+
+        let tail = StageSliceSpec {
+            include_mtp: true,
+            ..stage(2, None)
+        };
+        // Neither a model without the predictive layer nor one missing its projection can draft.
+        let plain = gguf(3, 32, &metadata("llama", 3, 32), &model_weights(3));
+        for bytes in [plain, fused_qwen4(false, "blk.3.nextn.eh_proj.weight")] {
+            let mut source = MemorySource::new(vec![bytes]);
+            let model = inspect_model(&mut source).await.unwrap();
+            assert!(recomposed_size(&model, &tail).is_err());
+        }
+
+        for (dropped, expected) in [
+            (
+                "blk.3.attn_q.weight",
+                "missing draft tensor blk.3.attn_q.weight",
+            ),
+            ("blk.3.nextn.eh_proj.weight", "nextn.eh_proj"),
+            ("output_hc_up.weight", "output_hc_up"),
+            ("token_embd.weight", "token_embd.weight"),
+        ] {
+            let dest = dir.path("incomplete.gguf");
+            let spec = StageSliceSpec {
+                drop_tensors: vec![dropped.into()],
+                ..tail.clone()
+            };
+            let mut source = MemorySource::new(vec![fused_qwen4(false, "")]);
+            recompose(&mut source, &spec, &dest, &SPACE, &Default::default())
+                .await
+                .unwrap();
+            let error = verify_fused_mtp_tail_file(&dest).unwrap_err().to_string();
+            assert!(error.contains(expected), "{dropped}: {error}");
+        }
+    }
+
+    #[tokio::test]
     async fn verifies_report_and_detects_one_byte_corruption_and_truncation() {
         let dir = TempDir::new();
         let (file, _) = coalescing_model(0, 32);
         let mut source = LocalFileSource::new(&[dir.write("input.gguf", &file)]).unwrap();
         let (dest, manifest) =
-            custom_stage_paths(&dir.0, "0123456789abcdef", 0, 1, true, false).unwrap();
+            custom_stage_paths(&dir.0, "0123456789abcdef", 0, 1, true, false, false).unwrap();
         assert_eq!(
             dest.strip_prefix(&dir.0).unwrap(),
             Path::new("custom/0123456789abcdef/stage_0_1_h.gguf")
         );
         assert_eq!(manifest.extension().unwrap(), "json");
-        assert_eq!(stage_cache_filename(0, 2, true, true), "stage_0_2_h_t.gguf");
-        assert!(custom_stage_paths(&dir.0, "../../unsafe", 0, 1, true, false).is_err());
+        assert_eq!(
+            stage_cache_filename(0, 2, true, true, false),
+            "stage_0_2_h_t.gguf"
+        );
+        assert!(custom_stage_paths(&dir.0, "../../unsafe", 0, 1, true, false, false).is_err());
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         let report = recompose(
             &mut source,
@@ -4523,10 +4836,10 @@ pub(crate) mod tests {
             weights_sha256: models::weights_sha256(src.files.iter().map(|file| {
                 (
                     file.local_name.as_str(),
-                    if file.role == "trunk" {
-                        FileRole::Trunk
-                    } else {
-                        FileRole::HeadShard
+                    match file.role.as_str() {
+                        "trunk" => FileRole::Trunk,
+                        "tail_mtp" => FileRole::TailMtp,
+                        _ => FileRole::HeadShard,
                     },
                     file.sha256.as_str(),
                 )
@@ -4541,7 +4854,7 @@ pub(crate) mod tests {
         let bytes = gguf(3, 32, &metadata("llama", 3, 32), &model_weights(3));
         let (model, source) = custom_fixture("https://huggingface.co:1", std::slice::from_ref(&bytes), &["trunk"]);
         let fingerprint = hex::encode(&model.weights_sha256);
-        let path = custom_stage_paths(dir, &fingerprint[..16], 0, 1, true, false).unwrap().0;
+        let path = custom_stage_paths(dir, &fingerprint[..16], 0, 1, true, false, false).unwrap().0;
         let mut local = MemorySource::new(vec![bytes]);
         let report = recompose(&mut local, &stage(0, Some(1)), &path, &FreeSpace(u64::MAX), &RecomposeOptions::default()).await.unwrap();
         custom_cache::StageSidecar {
@@ -4549,8 +4862,8 @@ pub(crate) mod tests {
             report, model_fp: fingerprint, model_id: model.model_id.clone(),
             room_id: "custom-room".into(), repo: source.repo.clone(),
             commit_sha: source.commit_sha.clone(), header_sha256: source.header_sha256.clone(),
-            layer_start: 0, layer_end: 1, is_head: true, is_tail: false,
-            split_count: Some(1), ple_file: None,
+            layer_start: 0, layer_end: 1, is_head: true, is_tail: false, include_mtp: false,
+            split_count: Some(1), ple_file: None, mtp_file: None,
         }.save(&path).unwrap();
         (model, source)
     }
@@ -4581,9 +4894,33 @@ pub(crate) mod tests {
             Self::new(vec![file], vec!["trunk"], interval, reply).await
         }
 
+        /// The fused model of `fused_qwen4`.
+        pub async fn fused(tied: bool, without: &str) -> Self {
+            Self::new(
+                vec![fused_qwen4(tied, without)],
+                vec!["trunk"],
+                Duration::ZERO,
+                HfReply::Normal,
+            )
+            .await
+        }
+
         pub async fn ple(index: usize, reply: HfReply) -> Self {
             let (files, roles) = ple_split_fixture(index);
             Self::new(files, roles, Duration::ZERO, reply).await
+        }
+
+        /// Three layers, with the PLE table in file 1 and the draft block in file 2.
+        pub async fn draft(architecture: &str, reply: HfReply) -> Self {
+            let trunk = gguf(3, 32, &metadata(architecture, 3, 32), &model_weights(3));
+            let draft = gguf(3, 32, &metadata(architecture, 1, 32), &[weight("mtp.weight", 40, 9)]);
+            let files = vec![trunk, b"standalone PLE".to_vec(), draft];
+            Self::new(files, vec!["trunk", "head_shard", "tail_mtp"], Duration::ZERO, reply).await
+        }
+
+        pub fn file_requests(&self, index: usize) -> usize {
+            let name = format!("/{index}.gguf");
+            self.server.log.lock().unwrap().iter().filter(|request| request.path.ends_with(&name)).count()
         }
 
         async fn new(files: Vec<Vec<u8>>, roles: Vec<&str>, interval: Duration, reply: HfReply) -> Self {
@@ -4637,6 +4974,16 @@ pub(crate) mod tests {
                 .sum()
         }
 
+        /// Weight bytes asked since the request number `first`, without the header windows.
+        pub fn weight_bytes_since(&self, first: usize) -> u64 {
+            self.server.log.lock().unwrap()[first..]
+                .iter()
+                .filter(|request| request.if_match.is_some())
+                .filter_map(|request| request.range.as_ref())
+                .map(|range| range.end - range.start)
+                .sum()
+        }
+
         pub fn whole_file_requests(&self) -> usize {
             self.server.log.lock().unwrap().iter().filter(|request| request.range.is_none()).count()
         }
@@ -4678,6 +5025,63 @@ pub(crate) mod tests {
                 Err(RecomposeError::InvalidStage(_))
             ));
         }
+    }
+
+    #[test]
+    fn validates_one_final_draft_file_and_keeps_it_apart() {
+        let trunk = gguf(3, 32, &metadata("qwen4exp", 3, 32), &model_weights(3));
+        let files = [trunk, b"standalone PLE".to_vec(), b"draft block".to_vec()];
+        let roles = ["trunk", "head_shard", "tail_mtp"];
+        let (model, src) = custom_fixture("https://huggingface.co", &files, &roles);
+        let validated = validate_custom_source(Some(&model), &src).unwrap();
+        assert_eq!(validated.model_fp, hex::encode(&model.weights_sha256));
+        assert_eq!(validated.source.files, src.files[..2]);
+        assert_eq!(validated.tail_mtp.as_ref(), Some(&src.files[2]));
+
+        // The fingerprint covers the draft file.
+        let mut other = src.clone();
+        other.files[2].sha256 = "1".repeat(64);
+        assert!(validate_custom_source(Some(&model), &other).is_err());
+
+        // Each case has a matching fingerprint, so only the rule under test can refuse it.
+        let refused = |corrupt: fn(&mut Vec<CustomStageFile>)| {
+            let mut bad = src.clone();
+            corrupt(&mut bad.files);
+            let model = ModelRef {
+                weights_sha256: models::weights_sha256(bad.files.iter().map(|file| {
+                    let role = match file.role.as_str() {
+                        "trunk" => FileRole::Trunk,
+                        "tail_mtp" => FileRole::TailMtp,
+                        _ => FileRole::HeadShard,
+                    };
+                    (file.local_name.as_str(), role, file.sha256.as_str())
+                }))
+                .to_vec(),
+                ..model.clone()
+            };
+            assert!(matches!(
+                validate_custom_source(Some(&model), &bad),
+                Err(RecomposeError::InvalidStage(_))
+            ));
+        };
+        refused(|files| files.swap(1, 2));
+        refused(|files| {
+            let mut second = files[2].clone();
+            second.local_name = "second.gguf".into();
+            second.url = second.url.replace("2.gguf", "second.gguf");
+            second.sha256 = "2".repeat(64);
+            files.push(second);
+        });
+        refused(|files| files[2].url = files[0].url.clone());
+        refused(|files| files[2].sha256 = files[0].sha256.to_ascii_uppercase());
+        refused(|files| files[2].local_name = files[1].local_name.clone());
+        refused(|files| files[2].local_name = "stage_2_3_t.gguf".into());
+        refused(|files| files[2].local_name = "stage_2_3_t.json".into());
+        refused(|files| files[2].local_name = "../draft.gguf".into());
+        refused(|files| files[2].url = files[2].url.replace(&"a".repeat(40), "main"));
+        refused(|files| {
+            files.drain(..2);
+        });
     }
 
     fn ple_split_fixture(ple_index: usize) -> (Vec<Vec<u8>>, Vec<&'static str>) {
@@ -4728,6 +5132,7 @@ pub(crate) mod tests {
                 .unwrap();
             let spec = StageSliceSpec {
                 external_ple: external.is_some(),
+                include_mtp: false,
                 ..stage(0, Some(2))
             };
             let tensors = select_stage_tensors(&model, &spec).unwrap();
@@ -4783,6 +5188,7 @@ pub(crate) mod tests {
             let mut callback = |_, _| {};
             let spec = StageSliceSpec {
                 external_ple: external.is_some(),
+                include_mtp: false,
                 ..stage(0, Some(2))
             };
             recompose_model_with_progress(
@@ -4810,8 +5216,8 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let fp = "ab".repeat(32);
         let commit = "cd".repeat(20);
-        let (first, _) = custom_stage_paths(&dir.0, &fp[..16], 0, 20, true, false).unwrap();
-        let (dest, _) = custom_stage_paths(&dir.0, &fp[..16], 0, 18, true, false).unwrap();
+        let (first, _) = custom_stage_paths(&dir.0, &fp[..16], 0, 20, true, false, false).unwrap();
+        let (dest, _) = custom_stage_paths(&dir.0, &fp[..16], 0, 18, true, false, false).unwrap();
         let parsed = inspect_model(&mut source).await.unwrap();
         let header_sha = &parsed.info.header_sha256;
         let cancel = AtomicBool::new(false);
@@ -4842,8 +5248,10 @@ pub(crate) mod tests {
             layer_end: 20,
             is_head: true,
             is_tail: false,
+            include_mtp: false,
             split_count: None,
             ple_file: None,
+            mtp_file: None,
         };
         sidecar.save(&first).unwrap();
         for corrupt in [false, true] {
@@ -4953,7 +5361,7 @@ pub(crate) mod tests {
     async fn cached_tail_stage_rehashes_only_after_file_stamp_changes() {
         let disk = TempDir::new();
         let fp = "ab".repeat(32);
-        let (path, _) = custom_stage_paths(&disk.0, &fp[..16], 1, 3, false, true).unwrap();
+        let (path, _) = custom_stage_paths(&disk.0, &fp[..16], 1, 3, false, true, false).unwrap();
         let mut source = MemorySource::new(vec![gguf(
             3,
             32,
@@ -4982,8 +5390,10 @@ pub(crate) mod tests {
             layer_end: 3,
             is_head: false,
             is_tail: true,
+            include_mtp: false,
             split_count: None,
             ple_file: None,
+            mtp_file: None,
         };
         sidecar.save(&path).unwrap();
         let cancel = AtomicBool::new(false);
@@ -4998,6 +5408,7 @@ pub(crate) mod tests {
             -1,
             false,
             true,
+            false,
             &mut DownloadProgress::new(&cancel, &mut callback, 0, 0),
         )
         .await
@@ -5127,7 +5538,7 @@ pub(crate) mod tests {
         assert!(steps
             .windows(2)
             .all(|pair| pair[0].0 < pair[1].0 && pair[1].1 == total));
-        let cached = custom_cache::PleSidecar {
+        let cached = custom_cache::FileSidecar {
             local_name: "ple.gguf".into(),
             size,
             sha256: sha256.clone(),
@@ -5267,7 +5678,7 @@ pub(crate) mod tests {
         assert_eq!(server.requests().len(), 4);
         let mut callback = |_, _| {};
         let mut progress = DownloadProgress::new(&cancel, &mut callback, 0, 0);
-        let cached_ple = custom_cache::PleSidecar {
+        let cached_ple = custom_cache::FileSidecar {
             file_stamp: stamp.clone(),
             size: data.len() as u64,
             sha256: digest(data),

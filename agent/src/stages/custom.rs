@@ -8,7 +8,7 @@ use publicompute_proto::node::CustomStageFile;
 
 use super::{Role, StageAssign, Stages};
 use crate::{
-    custom_cache::{self, PleSidecar, StageSidecar},
+    custom_cache::{self, FileSidecar, StageSidecar},
     gguf_partial::{
         self, DownloadProgress, HttpDownloadClient, RecomposeError, RecomposeOptions,
         SiblingSource, StageSliceSpec, ValidatedCustomSource,
@@ -20,6 +20,7 @@ pub(super) struct Prepared {
     pub model: ModelPaths,
     pub layer_end: u32,
     pub weight_bytes: u64,
+    pub architecture: String,
 }
 
 pub(super) struct Progress<'a> {
@@ -91,12 +92,10 @@ impl<'a> Progress<'a> {
     }
 }
 
-fn ple_path(dir: &Path, file: &CustomStageFile) -> gguf_partial::Result<PathBuf> {
-    if file.local_name.starts_with("stage_")
-        && (file.local_name.ends_with(".gguf") || file.local_name.ends_with(".json"))
-    {
+fn external_path(dir: &Path, file: &CustomStageFile) -> gguf_partial::Result<PathBuf> {
+    if gguf_partial::is_stage_cache_name(&file.local_name) {
         return Err(RecomposeError::InvalidStage(
-            "external PLE name conflicts with the stage cache".into(),
+            "external file name conflicts with the stage cache".into(),
         ));
     }
     Ok(dir.join(&file.local_name))
@@ -106,21 +105,34 @@ async fn prepared(
     path: PathBuf,
     sidecar: &StageSidecar,
     ple: Option<PathBuf>,
+    draft: Option<PathBuf>,
 ) -> gguf_partial::Result<Prepared> {
-    let gguf = path.clone();
-    let weight_bytes =
-        tokio::task::spawn_blocking(move || gguf_partial::local_stage_gpu_bytes(&gguf))
-            .await
-            .map_err(io::Error::other)??;
+    // The draft block is loaded next to the stage weights, so both count.
+    let files: Vec<_> = std::iter::once(path.clone()).chain(draft.clone()).collect();
+    let fused = sidecar.include_mtp.then(|| path.clone());
+    let weight_bytes = tokio::task::spawn_blocking(move || {
+        // Custom weights come from the user's model: check the fused draft block before loading them.
+        if let Some(weights) = fused {
+            gguf_partial::verify_fused_mtp_tail_file(&weights)?;
+        }
+        files.iter().try_fold(0u64, |total, file| {
+            Ok::<_, RecomposeError>(
+                total.saturating_add(gguf_partial::local_stage_gpu_bytes(file)?),
+            )
+        })
+    })
+    .await
+    .map_err(io::Error::other)??;
     Ok(Prepared {
         model: ModelPaths {
             model: path,
             trunk_shards: vec![],
             head_shards: ple.into_iter().collect(),
-            tail_mtp: None,
+            tail_mtp: draft,
         },
         layer_end: sidecar.layer_end,
         weight_bytes,
+        architecture: sidecar.report.architecture.clone(),
     })
 }
 
@@ -145,6 +157,16 @@ impl Stages {
         let model_fp = &validated.model_fp;
         let is_head = role == Role::Head;
         let is_tail = role == Role::Tail;
+        let profile = super::engine_profile(assignment)
+            .map_err(|error| RecomposeError::InvalidStage(error.to_string()))?;
+        // Only a drafting tail may request the draft file.
+        let draft = validated
+            .tail_mtp
+            .as_ref()
+            .filter(|_| is_tail && profile.mtp);
+        // Without a draft file the drafting tail takes the block fused into the trunk.
+        let include_mtp =
+            is_tail && profile.mtp && profile.draft_max_tokens > 0 && validated.tail_mtp.is_none();
         let layer_end = u32::try_from(assignment.layer_end).ok();
         let (candidate, _) = gguf_partial::custom_stage_paths(
             &self.cfg.models_dir,
@@ -153,6 +175,7 @@ impl Stages {
             layer_end.unwrap_or(0),
             is_head,
             is_tail,
+            include_mtp,
         )?;
         let dir = candidate.parent().unwrap();
         let mut progress = DownloadProgress::new(cancel, on_progress, 0, 0);
@@ -165,6 +188,7 @@ impl Stages {
             i64::from(assignment.layer_end),
             is_head,
             is_tail,
+            include_mtp,
             &mut progress,
         )
         .await?;
@@ -174,11 +198,20 @@ impl Stages {
                 .split_count
                 .or_else(|| (source.files.len() == 1).then_some(1))
         });
+        // Refuse the wrong weights before sizing them or fetching a draft that they cannot use.
+        let check_weights = |architecture: &str| {
+            if draft.is_some() || include_mtp {
+                super::check_draft_architecture(assignment, architecture)
+                    .map_err(|error| RecomposeError::InvalidStage(error.to_string()))?;
+            }
+            Ok::<_, RecomposeError>(())
+        };
         let mut client = None;
         let mut plan = None;
         let (path, mut sidecar, split_count, end, output_bytes, extra) =
             if let Some(count) = cached_split_count {
                 let (path, sidecar) = cached.unwrap();
+                check_weights(&sidecar.report.architecture)?;
                 let (_, extra) = gguf_partial::classify_custom_files(source, count)?;
                 let bytes = sidecar.report.output_bytes;
                 let end = sidecar.layer_end;
@@ -187,6 +220,7 @@ impl Stages {
                 let http = self.custom_download_client()?;
                 let (remote, model, extra) =
                     gguf_partial::inspect_custom_model(&http, validated, cancel).await?;
+                check_weights(&model.info.architecture)?;
                 let count = source.files.len() - usize::from(extra.is_some());
                 let end = layer_end.unwrap_or(model.info.n_layer);
                 if is_tail != (end == model.info.n_layer) {
@@ -198,6 +232,7 @@ impl Stages {
                     layer_start: assignment.layer_start,
                     layer_end: Some(end),
                     external_ple: extra.is_some(),
+                    include_mtp,
                     drop_tensors: vec![],
                     expected_header_sha256: Some(source.header_sha256.clone()),
                 };
@@ -208,6 +243,7 @@ impl Stages {
                     end,
                     is_head,
                     is_tail,
+                    include_mtp,
                 )?;
                 let bytes = gguf_partial::recomposed_size(&model, &spec)?;
                 let sidecar = cached.and_then(|(cached_path, stage)| {
@@ -233,27 +269,34 @@ impl Stages {
             self.notify();
         }
 
-        let extra = extra.filter(|_| is_head);
-        let ple = extra.map(|file| ple_path(dir, file)).transpose()?;
+        // Head and tail are different stages, so a stage needs at most one whole file.
+        let extra = extra.filter(|_| is_head).or(draft);
+        let external = extra.map(|file| external_path(dir, file)).transpose()?;
         let stage_bytes = if sidecar.is_none() { output_bytes } else { 0 };
         progress.next_phase(stage_bytes);
-        let cached_ple = if let (Some(file), Some(ple)) = (extra, &ple) {
-            gguf_partial::verify_cached_ple(
-                ple,
+        let cached_external = if let (Some(file), Some(external)) = (extra, &external) {
+            gguf_partial::verify_cached_file(
+                external,
                 &file.sha256,
                 file.size,
-                sidecar.as_ref().and_then(|stage| stage.ple_file.as_ref()),
+                sidecar.as_ref().and_then(|stage| {
+                    if is_head {
+                        stage.ple_file.as_ref()
+                    } else {
+                        stage.mtp_file.as_ref()
+                    }
+                }),
                 &mut progress,
             )
             .await?
         } else {
             None
         };
-        let ple_bytes = extra
-            .filter(|_| cached_ple.is_none())
+        let external_bytes = extra
+            .filter(|_| cached_external.is_none())
             .map_or(0, |file| file.size);
         let bytes = stage_bytes
-            .checked_add(ple_bytes)
+            .checked_add(external_bytes)
             .ok_or_else(|| RecomposeError::InvalidStage("combined stage size overflows".into()))?;
         let options = RecomposeOptions::default();
         let space = self.cfg.space_checker.as_ref();
@@ -276,7 +319,7 @@ impl Stages {
         }
 
         if let Some((mut remote, model, spec)) = plan {
-            progress.next_phase(ple_bytes);
+            progress.next_phase(external_bytes);
             let report = gguf_partial::recompose_model_with_progress(
                 &mut remote,
                 &model,
@@ -308,37 +351,39 @@ impl Stages {
                 layer_end: end,
                 is_head,
                 is_tail,
+                include_mtp,
                 split_count: Some(split_count),
                 ple_file: None,
+                mtp_file: None,
             };
             save_sidecar(&path, &stage).await?;
             sidecar = Some(stage);
         }
 
         let mut sidecar = sidecar.unwrap();
-        let ple_file = if let (Some(file), Some(ple)) = (extra, &ple) {
-            let file_stamp = if let Some(stamp) = cached_ple {
-                if gguf_partial::file_stamp(ple, file.size)?.as_ref() != Some(&stamp) {
+        let record = if let (Some(file), Some(external)) = (extra, &external) {
+            let file_stamp = if let Some(stamp) = cached_external {
+                if gguf_partial::file_stamp(external, file.size)?.as_ref() != Some(&stamp) {
                     return Err(RecomposeError::Integrity(
-                        "cached PLE changed while preparing the stage".into(),
+                        "cached external file changed while preparing the stage".into(),
                     ));
                 }
                 stamp
             } else {
                 let client = client.map_or_else(|| self.custom_download_client(), Ok)?;
                 progress.next_phase(0);
-                gguf_partial::transfer_external_ple(
+                gguf_partial::transfer_external_file(
                     &client,
                     &file.url,
                     &file.sha256,
                     file.size,
-                    ple,
+                    external,
                     space,
                     &mut progress,
                 )
                 .await?
             };
-            Some(PleSidecar {
+            Some(FileSidecar {
                 local_name: file.local_name.clone(),
                 size: file.size,
                 sha256: file.sha256.clone(),
@@ -347,16 +392,29 @@ impl Stages {
         } else {
             None
         };
+        // A tail that does not draft this time keeps the record of its draft file.
+        let (ple_file, mtp_file) = if is_head {
+            (record, None)
+        } else {
+            (None, record.or_else(|| sidecar.mtp_file.clone()))
+        };
         if sidecar.room_id != assignment.room_id
             || sidecar.ple_file != ple_file
+            || sidecar.mtp_file != mtp_file
             || sidecar.split_count != Some(split_count)
         {
             sidecar.room_id.clone_from(&assignment.room_id);
             sidecar.ple_file = ple_file;
+            sidecar.mtp_file = mtp_file;
             sidecar.split_count = Some(split_count);
             save_sidecar(&path, &sidecar).await?;
         }
-        prepared(path, &sidecar, ple).await
+        let (ple, draft) = if is_head {
+            (external, None)
+        } else {
+            (None, external)
+        };
+        prepared(path, &sidecar, ple, draft).await
     }
 
     fn custom_download_client(&self) -> gguf_partial::Result<HttpDownloadClient> {

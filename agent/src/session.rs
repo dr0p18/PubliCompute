@@ -47,6 +47,8 @@ use crate::{
     transport,
 };
 
+mod room;
+
 pub struct NodeConfig {
     pub model: ModelRef,
     pub costs: Option<HostCosts>,
@@ -160,6 +162,9 @@ fn features(cfg: &NodeConfig) -> Vec<i32> {
         features.push(AgentFeature::Stages as i32);
         // The stage binary shipped with the agent applies the assigned engine profile.
         features.push(AgentFeature::StageEngineProfile as i32);
+        if stages.rooms_configured() {
+            features.push(AgentFeature::RoomE2eV1 as i32);
+        }
         if stages.custom_cache().is_some() {
             features.push(AgentFeature::CustomPartialDownload as i32);
         }
@@ -203,6 +208,7 @@ struct LeaseCounters {
 struct ActiveLease {
     id: String,
     stage: bool,
+    room: Option<room::RoomControl>,
     progress: Arc<Mutex<LeaseCounters>>,
     /// Concurrent chats have independent progress. A lease without its own
     /// counter uses the engine's shared counter.
@@ -220,6 +226,7 @@ struct ActiveLease {
 #[derive(Default)]
 struct Leases {
     map: HashMap<String, ActiveLease>,
+    room_nonces: HashMap<[u8; 32], u64>,
     comune: Option<LeaseGuard>,
     /// Run a probe after the final concurrent lease if any lease had an unclassified request error.
     sospetto: bool,
@@ -383,9 +390,13 @@ async fn run_inner(
         .and_then(|d| Duration::try_from(d).ok())
         .filter(|d| !d.is_zero())
         .unwrap_or(Duration::from_secs(10));
-    if welcome.min_agent_version != env!("CARGO_PKG_VERSION") {
+    // The coordinator accepts a window of releases: below its minimum this agent must update before it can
+    // serve, between the minimum and the newest it keeps serving and only reports the newer release.
+    let own = env!("CARGO_PKG_VERSION");
+    if release_before(own, &welcome.min_agent_version) != Some(false) {
         return Err(IncompatibleRelease(format!("the coordinator requires agent version {}", welcome.min_agent_version)).into());
     }
+    cfg.live.set_update_available((release_before(own, &welcome.latest_agent_version) == Some(true)).then(|| welcome.latest_agent_version.clone()));
     if welcome.protocol_version != Some(PROTOCOL_VERSION) {
         return Err(IncompatibleRelease("the coordinator uses an unsupported protocol version".into()).into());
     }
@@ -551,7 +562,11 @@ async fn run_inner(
                         Some(coordinator_message::Body::LeaseUpdate(u)) => {
                             let Some(l) = lease.map.get_mut(&u.lease_id) else { continue };
                             match u.status {
-                                Some(lease_update::Status::RenewedUntil(_)) => {
+                                Some(lease_update::Status::RenewedUntil(expiry)) => {
+                                    if let Some(room) = &l.room {
+                                        if room.cancelled() { continue; }
+                                        room.renew(Some(&expiry));
+                                    }
                                     if let Some(c) = l.confirm.take() {
                                         let _ = c.send(());
                                     }
@@ -573,20 +588,28 @@ async fn run_inner(
                                 }
                             }
                             Some(_) if cfg.live.is_paused() || cfg.gpu.unavailable() || cfg.gpu_profile_missing() => {
+                                let error = if !a.room_id.is_empty() {
+                                    "room stage failed"
+                                } else if cfg.live.is_paused() {
+                                    "agent paused by host"
+                                } else {
+                                    "selected GPU unavailable"
+                                };
                                 out.send(node_message::Body::StageStatus(StageStatus {
                                     chain_id: a.chain_id,
                                     assign_epoch: a.assign_epoch,
                                     state: StageState::Failed as i32,
-                                    error: if cfg.live.is_paused() { "agent paused by host" } else { "selected GPU unavailable" }.into(),
+                                    error: error.into(),
                                     ..Default::default()
                                 })).await?;
                             }
                             Some(s) if (model_departure.is_some() || cfg.live.changes.switching().is_some()) && !s.matches_active(&a) => {
+                                let error = if !a.room_id.is_empty() { "room stage stopped" } else { "agent is changing models" };
                                 out.send(node_message::Body::StageStatus(StageStatus {
                                     chain_id: a.chain_id,
                                     assign_epoch: a.assign_epoch,
                                     state: StageState::Stopped as i32,
-                                    error: "agent is changing models".into(),
+                                    error: error.into(),
                                     ..Default::default()
                                 })).await?;
                             }
@@ -657,6 +680,9 @@ async fn run_inner(
                                 info!(
                                     modo = ?st.effective_mode(), model = %st.serving.as_ref().map(|m| m.model_id.as_str()).unwrap_or(""),
                                     in_catena = st.in_chain, posto_gratuito = st.free_seat, reason = ?st.reason(), revision = st.revision,
+                                    room_active_chains = st.room_active_chains,
+                                    room_queue_position = st.room_queue_position,
+                                    room_queue_size = st.room_queue_size,
                                     "contribution status"
                                 );
                                 ultimo_stato = Some(st);
@@ -837,12 +863,29 @@ async fn run_inner(
     let released = if graceful {
         abort_leases(&mut lease, LeaseOutcome::Shutdown)
     } else {
-        // Dropping the guard on disconnect marks work as abandoned.
         for l in lease.map.values() {
-            l.task.abort();
+            if let Some(room) = &l.room {
+                room.cancel();
+            } else {
+                l.task.abort();
+            }
         }
         Vec::new()
     };
+    if !lease.map.is_empty() {
+        let stop_rooms = async {
+            while lease.map.values().any(|active| active.room.is_some()) {
+                let Some(done) = done_rx.recv().await else { break };
+                if graceful {
+                    on_lease_done(cfg, &shared, &out, &mut last_avail, &mut lease, done, waiting_for_single).await?;
+                } else {
+                    lease.map.remove(&done.id);
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(3), stop_rooms).await;
+    }
     drop(lease);
     cfg.live.set_leases(0);
     cfg.live.set_chain(None);
@@ -924,18 +967,32 @@ fn gpu_loss_leases(generation: u64, seen: &mut u64, lease: &mut Leases, live: &c
         return Vec::new();
     }
     *seen = generation;
+    for entry in lease.map.values() {
+        if let Some(control) = &entry.room {
+            control.mark_stage_released();
+        }
+    }
     let released = abort_leases(lease, LeaseOutcome::Shutdown);
     live.set_leases(0);
     released
 }
 
 fn abort_leases(lease: &mut Leases, outcome: LeaseOutcome) -> Vec<String> {
-    let mut active = std::mem::take(&mut lease.map);
-    for l in active.values() {
-        l.task.abort();
+    let mut active = HashMap::new();
+    lease.map.retain(|id, entry| {
+        if let Some(control) = &entry.room {
+            control.cancel();
+            true
+        } else {
+            active.insert(id.clone(), (entry.task.abort_handle(), entry.guard.take()));
+            false
+        }
+    });
+    for (task, _) in active.values() {
+        task.abort();
     }
-    for l in active.values_mut() {
-        if let Some(g) = l.guard.take() {
+    for (_, guard) in active.values_mut() {
+        if let Some(g) = guard.take() {
             g.finish(outcome);
         }
     }
@@ -946,6 +1003,11 @@ fn abort_leases(lease: &mut Leases, outcome: LeaseOutcome) -> Vec<String> {
 fn abort_stage_leases(lease: &mut Leases) -> Vec<String> {
     let mut released = Vec::new();
     lease.map.retain(|id, active| {
+        if let Some(control) = &active.room {
+            control.mark_stage_released();
+            control.cancel();
+            return true;
+        }
         if active.stage {
             active.task.abort();
             released.push(id.clone());
@@ -957,7 +1019,7 @@ fn abort_stage_leases(lease: &mut Leases) -> Vec<String> {
 
 async fn send_releases(out: &Out, released: Vec<String>, reason: LeaseReleaseReason) -> Result<()> {
     for lease_id in released {
-        out.send(node_message::Body::LeaseRelease(LeaseRelease { lease_id, reason: reason as i32 })).await?;
+        out.send(node_message::Body::LeaseRelease(LeaseRelease { lease_id, reason: reason as i32, slot_report: None })).await?;
     }
     Ok(())
 }
@@ -1006,6 +1068,16 @@ pub fn rispondi_direttiva(cfg: &NodeConfig, shared: &Shared, d: ModelDirective) 
             ..base
         }
     }
+}
+
+/// Compare two `x.y.z` releases numerically; None when either is not in that form.
+fn release_before(a: &str, b: &str) -> Option<bool> {
+    let parse = |v: &str| -> Option<[u64; 3]> {
+        let mut parts = v.split('.').map(|p| p.parse::<u64>().ok().filter(|n| n.to_string() == p));
+        let release = [parts.next()??, parts.next()??, parts.next()??];
+        parts.next().is_none().then_some(release)
+    };
+    Some(parse(a)? < parse(b)?)
 }
 
 /// Reconnecting cannot change the release or wire protocol in use.
@@ -1080,7 +1152,7 @@ fn heartbeat_msg(lease: &Leases, cfg: &NodeConfig, shared: &Shared) -> Heartbeat
         .filter_map(|id| {
             let l = &lease.map[id];
             let p = l.progress.lock().unwrap();
-            (!p.completing).then(|| lease_progress(&l.id, &p, l.own.as_deref().unwrap_or(&cfg.sup.progress).snapshot()))
+            (!p.completing && !l.room.as_ref().is_some_and(room::RoomControl::cancelled)).then(|| lease_progress(&l.id, &p, l.own.as_deref().unwrap_or(&cfg.sup.progress).snapshot()))
         })
         .collect();
     let tps = shared.tokens_per_sec.lock().unwrap().unwrap_or(0.0) as f32;
@@ -1107,6 +1179,10 @@ fn lease_progress(id: &str, p: &LeaseCounters, snap: crate::engine::progress::Sn
 /// leave work running, so let the abandoned request settle before accepting
 /// another lease.
 fn on_revoked(cfg: &NodeConfig, leases: &mut Leases, id: &str, reason: i32) {
+    if let Some(control) = leases.map.get(id).and_then(|active| active.room.as_ref()) {
+        control.cancel();
+        return;
+    }
     let Some(mut l) = leases.map.remove(id) else { return };
     // Aborting a stage task drops the cancellation sender. The head receives
     // a cancel for that request and can release its slot independently.
@@ -1147,6 +1223,29 @@ async fn on_lease_done(
 ) -> Result<()> {
     // A queued result can arrive after cancellation removed its lease.
     let Some(mut own) = lease.map.remove(&done.id) else { return Ok(()) };
+    if let Some(room) = own.room {
+        return match done.result {
+            Ok(_) => Ok(()),
+            Err(error) => match error.downcast::<room::RoomCancelled>() {
+                Ok(room::RoomCancelled(slot_report)) => {
+                    out.send(node_message::Body::LeaseRelease(LeaseRelease {
+                        lease_id: done.id, reason: LeaseReleaseReason::Cancelled as i32, slot_report,
+                    })).await
+                }
+                Err(_) if room.stage_released() => {
+                    out.send(node_message::Body::LeaseRelease(LeaseRelease {
+                        lease_id: done.id, reason: LeaseReleaseReason::Cancelled as i32, slot_report: None,
+                    })).await
+                }
+                Err(_) => {
+                    if let Some(stages) = &cfg.stages {
+                        stages.release_current("room engine did not confirm stop");
+                    }
+                    bail!("room engine did not confirm stop");
+                }
+            },
+        };
+    }
     let suspicious = own.progress.lock().unwrap().unclassified_failure;
     let mut guard = own.guard.take();
     // Keep the shared guard until the final lease finishes, unless an engine fault requires immediate recovery.
@@ -1199,7 +1298,7 @@ async fn on_lease_done(
             } else {
                 LeaseReleaseReason::EngineFailure
             };
-            out.send(node_message::Body::LeaseRelease(LeaseRelease { lease_id: done.id, reason: reason as i32 })).await?;
+            out.send(node_message::Body::LeaseRelease(LeaseRelease { lease_id: done.id, reason: reason as i32, slot_report: None })).await?;
         }
     }
     Ok(())
@@ -1218,10 +1317,19 @@ async fn handle_offer(
     offer: WorkOffer,
 ) -> Result<()> {
     let lease_id = offer.lease.as_ref().map(|l| l.lease_id.clone()).unwrap_or_default();
+    let is_room = matches!(offer.task, Some(work_offer::Task::RoomTurn(_)));
+    let room_stage = cfg.stages.as_ref().is_some_and(|s| s.has_room_assignment());
     let reject = |reason: LeaseRejectReason, detail: &str| {
+        let detail = if is_room || room_stage { "" } else { detail };
         info!(lease = %lease_id, ?reason, detail, "lease offer rejected");
         node_message::Body::LeaseReject(LeaseReject { lease_id: lease_id.clone(), reason: reason as i32, detail: detail.to_string() })
     };
+    let stage = matches!(&**engine, Engine::Stages(_));
+    if lease_id.is_empty() || lease.map.contains_key(&lease_id)
+        || (is_room && (!stage || !room_stage)) || (!is_room && room_stage && stage)
+    {
+        return out.send(reject(LeaseRejectReason::HostBusy, "invalid lease for the active assignment")).await;
+    }
     if cfg.live.changes.switching().is_some_and(|change| {
         !change.automatic() || !cfg.stages.as_ref().is_some_and(|stages| stages.has_chain())
     }) {
@@ -1230,8 +1338,7 @@ async fn handle_offer(
     if cfg.live.is_paused() || cfg.gpu.unavailable() || cfg.gpu_profile_missing() {
         return out.send(reject(LeaseRejectReason::HostBusy, "host unavailable")).await;
     }
-    let stage = matches!(&**engine, Engine::Stages(_));
-    let capacity = capacita(cfg, engine);
+    let capacity = if is_room { capacita(cfg, engine).min(room::MAX_ROOM_LEASES) } else { capacita(cfg, engine) };
     let attive = lease.attive();
     if attive >= capacity || draining {
         return out.send(reject(LeaseRejectReason::HostBusy, "lease already active")).await;
@@ -1264,19 +1371,19 @@ async fn handle_offer(
     };
     let serving_model = if stage { stage_model.as_ref() } else { Some(&cfg.model) };
     if serving_model.is_none() || offer.model.as_ref() != serving_model {
-        return out.send(reject(LeaseRejectReason::ModelNotReady, "requested model does not match the loaded model")).await;
+        let reason = if is_room { LeaseRejectReason::HostBusy } else { LeaseRejectReason::ModelNotReady };
+        return out.send(reject(reason, "requested model does not match the loaded model")).await;
     }
     if let Engine::Stages(e) = &**engine {
-        if !e.pronto() {
+        if !is_room && !e.pronto() {
             return out.send(reject(LeaseRejectReason::HostBusy, "chain not ready; no head in service")).await;
         }
     }
-    let logic = offer.logic.unwrap_or_default();
-    if !logic::is_supported(logic.format_version) {
+    if !is_room && !logic::is_supported(offer.logic.unwrap_or_default().format_version) {
         return out.send(reject(LeaseRejectReason::HostBusy, "unsupported LOGIC format")).await;
     }
     match (&offer.task, &**engine) {
-        (Some(work_offer::Task::Chat(_)), _) => {}
+        (Some(work_offer::Task::Chat(_)), _) | (Some(work_offer::Task::RoomTurn(_)), Engine::Stages(_)) => {}
         (Some(work_offer::Task::Batch(_) | work_offer::Task::Verify(_)), Engine::Stages(_)) => {
             return out.send(reject(LeaseRejectReason::HostBusy, "a stage node can only serve chat for its own chain")).await;
         }
@@ -1287,6 +1394,26 @@ async fn handle_offer(
     if !economics::is_profitable(offer.payout.as_ref(), cfg.costs.as_ref(), tps) {
         return out.send(reject(LeaseRejectReason::Unprofitable, "payment does not cover electricity")).await;
     }
+    let room_head = match &offer.task {
+        Some(work_offer::Task::RoomTurn(turn)) => {
+            let Engine::Stages(engine) = &**engine else { unreachable!() };
+            match engine.stages.admit_room(&lease_id, turn.clone(), &mut lease.room_nonces, network::unix_seconds()) {
+                Ok(head) => Some((engine.stages.clone(), head)),
+                Err(_) => return out.send(reject(LeaseRejectReason::HostBusy, "room offer rejected")).await,
+            }
+        }
+        _ => None,
+    };
+    let (room_control, room_work) = match room_head {
+        Some((stages, head)) => {
+            let (control, watch) = room::RoomControl::new(offer.lease.as_ref().and_then(|lease| lease.expires_at.as_ref()), head.grant.end_before);
+            if control.expired() {
+                return out.send(reject(LeaseRejectReason::HostBusy, "room lease expired")).await;
+            }
+            (Some(control), Some((stages, head, watch)))
+        }
+        None => (None, None),
+    };
     // Validate the offer before reserving the engine so earlier exits need no guard cleanup.
     let guard = if stage || condiviso {
         None
@@ -1300,7 +1427,7 @@ async fn handle_offer(
     out.send(node_message::Body::LeaseAccept(LeaseAccept { lease_id: lease_id.clone() })).await?;
     let progress = Arc::new(Mutex::new(LeaseCounters::default()));
     // Give concurrent leases separate counters so a healthy chat cannot mask a stalled one.
-    let own = (condivide(cfg, engine) && matches!(offer.task, Some(work_offer::Task::Chat(_)))).then(|| Arc::new(Progress::default()));
+    let own = (is_room || (condivide(cfg, engine) && matches!(offer.task, Some(work_offer::Task::Chat(_))))).then(|| Arc::new(Progress::default()));
     let (confirm_tx, confirm_rx) = oneshot::channel();
     // Send a heartbeat immediately so the renewal confirms the acceptance before work begins.
     out.send(node_message::Body::Heartbeat(Heartbeat {
@@ -1318,7 +1445,11 @@ async fn handle_offer(
         _ => None,
     };
     let task = tokio::spawn(async move {
-        let result = run_lease(conn2, &id2, offer, engine2, sup2, confirm_rx, progress2, own2).await;
+        let result = if let Some((stages, head, watch)) = room_work {
+            room::run(conn2, &stages, head, confirm_rx, watch, own2.as_deref().unwrap(), &progress2).await
+        } else {
+            run_lease(conn2, &id2, offer, engine2, sup2, confirm_rx, progress2, own2).await
+        };
         let _ = done2.send(LeaseDone { id: id2, chat_id, result }).await;
     });
     let (guard_propria, comune) = if condivide(cfg, engine) { (None, guard) } else { (guard, None) };
@@ -1326,7 +1457,7 @@ async fn handle_offer(
         lease.comune = comune;
         lease.sospetto = false;
     }
-    lease.map.insert(lease_id.clone(), ActiveLease { id: lease_id, stage, progress, own, confirm: Some(confirm_tx), task, guard: guard_propria });
+    lease.map.insert(lease_id.clone(), ActiveLease { id: lease_id, stage, room: room_control, progress, own, confirm: Some(confirm_tx), task, guard: guard_propria });
     Ok(())
 }
 
@@ -1422,6 +1553,7 @@ async fn run_lease(
                     break;
                 }
                 Some(work_stream_coordinator_message::Body::CancelRequest(_)) | None => {}
+                Some(work_stream_coordinator_message::Body::RoomInput(_)) => bail!("unexpected private room input"),
             }
         }
         // Count delivery of a completed request as useful progress.
@@ -1569,7 +1701,20 @@ async fn run_chat(
 }
 
 async fn read_chat_command(reader: &mut FrameReader) -> Result<WorkStreamCoordinatorMessage> {
-    reader.read().await.and_then(|message| message.context("coordinator closed the work stream")).context(framed::ChatStreamError)
+    reader
+        .read()
+        .await
+        .and_then(|message| message.context("coordinator closed the work stream"))
+        .and_then(refuse_room_input)
+        .context(framed::ChatStreamError)
+}
+
+/// Room input has no meaning on a plaintext lease, so treat it as a broken stream rather than skip it.
+fn refuse_room_input(message: WorkStreamCoordinatorMessage) -> Result<WorkStreamCoordinatorMessage> {
+    if matches!(message.body, Some(work_stream_coordinator_message::Body::RoomInput(_))) {
+        bail!("unexpected private room input");
+    }
+    Ok(message)
 }
 
 fn chat_result(
@@ -1649,7 +1794,7 @@ async fn run_verify(send: &mut quinn::SendStream, r: &mut FrameReader, engine: &
     sup.progress.tick(); // A completed verification step contributes to reported progress.
     sup.progress.set_phase(Phase::Finishing);
     framed::write(send, &WorkStreamNodeMessage { body: Some(work_stream_node_message::Body::VerifyResult(msg)) }).await?;
-    let ack: WorkStreamCoordinatorMessage = r.read().await?.context("stream closed before the result")?;
+    let ack = refuse_room_input(r.read().await?.context("stream closed before the result")?)?;
     if let Some(work_stream_coordinator_message::Body::ResultAck(a)) = ack.body {
         if !a.accepted {
             warn!(reason = %a.reason, "coordinator rejected verification");
@@ -1662,6 +1807,7 @@ async fn run_verify(send: &mut quinn::SendStream, r: &mut FrameReader, engine: &
 #[cfg(test)]
 mod tests {
     mod custom_tests;
+    mod room_tests;
     use std::sync::atomic::Ordering;
 
     use super::*;
@@ -1728,6 +1874,7 @@ mod tests {
         ActiveLease {
             id: id.into(),
             stage: false,
+            room: None,
             progress: Arc::new(Mutex::new(LeaseCounters::default())),
             own: None,
             confirm: None,
@@ -2422,6 +2569,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_room_turns_are_refused_and_not_advertised() {
+        let (cfg, engine, stages) = nodo_testa("room-offer", vec![]).await;
+        let (client, _server) = loopback().await;
+        assert!(!features(&cfg).contains(&(AgentFeature::RoomE2eV1 as i32)));
+        let mut offer = offerta_chat(&cfg, "r", "x", 5);
+        offer.task = Some(work_offer::Task::RoomTurn(publicompute_proto::node::RoomTurn::default()));
+        assert_eq!(esito_offerta(&cfg, &engine, &client, offer.clone()).await, Some(LeaseRejectReason::HostBusy));
+        // A model mismatch must not turn the refusal into one that drops the model.
+        offer.model = None;
+        assert_eq!(esito_offerta(&cfg, &engine, &client, offer).await, Some(LeaseRejectReason::HostBusy));
+        stages.stop_all().await;
+    }
+
+    #[test]
+    fn plaintext_streams_refuse_room_input() {
+        use publicompute_proto::node::RoomInput;
+        assert!(refuse_room_input(WcMsg { body: Some(wc::Body::RoomInput(RoomInput::default())) }).is_err());
+        assert!(refuse_room_input(WcMsg { body: Some(wc::Body::CancelRequest(CancelRequest::default())) }).is_ok());
+    }
+
+    #[tokio::test]
     async fn wrong_node_rejects_offers() {
         let (cfg, engine, stages) = nodo_testa("offerte", vec![]).await;
         let (client, _server) = loopback().await;
@@ -2546,6 +2714,7 @@ mod tests {
         let mk = |id: &str, own: &Arc<Progress>| ActiveLease {
             id: id.into(),
             stage: false,
+            room: None,
             progress: Arc::new(Mutex::new(LeaseCounters::default())),
             own: Some(own.clone()),
             confirm: None,
@@ -3064,7 +3233,7 @@ mod tests {
         let download = find("qwen4-35b-a3b", None).unwrap();
         partial_weights(&store, download, 1);
         let (sent, ready) = oneshot::channel();
-        cfg.live.changes.request(&cfg.live, &store, download, Some(ready)).unwrap();
+        cfg.live.changes.request(&cfg.live, &store, download, Some(ready), false).unwrap();
         let live = cfg.live.clone();
         let (peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
         let models = &peer.hello.models.as_ref().unwrap().models;
@@ -3087,7 +3256,7 @@ mod tests {
         let download = find("qwen4-35b-a3b", None).unwrap();
         partial_weights(&store, download, 1);
         let (sent, ready) = oneshot::channel();
-        cfg.live.changes.request(&cfg.live, &store, download, Some(ready)).unwrap();
+        cfg.live.changes.request(&cfg.live, &store, download, Some(ready), false).unwrap();
         let active = cfg.model.clone();
         let live = cfg.live.clone();
         let (peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
@@ -3120,7 +3289,7 @@ mod tests {
         cfg.model_store = Some(store.clone());
         let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
         peer.accept_chat(first).await;
-        live.changes.request(&live, &store, model, None).unwrap();
+        live.changes.request(&live, &store, model, None, false).unwrap();
         tokio::time::timeout(Duration::from_secs(3), live.changes.wait_switch()).await.unwrap();
         peer.acknowledge_leaving(1).await;
         peer.manda(coordinator_message::Body::WorkOffer(new)).await;
@@ -3164,7 +3333,7 @@ mod tests {
         let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
         peer.manda(coordinator_message::Body::MeasurementPing(Default::default())).await;
         peer.attendi(3000, |msg| matches!(msg, node_message::Body::MeasurementPong(_)).then_some(())).await.unwrap();
-        live.changes.request(&live, &store, model, None).unwrap();
+        live.changes.request(&live, &store, model, None, false).unwrap();
         tokio::time::timeout(Duration::from_secs(3), live.changes.wait_switch()).await.unwrap();
         peer.acknowledge_leaving(0).await;
 
@@ -3190,7 +3359,7 @@ mod tests {
         let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
         peer.manda(coordinator_message::Body::StageAssign(assignment("ad", 1, 1, 2, 0))).await;
         peer.stage(State::Ready).await;
-        live.changes.request(&live, &store, model, None).unwrap();
+        live.changes.request(&live, &store, model, None, false).unwrap();
         peer.acknowledge_leaving(0).await;
         assert!(peer.read(100).await.is_none_or(|msg| !matches!(msg, node_message::Body::Goodbye(_))));
         assert!(!peer.task.is_finished());
@@ -3218,7 +3387,7 @@ mod tests {
         let live = cfg.live.clone();
         let (mut peer, _) = Finta::start_with_window(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000), Some(1024)).await;
         peer.accept_chat(first).await;
-        live.changes.request(&live, &store, model, None).unwrap();
+        live.changes.request(&live, &store, model, None, false).unwrap();
         peer.acknowledge_leaving(1).await;
         // Pongs overflow the receive window and the bounded writer queue.
         for _ in 0..160 {
@@ -3251,7 +3420,7 @@ mod tests {
         use publicompute_proto::common::{Error, ErrorCode};
 
         let (_f, cfg) = nodo_con_modello("reject-release").await;
-        let message = "the coordinator requires agent version 0.4.0";
+        let message = "the coordinator requires agent version 0.5.0";
         let error = Error { code: ErrorCode::AgentTooOld as i32, message: message.into(), ..Default::default() };
         let (fin, _) = Finta::start_reply(cfg, coordinator_message::Body::Error(error), None).await;
         assert!(matches!(fin.done().await, SessionEnd::IncompatibleRelease(error) if error.0 == message));
@@ -3337,6 +3506,60 @@ mod tests {
         match fin.done().await {
             SessionEnd::IncompatibleRelease(error) => assert_eq!(error.0, "the coordinator requires agent version 99.0.0"),
             altro => panic!("expected an agent version error, got {altro:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_release_available_keeps_the_session_serving() {
+        let (_f, cfg) = nodo_con_modello("aggiornabile").await;
+        let live = cfg.live.clone();
+        let mut w = welcome(Some(PROTOCOL_VERSION.minor), "0.0.1", 60_000);
+        w.latest_agent_version = "99.0.0".into();
+        let (fin, _) = Finta::start(cfg, w).await;
+        for _ in 0..40 {
+            if live.update_available().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(live.update_available().as_deref(), Some("99.0.0"));
+        assert!(!fin.task.is_finished());
+    }
+
+    #[tokio::test]
+    async fn current_release_is_not_reported_as_an_update() {
+        let (_f, cfg) = nodo_con_modello("corrente").await;
+        let live = cfg.live.clone();
+        live.set_update_available(Some("99.0.0".into()));
+        let mut w = welcome(Some(PROTOCOL_VERSION.minor), "", 60_000);
+        w.latest_agent_version = env!("CARGO_PKG_VERSION").into();
+        let (fin, _) = Finta::start(cfg, w).await;
+        for _ in 0..40 {
+            if live.update_available().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(live.update_available(), None);
+        assert!(!fin.task.is_finished());
+    }
+
+    #[tokio::test]
+    async fn minimum_version_is_compared_numerically() {
+        // As text "0.10.0" sorts before every 0.4.x; as numbers it is newer than this agent.
+        let (_f, cfg) = nodo_con_modello("minima-numerica").await;
+        let (fin, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "0.10.0", 60_000)).await;
+        assert!(matches!(fin.done().await, SessionEnd::IncompatibleRelease(_)));
+    }
+
+    #[test]
+    fn release_comparison_needs_plain_numeric_versions() {
+        assert_eq!(release_before("0.4.0", "0.10.0"), Some(true));
+        assert_eq!(release_before("0.4.0", "0.4.0"), Some(false));
+        assert_eq!(release_before("1.0.0", "0.9.9"), Some(false));
+        for bad in ["", "0.4", "0.4.0.1", "0.4.x", "0.4.0-rc1", "00.4.0", "+1.0.0"] {
+            assert_eq!(release_before("0.4.0", bad), None, "{bad}");
+            assert_eq!(release_before(bad, "0.4.0"), None, "{bad}");
         }
     }
 
@@ -3467,6 +3690,7 @@ mod tests {
         let mut leases = single_lease(ActiveLease {
             id: "L1".into(),
             stage: false,
+            room: None,
             progress: Default::default(),
             own: None,
             confirm: None,

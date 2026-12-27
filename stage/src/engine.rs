@@ -776,6 +776,11 @@ impl Engine {
         unsafe { sys::llama_vocab_is_eog(self.vocab, token) }
     }
 
+    /// Collect all token IDs marked as end-of-generation by the loaded vocabulary.
+    pub fn eog_ids(&self) -> Vec<usize> {
+        (0..self.n_vocab).filter(|&id| self.e_eog(id as i32)).collect()
+    }
+
     /// Apply the model's chat template to a user message (CLI tests) and tokenize.
     pub fn prepara_prompt(&self, utente: &str) -> Result<(Vec<i32>, String, bool), String> {
         self.prepara_conversazione(&[&Message { role: "user".into(), text: utente.to_string() }])

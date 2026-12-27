@@ -41,6 +41,7 @@ const CAPABILITY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug)]
 pub struct Capability {
     pub chain_id: String,
+    pub room_id: String,
     pub epoch: u64,
     pub expires_unix: i64,
     /// Stages in order. `stadi[0]` is the head.
@@ -62,6 +63,9 @@ impl Capability {
         if now >= c.expires_unix {
             return Err(format!("capability expired ({} s ago)", now - c.expires_unix));
         }
+        if !c.room_id.is_empty() && (c.chain_id.is_empty() || c.assign_epoch == 0 || c.room_id.len() > 256 || c.room_id.contains('\0')) {
+            return Err("room capability has invalid chain or room metadata".into());
+        }
         if c.stages.len() < 2 {
             return Err("capability needs at least two stages".into());
         }
@@ -74,7 +78,7 @@ impl Capability {
                 return Err("capability has an empty or duplicate node_id".into());
             }
         }
-        Ok(Capability { chain_id: c.chain_id, epoch: c.assign_epoch, expires_unix: c.expires_unix, stages: c.stages })
+        Ok(Capability { chain_id: c.chain_id, room_id: c.room_id, epoch: c.assign_epoch, expires_unix: c.expires_unix, stages: c.stages })
     }
 
     fn posto_di(&self, node_id: &str) -> Option<usize> {
@@ -218,6 +222,10 @@ pub struct StageSecurity {
 impl StageSecurity {
     /// Load certificate, key, CA and capability, and check that this node occupies slot `index` in the capability.
     pub fn new(o: &TlsOptions) -> Result<Arc<StageSecurity>, String> {
+        Self::new_for_room(o, "")
+    }
+
+    pub fn new_for_room(o: &TlsOptions, room_id: &str) -> Result<Arc<StageSecurity>, String> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&o.cert)
             .map_err(|e| format!("--tls-cert {}: {e}", o.cert.display()))?
@@ -238,6 +246,9 @@ impl StageSecurity {
         let mio_id = node_id_from_cert(&chain[0])?;
         let cap_pub = read_public_key(&o.capability_pub)?;
         let (cap, visto) = Self::read_capability(&o.capability, &cap_pub, o.clock_offset_s)?;
+        if cap.room_id != room_id {
+            return Err("signed capability does not match the assigned room".into());
+        }
         if o.index == 0 || o.index as usize > cap.stages.len() {
             return Err(format!("position {} is outside the chain of {} stages", o.index, cap.stages.len()));
         }
@@ -292,6 +303,10 @@ impl StageSecurity {
 
     pub fn mio_id(&self) -> &str {
         &self.mio_id
+    }
+
+    pub(crate) fn private_room(&self) -> bool {
+        !self.cap.read().unwrap().room_id.is_empty()
     }
 
     pub fn capability(&self) -> Capability {
@@ -487,8 +502,7 @@ impl StageSecurity {
         tutte.len()
     }
 
-    /// Reload a changed capability file. Accept only a valid capability for the same chain, with an equal or
-    /// newer epoch and this node in the same slot, so a new assignment cannot replace a renewal.
+    /// Reload a capability for the same assignment. A room renewal only extends its expiry.
     fn ricarica(&self) {
         let Ok(meta) = std::fs::metadata(&self.cap_path) else { return };
         let visto = (meta.modified().unwrap_or(UNIX_EPOCH), meta.len());
@@ -503,12 +517,14 @@ impl StageSecurity {
             Ok((new, _)) => {
                 let mut cap = self.cap.write().unwrap();
                 let al_posto = new.stages.get(self.index as usize - 1).map(|s| s.node_id.as_str());
-                if new.chain_id == cap.chain_id && new.epoch >= cap.epoch && al_posto == Some(self.mio_id.as_str()) {
+                let same_room = new.room_id == cap.room_id && (cap.room_id.is_empty()
+                    || (new.epoch == cap.epoch && new.stages == cap.stages && new.expires_unix >= cap.expires_unix));
+                if same_room && new.chain_id == cap.chain_id && new.epoch >= cap.epoch && al_posto == Some(self.mio_id.as_str()) {
                     eprintln!("[tls] renewed capability for chain {} epoch {}; expires in {} s", new.chain_id, new.epoch, new.expires_unix - self.now());
                     *cap = new;
                     *self.scaduta_segnalata.lock().unwrap() = false;
                 } else {
-                    eprintln!("[tls] ignored replacement capability with a different chain, epoch or slot");
+                    eprintln!("[tls] ignored replacement capability with a different chain, room, epoch or slot");
                 }
             }
             Err(e) => eprintln!("[tls] rejected replacement capability: {e}"),
@@ -769,15 +785,20 @@ pub(crate) mod fixtures {
         }
 
         pub fn firma(&self, chain: &str, epoch: u64, expires_unix: i64, nodi: &[&str]) -> Vec<u8> {
+            self.firma_room(chain, "", epoch, expires_unix, nodi)
+        }
+
+        pub fn firma_room(&self, chain: &str, room_id: &str, epoch: u64, expires_unix: i64, nodi: &[&str]) -> Vec<u8> {
             let c = ChainCapability {
                 chain_id: chain.into(),
                 assign_epoch: epoch,
-                expires_unix: expires_unix,
+                expires_unix,
                 stages: nodi
                     .iter()
                     .enumerate()
                     .map(|(i, n)| CapStage { index: i as u32 + 1, node_id: (*n).into(), model_sha256: vec![9; 32], layer_start: i as u32 * 10, layer_end: if i + 1 == nodi.len() { -1 } else { (i as i32 + 1) * 10 } })
                     .collect(),
+                room_id: room_id.into(),
             };
             let body = c.encode_to_vec();
             SignedCapability { signature: self.firma.sign(&body).as_ref().to_vec(), body, key_id: "test".into() }.encode_to_vec()
@@ -786,6 +807,14 @@ pub(crate) mod fixtures {
         /// Stage security: write the capability file and load all credentials.
         pub fn stage(&self, id: &str, index: u32, capability: &[u8]) -> Result<(Arc<StageSecurity>, PathBuf), String> {
             self.stadio_con_scarto(id, index, capability, 0)
+        }
+
+        pub fn stage_for_room(&self, id: &str, index: u32, capability: &[u8], room_id: &str) -> Result<(Arc<StageSecurity>, PathBuf), String> {
+            let (cert, key) = self.nodo(id);
+            let cap = self.dir.join(format!("{id}-{index}-{}.cap", N.fetch_add(1, Ordering::SeqCst)));
+            std::fs::write(&cap, capability).unwrap();
+            let s = StageSecurity::new_for_room(&TlsOptions { cert, key, ca: self.ca_pem.clone(), capability: cap.clone(), capability_pub: self.chiave_pubblica.clone(), index, clock_offset_s: 0 }, room_id)?;
+            Ok((s, cap))
         }
 
         /// Like `stage`, with a clock offset from the coordinator.
@@ -1102,5 +1131,66 @@ mod test {
         std::fs::write(&file_b, &altra).unwrap();
         std::thread::sleep(Duration::from_millis(700));
         assert_eq!(b.capability().chain_id, "c_1");
+    }
+
+    #[test]
+    fn room_capability_requires_exact_room_match_and_valid_metadata() {
+        let m = Mondo::new();
+        let room_cap = m.firma_room("c_room", "room-alpha", 1, fra(3600), &NODI);
+        let public_cap = m.firma("c_pub", 1, fra(3600), &NODI);
+
+        // Matching room_id succeeds for head, middle, and tail.
+        let (a, _) = m.stage_for_room("n_a", 1, &room_cap, "room-alpha").unwrap();
+        let (b, _) = m.stage_for_room("n_b", 2, &room_cap, "room-alpha").unwrap();
+        let (c, _) = m.stage_for_room("n_c", 3, &room_cap, "room-alpha").unwrap();
+        assert!(a.private_room() && b.private_room() && c.private_room());
+
+        // Mismatch and absent room_id are rejected on all stages.
+        for (id, idx) in [("n_a", 1), ("n_b", 2), ("n_c", 3)] {
+            assert!(m.stage_for_room(id, idx, &room_cap, "room-beta").err().unwrap().contains("assigned room"));
+            assert!(m.stage_for_room(id, idx, &room_cap, "").err().unwrap().contains("assigned room"));
+            assert!(m.stage_for_room(id, idx, &public_cap, "room-alpha").err().unwrap().contains("assigned room"));
+        }
+
+        // Room capabilities require non-empty chain_id and positive assign_epoch.
+        let bad_chain = m.firma_room("", "room-alpha", 1, fra(3600), &NODI);
+        assert!(Capability::verifica(&m.cap_pub, &bad_chain, unix_now()).is_err());
+        let bad_epoch = m.firma_room("c_room", "room-alpha", 0, fra(3600), &NODI);
+        assert!(Capability::verifica(&m.cap_pub, &bad_epoch, unix_now()).is_err());
+    }
+
+    #[test]
+    fn room_capability_renewal_preserves_room_epoch_and_stages() {
+        let m = Mondo::new();
+        let first_exp = fra(2);
+        let cap = m.firma_room("c_room", "room-1", 4, first_exp, &NODI);
+        let (a, file_a) = m.stage_for_room("n_a", 1, &cap, "room-1").unwrap();
+        let (b, file_b) = m.stage_for_room("n_b", 2, &cap, "room-1").unwrap();
+        let (addr_b, rx_b) = listen(&b);
+        let (_l, mut w) = connect_with(Some(&a), &addr_b, Stream::Prefill, ATTESA, 1).unwrap();
+
+        // Extending expiry with identical chain, room, epoch, and stages keeps the link open.
+        let renewed = m.firma_room("c_room", "room-1", 4, fra(3600), &NODI);
+        std::fs::write(&file_a, &renewed).unwrap();
+        std::fs::write(&file_b, &renewed).unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(!a.scaduta() && !b.scaduta());
+        write_sync(&mut w, &conf(7, "room renewed".into())).unwrap();
+        let (_, _, msg) = rx_b.recv_timeout(Duration::from_secs(5)).expect("connection closed despite valid room renewal");
+        assert!(matches!(msg.body, Some(Body::Confirmation(c)) if c.conversation_id == 7));
+
+        // Reject room renewals that change room_id, epoch, or stages, or shorten expiry.
+        let before = b.capability();
+        for bad in [
+            m.firma_room("c_room", "room-2", 4, fra(7200), &NODI),
+            m.firma_room("c_room", "room-1", 5, fra(7200), &NODI),
+            m.firma_room("c_room", "room-1", 4, fra(7200), &["n_c", "n_b", "n_a"]),
+            m.firma_room("c_room", "room-1", 4, before.expires_unix - 10, &NODI),
+        ] {
+            std::fs::write(&file_b, &bad).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            let after = b.capability();
+            assert_eq!((after.room_id, after.epoch, after.expires_unix), (before.room_id.clone(), before.epoch, before.expires_unix));
+        }
     }
 }

@@ -21,8 +21,9 @@ use crate::{
 pub(crate) const DEFAULT_GRACE: Duration = Duration::from_secs(15);
 const MAX_CACHED_CUSTOM_STAGES: usize = 64;
 
+/// A file stored whole next to the stage weights: the PLE table or the draft block.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub(crate) struct PleSidecar {
+pub(crate) struct FileSidecar {
     pub local_name: String,
     pub size: u64,
     pub sha256: String,
@@ -42,15 +43,25 @@ pub(crate) struct StageSidecar {
     pub layer_end: u32,
     pub is_head: bool,
     pub is_tail: bool,
+    /// The stage file holds the draft block fused into the trunk weights.
+    pub include_mtp: bool,
     pub file_stamp: FileStamp,
-    pub ple_file: Option<PleSidecar>,
+    pub ple_file: Option<FileSidecar>,
+    /// Kept while the tail runs without a draft, so the next draft can reuse the file.
+    pub mtp_file: Option<FileSidecar>,
     #[serde(default)]
     pub split_count: Option<usize>,
 }
 
 impl StageSidecar {
     fn filename(&self) -> String {
-        stage_cache_filename(self.layer_start, self.layer_end, self.is_head, self.is_tail)
+        stage_cache_filename(
+            self.layer_start,
+            self.layer_end,
+            self.is_head,
+            self.is_tail,
+            self.include_mtp,
+        )
     }
 
     fn valid(&self) -> bool {
@@ -58,14 +69,19 @@ impl StageSidecar {
             && is_hex(&self.commit_sha, 40)
             && is_hex(&self.header_sha256, 64)
             && self.layer_start < self.layer_end
+            && (self.is_tail || !self.include_mtp)
             && self.report.output_bytes > 0
             && is_hex(&self.report.output_sha256, 64)
-            && self.ple_file.as_ref().is_none_or(|ple| {
-                safe_local_name(&ple.local_name)
-                    && ple.size > 0
-                    && is_hex(&ple.sha256, 64)
-                    && ple.local_name != self.filename()
+            && self.files().all(|file| {
+                safe_local_name(&file.local_name)
+                    && file.size > 0
+                    && is_hex(&file.sha256, 64)
+                    && file.local_name != self.filename()
             })
+    }
+
+    fn files(&self) -> impl Iterator<Item = &FileSidecar> {
+        self.ple_file.iter().chain(&self.mtp_file)
     }
 
     pub(crate) fn matches_source(&self, model_fp: &str, commit: &str, header: &str) -> bool {
@@ -138,6 +154,7 @@ pub(crate) async fn lookup_stage(
     layer_end: i64,
     is_head: bool,
     is_tail: bool,
+    include_mtp: bool,
     progress: &mut DownloadProgress<'_>,
 ) -> gguf_partial::Result<Option<(PathBuf, StageSidecar)>> {
     if !is_hex(model_fp, 64) || !is_hex(commit, 40) || !is_hex(header, 64) {
@@ -150,6 +167,7 @@ pub(crate) async fn lookup_stage(
             || sidecar.layer_start != layer_start
             || sidecar.is_head != is_head
             || sidecar.is_tail != is_tail
+            || sidecar.include_mtp != include_mtp
             || (layer_end != i64::from(sidecar.layer_end)
                 && !(layer_end == -1 && is_tail && sidecar.layer_end == sidecar.report.n_layer))
         {
@@ -390,6 +408,7 @@ fn cached_stages_from_sidecars(
                 has_ple,
                 commit_sha: stage.commit_sha.clone(),
                 header_sha256: stage.header_sha256.clone(),
+                include_mtp: stage.include_mtp,
             }
         })
         .collect()
@@ -411,12 +430,9 @@ fn directory_inventory(
             }
             bytes = bytes.saturating_add(meta.len());
             if name.to_ascii_lowercase().ends_with(".gguf")
-                || stages.iter().any(|(_, stage)| {
-                    stage
-                        .ple_file
-                        .as_ref()
-                        .is_some_and(|ple| ple.local_name == name)
-                })
+                || stages
+                    .iter()
+                    .any(|(_, stage)| stage.files().any(|file| file.local_name == name))
             {
                 completed.push(name.to_owned());
             }
@@ -919,6 +935,7 @@ impl CustomCache {
                 left.layer_end,
                 left.is_head,
                 left.is_tail,
+                left.include_mtp,
                 &left.commit_sha,
                 &left.header_sha256,
                 left.has_ple,
@@ -929,6 +946,7 @@ impl CustomCache {
                     right.layer_end,
                     right.is_head,
                     right.is_tail,
+                    right.include_mtp,
                     &right.commit_sha,
                     &right.header_sha256,
                     right.has_ple,
@@ -1258,7 +1276,9 @@ mod tests {
         }
 
         fn stage(&self, end: u32) -> (PathBuf, StageSidecar) {
-            let path = self.dir.join(stage_cache_filename(0, end, true, false));
+            let path = self
+                .dir
+                .join(stage_cache_filename(0, end, true, false, false));
             fs::write(&path, "completed weights").unwrap();
             let stamp = FileStamp::read(&fs::metadata(&path).unwrap()).unwrap();
             let stage = StageSidecar {
@@ -1282,9 +1302,11 @@ mod tests {
                 layer_end: end,
                 is_head: true,
                 is_tail: false,
+                include_mtp: false,
                 file_stamp: stamp,
                 split_count: None,
                 ple_file: None,
+                mtp_file: None,
             };
             stage.save(&path).unwrap();
             (path, stage)
@@ -1583,7 +1605,7 @@ mod tests {
         fs::write(&ple_path, "ple-bytes").unwrap();
         let ple_stamp = FileStamp::read(&fs::metadata(&ple_path).unwrap()).unwrap();
         let (head_path, mut head) = disk.stage(18);
-        head.ple_file = Some(PleSidecar {
+        head.ple_file = Some(FileSidecar {
             local_name: "ple.gguf".into(),
             size: 9,
             sha256: "e".repeat(64),
@@ -1591,7 +1613,9 @@ mod tests {
         });
         head.save(&head_path).unwrap();
 
-        let tail_path = disk.dir.join(stage_cache_filename(18, 20, false, true));
+        let tail_path = disk
+            .dir
+            .join(stage_cache_filename(18, 20, false, true, false));
         fs::write(&tail_path, "tail weights").unwrap();
         let mut tail = head.clone();
         tail.layer_start = 18;
@@ -1617,6 +1641,7 @@ mod tests {
                     has_ple: true,
                     commit_sha: "a".repeat(40),
                     header_sha256: "b".repeat(64),
+                    include_mtp: false,
                 },
                 CachedCustomStage {
                     weights_sha256: expected_sha.clone(),
@@ -1627,6 +1652,7 @@ mod tests {
                     has_ple: false,
                     commit_sha: "a".repeat(40),
                     header_sha256: "b".repeat(64),
+                    include_mtp: false,
                 },
             ]
         );
@@ -1662,7 +1688,7 @@ mod tests {
             let end = start + 1;
             let path = cap_disk
                 .dir
-                .join(stage_cache_filename(start, end, false, false));
+                .join(stage_cache_filename(start, end, false, false, false));
             fs::write(&path, "weights").unwrap();
             let mut stage = head.clone();
             stage.model_fp = cap_disk.fp.clone();
@@ -1683,5 +1709,55 @@ mod tests {
             list.last().unwrap().layer_start,
             (MAX_CACHED_CUSTOM_STAGES - 1) as u32
         );
+    }
+
+    #[tokio::test]
+    async fn cached_stages_inventory_reports_plain_and_fused_tail_distinctly() {
+        let disk = TestCache::new();
+        let (head_path, base) = disk.stage(18);
+        fs::remove_file(&head_path).unwrap();
+        fs::remove_file(head_path.with_extension("json")).unwrap();
+        let write_tail = |include_mtp: bool, content: &str| {
+            let path = disk
+                .dir
+                .join(stage_cache_filename(18, 20, false, true, include_mtp));
+            fs::write(&path, content).unwrap();
+            let mut tail = base.clone();
+            tail.layer_start = 18;
+            tail.layer_end = 20;
+            tail.is_head = false;
+            tail.is_tail = true;
+            tail.include_mtp = include_mtp;
+            tail.file_stamp = FileStamp::read(&fs::metadata(&path).unwrap()).unwrap();
+            tail.report.output_bytes = content.len() as u64;
+            tail.save(&path).unwrap();
+            path
+        };
+
+        let plain_path = write_tail(false, "plain tail weights");
+        let fused_path = write_tail(true, "fused tail weights with draft block");
+        let cache = disk.open().await;
+        let expected_sha = hex::decode(&disk.fp).unwrap();
+        let expected = |include_mtp| CachedCustomStage {
+            weights_sha256: expected_sha.clone(),
+            layer_start: 18,
+            layer_end: 20,
+            is_head: false,
+            is_tail: true,
+            has_ple: false,
+            commit_sha: "a".repeat(40),
+            header_sha256: "b".repeat(64),
+            include_mtp,
+        };
+        assert_eq!(
+            cache.cached_stages_for_inventory(),
+            vec![expected(false), expected(true)]
+        );
+        assert!(plain_path.is_file() && fused_path.is_file());
+
+        // Removing the fused tail leaves only the plain tail in the inventory.
+        fs::remove_file(&fused_path).unwrap();
+        let reopened = disk.open().await;
+        assert_eq!(reopened.cached_stages_for_inventory(), vec![expected(false)]);
     }
 }

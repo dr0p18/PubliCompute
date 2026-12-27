@@ -94,12 +94,14 @@ Head and middle stage:
                                 or int8-stream (scale per residual stream).
 
 Speculative decoding:
-  --draft-max-tokens N          MTP or standalone ngram depth (default 0, disables drafting).
+  --draft-max-tokens N          MTP or standalone lookup depth (default 0, disables drafting).
+                                Standalone lookup proposes at most 8 tokens per step.
                                 Use the same maximum at every stage. Recurrent state uses
                                 additional snapshots so the tail can reject a draft without
                                 changing the sampled sequence.
-  --draft-source F              Head: ngram (default, prompt lookup) or mtp (drafts from the tail).
-  --lookup-min-match N          Head with mtp: minimum exact match for prompt lookup (default 8, 0 disables).
+  --draft-source F              Head: ngram (default, exact prompt lookup) or mtp (drafts from the tail).
+  --lookup-min-match N          Head: minimum exact match for prompt lookup, standalone or with mtp
+                                (default 8, 0 disables; shorter matches are never used).
   --test-draft-oracle FILE      Test only: take draft tokens from a reference transcript.
   --test-draft-corrupt-every N   Test only: change every Nth reference draft token.
   --draft-max-rows N            Head: stop adding draft rows once a batch reaches N rows (default 64).
@@ -170,7 +172,7 @@ fn parse(v: &[String]) -> Result<Args, String> {
                     | "state-format" | "draft-max-tokens" | "draft-source" | "lookup-min-match" | "test-draft-oracle"
                     | "test-draft-corrupt-every" | "draft-max-rows" | "test-mtp-depth" | "log-mtp"
                     | "hello-timeout-s" | "write-timeout-s" | "read-timeout-s" | "queue-max-mib" | "ingress-max-mib"
-                    | "tls-cert" | "tls-key" | "tls-ca" | "capability" | "capability-pub" | "clock-offset-s"
+                    | "tls-cert" | "tls-key" | "tls-ca" | "capability" | "capability-pub" | "clock-offset-s" | "room-id"
                     | "input-format" | "index" | "listen" | "head-token" | "reconnect-grace-s"
                     | "reserve-timeout-s" | "idle-timeout-s" | "park-ttl-s" | "park-grace-s" | "dump-activations-dir" | "dump-activations-max-mib" | "test-conv-error" | "test-pilot"
                     | "tolerance" | "conversations" | "g-max" | "stages" | "shares" | "latency-ms" | "min-per-conv"
@@ -347,7 +349,7 @@ mod execution {
     /// signed chain assignment. Without it, open plaintext links.
     fn sicurezza_rete(a: &Args, index: u32) -> Result<(), String> {
         use publicompute_stage::tls::{TlsOptions, StageSecurity};
-        let altre = ["tls-key", "tls-ca", "capability", "capability-pub", "clock-offset-s"];
+        let altre = ["tls-key", "tls-ca", "capability", "capability-pub", "clock-offset-s", "room-id"];
         if a.text("tls-cert").is_none() {
             if let Some(k) = altre.iter().find(|k| a.text(k).is_some()) {
                 return Err(format!("--{k} requires --tls-cert"));
@@ -359,7 +361,12 @@ mod execution {
             return Err("TLS requires --index (stage position starting at 1)".into());
         }
         let p = |k: &str| a.richiesto(k).map(std::path::PathBuf::from);
-        let s = StageSecurity::new(&TlsOptions { cert: p("tls-cert")?, key: p("tls-key")?, ca: p("tls-ca")?, capability: p("capability")?, capability_pub: p("capability-pub")?, index, clock_offset_s: a.num("clock-offset-s", 0)? })?;
+        let room_id = match a.text("room-id") {
+            Some("") => return Err("--room-id cannot be empty".into()),
+            Some(id) => id,
+            None => "",
+        };
+        let s = StageSecurity::new_for_room(&TlsOptions { cert: p("tls-cert")?, key: p("tls-key")?, ca: p("tls-ca")?, capability: p("capability")?, capability_pub: p("capability-pub")?, index, clock_offset_s: a.num("clock-offset-s", 0)? }, room_id)?;
         let c = s.capability();
         eprintln!(
             "[network] mutual TLS 1.3 enabled: node {} at position {index} of {} in chain {} (epoch {}); capability expires in {} s",
@@ -375,6 +382,9 @@ mod execution {
 
     pub fn head(a: &Args, reference: bool, forzato: bool) -> Result<(), String> {
         scadenze_rete(a)?;
+        if a.text("room-id").is_some() && (reference || a.text("service-pipe").is_none()) {
+            return Err("a room head requires TLS and inherited service pipes".into());
+        }
         if !reference {
             sicurezza_rete(a, 1)?;
         }
@@ -612,5 +622,12 @@ mod tests {
         assert!(args(&["--dump-activations-dir", "--slots", "3"]).is_err());
         assert!(args(&["--dump-activations-max-mib", "abc"]).is_err());
         assert!(args(&["--dump-activations-max-mib", "-1"]).is_err());
+    }
+
+    #[test]
+    fn parse_accepts_room_id_option() {
+        let a = args(&["--room-id", "room-1"]).unwrap();
+        assert_eq!(a.text("room-id"), Some("room-1"));
+        assert!(args(&["--room-id"]).is_err());
     }
 }

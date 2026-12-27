@@ -34,6 +34,7 @@ message WorkOffer {
     BatchTask batch = 10;
     ChatTask chat = 11;
     VerifyTask verify = 12;
+    RoomTurn room_turn = 13;
   }
 }
 
@@ -70,6 +71,9 @@ enum LeaseRejectReason {
 message LeaseRelease {
   string lease_id = 1;
   LeaseReleaseReason reason = 2;
+  // Only for a canceled room turn: the work stream may already be gone, and
+  // the coordinator still needs the slot state.
+  publicompute.common.v1.SlotReport slot_report = 3;
 }
 
 enum LeaseReleaseReason {
@@ -78,6 +82,8 @@ enum LeaseReleaseReason {
   LEASE_RELEASE_REASON_THERMAL = 2;
   LEASE_RELEASE_REASON_ENGINE_FAILURE = 3;
   LEASE_RELEASE_REASON_SHUTDOWN = 4;
+  // Confirms that a canceled room turn has stopped. Not a fault of the node.
+  LEASE_RELEASE_REASON_CANCELLED = 5;
 }
 
 // Reporting an active lease renews it. The coordinator also checks the
@@ -153,6 +159,18 @@ message ChatTask {
   bytes member_key = 5;
 }
 
+// One end-to-end encrypted turn of a private room. The offer carries no
+// request: the encrypted input follows on the work stream, so the coordinator
+// never holds the text.
+message RoomTurn {
+  // Exact signed bytes. Re-serializing them would break the signature.
+  bytes grant = 1;
+  bytes signature = 2;
+  // Same scheduler tags as ChatTask, kept outside the grant that clients see.
+  bytes affinity_owner = 3;
+  bytes member_key = 4;
+}
+
 message InferenceRequest {
   string request_id = 1;
   // Apply the chat template stored with the referenced weights.
@@ -210,6 +228,11 @@ message WorkStreamNodeMessage {
     // Marks the end of request delivery for this lease.
     LeaseComplete lease_complete = 5;
     publicompute.common.v1.SlotTaken slot_taken = 6;
+    // The next three are valid only on a room lease, which never carries
+    // token deltas or plaintext results.
+    RoomReady room_ready = 7;
+    RoomRecord room_record = 8;
+    RoomEnd room_end = 9;
   }
 }
 
@@ -218,11 +241,41 @@ message WorkStreamCoordinatorMessage {
     ResultAck result_ack = 1;
     // Stop generation for this request without canceling other work on the lease.
     CancelRequest cancel_request = 2;
+    // Valid only on a room lease.
+    RoomInput room_input = 3;
   }
 }
 
 message WorkStreamOpen {
   string lease_id = 1;
+}
+
+// The head's one-time key and its identity signature over the handshake.
+message RoomReady {
+  bytes head_key = 1;
+  bytes head_signature = 2;
+}
+
+// A fragment of the encrypted request. Offsets are contiguous and total stays
+// the same, so the head can bound its buffer before reading the data.
+message RoomInput {
+  uint32 offset = 1;
+  uint32 total = 2;
+  bytes data = 3;
+}
+
+// One encrypted response record, opaque to the coordinator.
+message RoomRecord {
+  bytes record = 1;
+}
+
+// The last record travels with everything the coordinator may learn about the
+// turn, so both are accepted or discarded together.
+message RoomEnd {
+  bytes record = 1;
+  bool success = 2;
+  publicompute.common.v1.SlotReport slot_report = 3;
+  Usage usage = 4;
 }
 
 // A streamed fragment. RequestResult still carries the complete response and commitment.

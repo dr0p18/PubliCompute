@@ -141,7 +141,7 @@ pub struct HeadOptions {
     /// Choose prompt lookup or tail proposals. Tail drafting requires the
     /// capability in the token handshake and the prompt token IDs in Blocco.
     pub draft_source: DraftSource,
-    /// Minimum exact match for prompt lookup alongside MTP. Zero disables it.
+    /// Minimum exact match for prompt lookup, standalone or alongside MTP. Zero disables it.
     pub lookup_min_match: usize,
     /// TEST ONLY (`--test-mtp-depth N`): ask for N MTP drafts each step regardless of the head's row cap or adaptive
     /// K. With `--draft-max-rows 1`, the tail builds the full chain and the head sends no draft rows.
@@ -292,6 +292,8 @@ struct Conv {
     utf8: Utf8Fragments,
     /// Sampling cutoffs are set by the service request.
     tagli: Tagli,
+    /// Mask end-of-generation tokens during local or tail sampling and drafting.
+    ignore_eos: bool,
     /// Stop strings and text buffered in case it completes one of them.
     filtro: StopFilter,
     /// Draft depth policy, next computed position, and counters.
@@ -388,7 +390,7 @@ impl StopFilter {
 }
 
 /// Token and log probability for conversation step `step`, sampled or forced (forced reference).
-fn scegli(convs: &[Conv], o: &HeadOptions, conv_id: u64, l: &[f32], step: u32, ctl: &mut Vec<(u64, u32, PosSeme)>) -> Result<(usize, f32), String> {
+fn scegli(convs: &[Conv], o: &HeadOptions, eog_ids: &[usize], conv_id: u64, l: &[f32], step: u32, ctl: &mut Vec<(u64, u32, PosSeme)>) -> Result<(usize, f32), String> {
     let cv = convs.iter().find(|c| c.conv_id == conv_id);
     let forzato = cv.and_then(|c| c.forzati.as_ref()).and_then(|f| f.get(step as usize));
     match forzato {
@@ -400,16 +402,19 @@ fn scegli(convs: &[Conv], o: &HeadOptions, conv_id: u64, l: &[f32], step: u32, c
             }
             Ok((t as usize, logprob(l, t as usize)))
         }
-        None => campiona_tagli(l, o.temperature, seme_conversazione(o.seed, conv_id), step, cv.map_or(Tagli::default(), |c| c.tagli)).map_err(|e| format!("conversation {conv_id}, step {step}: {e}")),
+        None => {
+            let masked = crate::sampling::apply_eog_mask(l, cv.is_some_and(|c| c.ignore_eos), eog_ids);
+            campiona_tagli(&masked, o.temperature, seme_conversazione(o.seed, conv_id), step, cv.map_or(Tagli::default(), |c| c.tagli)).map_err(|e| format!("conversation {conv_id}, step {step}: {e}"))
+        }
     }
 }
 
 /// Like `scegli` for several rows in one step. Sample in parallel (`campiona_righe`,
 /// bit-identical to sequential), and process forced tokens sequentially.
-fn scegli_righe(convs: &[Conv], o: &HeadOptions, chiavi: &[(u64, u32)], logit: &[&[f32]], ctl: &mut Vec<(u64, u32, PosSeme)>) -> Result<Vec<(usize, f32)>, String> {
+fn scegli_righe(convs: &[Conv], o: &HeadOptions, eog_ids: &[usize], chiavi: &[(u64, u32)], logit: &[&[f32]], ctl: &mut Vec<(u64, u32, PosSeme)>) -> Result<Vec<(usize, f32)>, String> {
     let mut out: Vec<(usize, f32)> = vec![(0, 0.0); chiavi.len()];
     let mut idx = Vec::new();
-    let mut rows: Vec<&[f32]> = Vec::new();
+    let mut masked_rows: Vec<std::borrow::Cow<'_, [f32]>> = Vec::with_capacity(chiavi.len());
     let mut params = Vec::new();
     let mut tagli = Vec::new();
     for (i, &(conv_id, step)) in chiavi.iter().enumerate() {
@@ -424,12 +429,13 @@ fn scegli_righe(convs: &[Conv], o: &HeadOptions, chiavi: &[(u64, u32)], logit: &
             }
             None => {
                 idx.push(i);
-                rows.push(logit[i]);
+                masked_rows.push(crate::sampling::apply_eog_mask(logit[i], cv.is_some_and(|c| c.ignore_eos), eog_ids));
                 params.push((o.temperature, seme_conversazione(o.seed, conv_id), step));
                 tagli.push(cv.map_or(Tagli::default(), |c| c.tagli));
             }
         }
     }
+    let rows: Vec<&[f32]> = masked_rows.iter().map(|r| r.as_ref()).collect();
     let th = crate::sampling::thread_effettivi(o.thread_campiona, rows.len());
     for (i, r) in idx.into_iter().zip(crate::sampling::campiona_righe_tagli(&rows, &params, &tagli, th)) {
         out[i] = r.map_err(|e| format!("conversation {}, step {}: {e}", chiavi[i].0, chiavi[i].1))?;
@@ -708,6 +714,7 @@ fn service_idle(
 
 struct Head<'a> {
     m: &'a mut Engine,
+    eog_ids: Vec<usize>,
     o: &'a HeadOptions,
     network: Option<&'a HeadLinks>,
     convs: Vec<Conv>,
@@ -799,7 +806,8 @@ impl<'a> Head<'a> {
             }
             _ => None,
         };
-        let head = Head { m, o, network, convs, valle, pronti: Vec::new(), t0: Instant::now(), esp: Vec::new(), top: Vec::new(), ctl_seme: Vec::new(), episodio: 0, tempi_stadi: Default::default(), rotta: false, registrati: 0, round: Vec::new(), in_volo: VecDeque::new(), membri_volo: Vec::new(), gen_avviata: false, amm, passi: 0, corrente: None, riprovare: VecDeque::new(), attesa_primo: VecDeque::new(), giro_amm: 0, prefill_fermo: None, ultimo_cons: None, lavoro_amm: false, int_con: Vec::new(), int_senza: Vec::new(), mis: Default::default(), prot: Protezioni::default(), serv: None, serv_vive: Vec::new(), serv_stato: None, prossimo_conv, posti_tot: slots, bozza_tot: ContatoriBozza::default(), park_enabled, parked: HashMap::new(), slot_generation: 0, chain_epoch, activation_dump };
+        let eog_ids = m.eog_ids();
+        let head = Head { m, eog_ids, o, network, convs, valle, pronti: Vec::new(), t0: Instant::now(), esp: Vec::new(), top: Vec::new(), ctl_seme: Vec::new(), episodio: 0, tempi_stadi: Default::default(), rotta: false, registrati: 0, round: Vec::new(), in_volo: VecDeque::new(), membri_volo: Vec::new(), gen_avviata: false, amm, passi: 0, corrente: None, riprovare: VecDeque::new(), attesa_primo: VecDeque::new(), giro_amm: 0, prefill_fermo: None, ultimo_cons: None, lavoro_amm: false, int_con: Vec::new(), int_senza: Vec::new(), mis: Default::default(), prot: Protezioni::default(), serv: None, serv_vive: Vec::new(), serv_stato: None, prossimo_conv, posti_tot: slots, bozza_tot: ContatoriBozza::default(), park_enabled, parked: HashMap::new(), slot_generation: 0, chain_epoch, activation_dump };
         head.announce_epoch()?;
         Ok(head)
     }
@@ -909,7 +917,7 @@ impl Head<'_> {
         cv.generation = self.slot_generation;
         let key = cv.slot_key();
         // The coordinator can account for grace as soon as the physical slot is taken.
-        if self.park_enabled && cv.ext_id != 0 {
+        if (self.park_enabled || network::private_room()) && cv.ext_id != 0 {
             if let Some(service) = &self.serv {
                 service.manda(pbs::FromHead { body: Some(pbs::from_head::Body::Admission(pbs::Admission {
                     id: cv.ext_id,
@@ -956,7 +964,7 @@ impl Head<'_> {
             slot: key.seq,
             context_limit: self.o.ctx_per_slot,
             start_position: pos,
-            sampling: Some(pb::Sampling { temperature: cv.seme_ctl.0, root_seed: cv.seme_ctl.1, top_p: cv.tagli.top_p, top_k: cv.tagli.top_k }),
+            sampling: Some(pb::Sampling { temperature: cv.seme_ctl.0, root_seed: cv.seme_ctl.1, top_p: cv.tagli.top_p, top_k: cv.tagli.top_k, ignore_eos: cv.ignore_eos }),
             state_format: self.o.state_format as i32,
             reuse_slot: prev.is_some(),
             expected_prev_conv_id: prev.map_or(0, |p| p.conversation),
@@ -1042,7 +1050,7 @@ impl Head<'_> {
             (Downstream::Locale, None) => {
                 if last {
                     let l = self.m.logits(n - 1)?;
-                    let (t, lp) = scegli(&self.convs, self.o, conv_id, l, passo_primo, &mut self.ctl_seme)?;
+                    let (t, lp) = scegli(&self.convs, self.o, &self.eog_ids, conv_id, l, passo_primo, &mut self.ctl_seme)?;
                     if self.o.top.is_some() && self.serv.is_none() {
                         self.top.push(crate::sampling::RecTop { c: conv_id, s: passo_primo, t: crate::sampling::top_k(l, crate::stage::TOP_K) });
                     }
@@ -1081,7 +1089,7 @@ impl Head<'_> {
         let mut extra = tetto.saturating_sub(membri.len());
         let mtp = bozza_accesa && self.o.draft_source == DraftSource::Mtp;
         let uniform = mtp && membri.iter().all(|&c| self.convs[c].bz.oracolo.is_none());
-        let lookup_cap = draft::HYBRID_LOOKUP_MAX_DRAFT.min(draft::effective_rewind_cap(self.o.max_draft_tokens) as usize);
+        let lookup_cap = draft::lookup_cap(self.o.draft_source, self.o.max_draft_tokens);
         // Rewind rejected positions and find how many candidate tokens each
         // conversation can propose within its length and context limits.
         let mut requested_depth = 0;
@@ -1100,10 +1108,11 @@ impl Head<'_> {
             let remaining = (cv.max_tokens.unwrap_or(self.o.max_tokens) as usize).saturating_sub(cv.token.len());
             let free_context = (self.o.ctx_per_slot as usize).saturating_sub(pos as usize + 1);
             let room = remaining.saturating_sub(1).min(free_context);
-            if mtp && self.o.lookup_min_match > 0 && cv.bz.oracolo.is_none() {
-                let k = cv.bz.lookup_state.k_da_proporre().min(lookup_cap).min(room).min(extra);
-                let tokens = draft::hybrid_prompt_lookup(&cv.prompt, &cv.token, k, self.o.lookup_min_match);
-                if !tokens.is_empty() {
+            if bozza_accesa && cv.bz.oracolo.is_none() {
+                let tokens = draft::exact_lookup(&mut cv.bz.lookup_state, &cv.prompt, &cv.token, self.o.lookup_min_match, lookup_cap.min(room).min(extra));
+                // Standalone drafting has no other source, so an empty lookup
+                // means no proposal. With MTP it falls back to the tail.
+                if !mtp || !tokens.is_empty() {
                     // Spend rows on the exact match first. The remaining MTP
                     // conversations share the budget at a uniform depth.
                     extra -= tokens.len();
@@ -1117,12 +1126,9 @@ impl Head<'_> {
                 Vec::new()
             } else if let Some(or) = &cv.bz.oracolo {
                 draft::draft_oracle(or, cv.token.len(), k, self.o.draft_oracle_corrupt_every)
-            } else if mtp {
-                // Use the tail proposal paired with the last committed token.
-                draft::bozza_mtp(cv.bz.mtp.as_ref().map(|(n, d)| (*n, d.as_slice())), cv.token.len(), k, self.m.n_vocab)
             } else {
-                let storia: Vec<i32> = cv.prompt.iter().chain(cv.token.iter()).copied().collect();
-                draft::prompt_lookup(&storia, k, draft::N_MAX)
+                // Only MTP gets here. Use the tail proposal paired with the last committed token.
+                draft::bozza_mtp(cv.bz.mtp.as_ref().map(|(n, d)| (*n, d.as_slice())), cv.token.len(), k, self.m.n_vocab)
             };
             other_lengths.push(tokens.len());
             candidates.push((tokens, false));
@@ -1220,7 +1226,7 @@ impl Head<'_> {
                     logit.push(self.m.logits(i)?);
                 }
                 let chiavi: Vec<(u64, u32)> = rp.iter().map(|r| (r.conversation_id, r.conversation_step)).collect();
-                let scelte = scegli_righe(&self.convs, self.o, &chiavi, &logit, &mut self.ctl_seme)?;
+                let scelte = scegli_righe(&self.convs, self.o, &self.eog_ids, &chiavi, &logit, &mut self.ctl_seme)?;
                 if self.o.top.is_some() && self.serv.is_none() {
                     for (r, l) in rp.iter().zip(&logit) {
                         self.top.push(crate::sampling::RecTop { c: r.conversation_id, s: r.conversation_step, t: crate::sampling::top_k(l, crate::stage::TOP_K) });
@@ -1462,7 +1468,7 @@ impl Head<'_> {
         if self.registrati % 16 == 0 {
             eprintln!("[head] progress: {} tokens recorded (episode {})", self.registrati, self.episodio);
         }
-        let eog = self.m.e_eog(r.token);
+        let eog = !self.convs[c].ignore_eos && self.m.e_eog(r.token);
         let mut pezzo = Vec::new();
         if !eog {
             pezzo = self.m.pezzo(r.token);
@@ -2588,6 +2594,7 @@ impl Head<'_> {
             max_tokens: Some(max_tokens),
             utf8: Utf8Fragments::default(),
             tagli: Tagli { top_p: camp.top_p, top_k: camp.top_k },
+            ignore_eos: camp.ignore_eos,
             filtro: StopFilter::new(&r.stop),
             bz: BozzaConv::new(self.o.max_draft_tokens as usize),
         });
@@ -2667,8 +2674,8 @@ impl Head<'_> {
                 t.push_str(&cv.utf8.clear());
                 t
             },
-            prompt_token: cv.prompt.clone(),
-            slot_report: (self.park_enabled && cv.generation != 0).then_some(publicompute_proto::common::SlotReport {
+            prompt_token: if network::private_room() { Vec::new() } else { cv.prompt.clone() },
+            slot_report: ((self.park_enabled || network::private_room()) && cv.generation != 0).then_some(publicompute_proto::common::SlotReport {
                 slot: cv.slot, generation: cv.generation,
                 parked: self.parked.get(&cv.slot).is_some_and(|p| p.key == cv.slot_key()),
             }),
@@ -2941,6 +2948,7 @@ pub fn run(mut engine: Engine, mut options: HeadOptions, network: Option<&HeadLi
             max_tokens: None,
             utf8: Utf8Fragments::default(),
             tagli,
+            ignore_eos: false,
             filtro: StopFilter::default(),
             bz: BozzaConv::new(if network.is_some() { o.max_draft_tokens as usize } else { 0 }),
         });
@@ -2994,9 +3002,9 @@ pub fn run(mut engine: Engine, mut options: HeadOptions, network: Option<&HeadLi
             let mut m = t.bozza_tot.json();
             m["k_max"] = serde_json::json!(o.max_draft_tokens);
             m["max_rows"] = serde_json::json!(o.max_draft_rows);
+            m["lookup_min_match"] = serde_json::json!(o.lookup_min_match);
             if o.draft_source == DraftSource::Mtp {
                 m["source"] = serde_json::json!(o.draft_source.name());
-                m["lookup_min_match"] = serde_json::json!(o.lookup_min_match);
             }
             bozza_riepilogo = Some(m);
         }
@@ -3228,6 +3236,7 @@ mod test {
             max_tokens: None,
             utf8: Utf8Fragments::default(),
             tagli: Tagli::default(),
+            ignore_eos: false,
             filtro: StopFilter::default(),
             bz: BozzaConv::new(0),
         }

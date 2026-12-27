@@ -22,6 +22,7 @@ const MODEL: &str = "custom-12";
 const QWEN: &str = "qwen4-35b-a3b";
 const MODEL_URL: &str = "https://huggingface.co/org/repo/resolve/main/model.gguf";
 const SHARD_URL: &str = "https://huggingface.co/org/repo/resolve/main/head.gguf";
+const MTP_URL: &str = "https://huggingface.co/org/repo/resolve/main/mtp.gguf";
 const FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEPT_FP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const ACTIVE_FP: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -90,6 +91,8 @@ fn model(id: &str) -> Value {
 fn room(id: &str, role: &str) -> Value {
     json!({
         "id": ROOM, "role": role, "model": model(id), "ctx_per_slot": 65536,
+        "locality": "IT", "max_rtt_ms": 60, "min_vram_gib": 0, "recommended_min_vram_gib": 9,
+        "estimate": {"tok_s_one_user": 12.3, "tok_s_full": 7.5},
         "members": [
             {"owner_id":"alice-001", "role":"creator", "you":role == "creator"},
             {"owner_id":"bob-002", "role":"member", "you":role == "member"},
@@ -170,6 +173,7 @@ fn cli(
                 assert_eq!(line.trim_end(), format!("{method} {} HTTP/1.1", step.path));
                 let mut length = 0;
                 let mut cookie = None;
+                let mut mode = None;
                 loop {
                     line.clear();
                     assert_ne!(reader.read_line(&mut line).unwrap(), 0);
@@ -181,9 +185,12 @@ fn cli(
                         length = value.trim().parse().unwrap();
                     } else if key.eq_ignore_ascii_case("cookie") {
                         cookie = Some(value.trim().to_owned());
+                    } else if key.eq_ignore_ascii_case("x-chat-mode") {
+                        mode = Some(value.trim().to_owned());
                     }
                 }
                 assert_eq!(cookie.as_deref(), Some(format!("pc_session={TOKEN}").as_str()));
+                assert_eq!(mode.as_deref(), (step.path == CHAT_PATH).then_some("OPEN"));
                 let mut sent = vec![0; length];
                 reader.read_exact(&mut sent).unwrap();
                 if step.body.is_null() {
@@ -310,7 +317,7 @@ fn room_status_uses_membership_and_displays_only_the_matching_chain() {
             get(
                 "/v1/models",
                 json!({"data":[
-                    {"id":MODEL, "room_id":ROOM, "availability":{"open":"READY"}},
+                    {"id":MODEL, "room_id":ROOM, "availability":{"ROOM_E2E_V1":"READY"}},
                 ]}),
             ),
         ],
@@ -436,7 +443,121 @@ fn create_sends_only_supported_fields_and_checks_qwen_weights() {
     );
     assert!(output(result, false)
         .1
-        .contains("Omit --ctx and --head-shard"));
+        .contains("Omit --ctx, --head-shard and --mtp-url"));
+}
+
+#[test]
+fn create_registers_an_optional_mtp_sidecar() {
+    let mut created = room(MODEL, "creator");
+    created["code"] = json!(CODE);
+    let note = "MTP sidecar: source registered. Custom rooms do not currently activate it.";
+
+    for (flags, body) in [
+        (vec![], json!({"url":MODEL_URL})),
+        (
+            vec!["--mtp-url", MTP_URL],
+            json!({"url":MODEL_URL, "mtp_shard_url":MTP_URL}),
+        ),
+        (
+            vec!["--mtp-url", MTP_URL, "--head-shard", SHARD_URL],
+            json!({"url":MODEL_URL, "head_shard_url":SHARD_URL, "mtp_shard_url":MTP_URL}),
+        ),
+        (
+            vec!["--head-shard", SHARD_URL, "--yes", "--mtp-url", MTP_URL],
+            json!({"url":MODEL_URL, "head_shard_url":SHARD_URL, "mtp_shard_url":MTP_URL}),
+        ),
+    ] {
+        let registered = flags.contains(&"--mtp-url");
+        let mut args = vec!["custom", "create", MODEL_URL];
+        args.extend(flags);
+        let (result, _) = cli(
+            &args,
+            "",
+            true,
+            vec![outside(), post("/v1/custom/rooms", body, 201, created.clone())],
+            vec![],
+        );
+        let (stdout, _) = output(result, true);
+        assert!(stdout.contains(CODE));
+        assert_eq!(stdout.lines().any(|line| line == note), registered, "{stdout}");
+    }
+
+    // Every refusal happens before any request to the API or the agent.
+    for (args, message) in [
+        (vec!["--mtp-url"], "put qwen4 or the model URL right after create"),
+        (vec!["qwen4", "--mtp-url", MTP_URL], "Omit --ctx, --head-shard and --mtp-url"),
+        (vec![QWEN, "--mtp-url", MTP_URL], "Omit --ctx, --head-shard and --mtp-url"),
+    ] {
+        let mut full = vec!["custom", "create"];
+        full.extend(args);
+        let (result, order) = cli(&full, "", true, vec![], vec![]);
+        let (_, stderr) = output(result, false);
+        assert!(stderr.contains(message), "{full:?}: {stderr}");
+        assert!(order.is_empty());
+    }
+
+    for (remote, want) in [
+        ("", "! The server rejected the MTP sidecar. Check --mtp-url.\n"),
+        (
+            "The MTP sidecar does not match this model. It must be a single Qwen4 MTP GGUF file, and the model must not already include MTP.",
+            "! The MTP sidecar does not match this model. It must be a single Qwen4 MTP GGUF file, and the model must not already include MTP. Check --mtp-url.\n",
+        ),
+    ] {
+        let (result, _) = cli(
+            &["custom", "create", MODEL_URL, "--mtp-url", MTP_URL],
+            "",
+            true,
+            vec![
+                outside(),
+                post(
+                    "/v1/custom/rooms",
+                    json!({"url":MODEL_URL, "mtp_shard_url":MTP_URL}),
+                    422,
+                    error("invalid_mtp_sidecar", remote),
+                ),
+            ],
+            vec![],
+        );
+        assert_eq!(output(result, false).1, want);
+    }
+
+    let (result, _) = cli(&["custom", "--help"], "", false, vec![], vec![]);
+    let (stdout, _) = output(result, true);
+    assert!(stdout.contains("[--mtp-url URL]"));
+    assert!(stdout.contains("Custom rooms do not currently activate it."));
+}
+
+#[test]
+fn create_refuses_url_flags_without_an_unambiguous_value() {
+    // Every refusal happens before any request to the API or the agent.
+    let refused = |flag: &str, rest: &[&str], problem: &str| {
+        let mut args = vec!["custom", "create", MODEL_URL, flag];
+        args.extend(rest);
+        let (result, order) = cli(&args, "", true, vec![], vec![]);
+        let (_, stderr) = output(result, false);
+        assert!(stderr.contains(&format!("{flag} {problem}")), "{args:?}: {stderr}");
+        assert!(order.is_empty());
+    };
+
+    for flag in ["--head-shard", "--mtp-url"] {
+        for rest in [
+            &[][..],
+            &[""],
+            &["  "],
+            &["--yes"],
+            &["--yes", SHARD_URL],
+            &[" --yes"],
+            &[" --yes", SHARD_URL],
+            &["  -h"],
+            &["--api", "API_URL"],
+            &["\t--api", "API_URL"],
+            &["--head-shard", SHARD_URL],
+            &[" --mtp-url", MTP_URL],
+        ] {
+            refused(flag, rest, "needs a URL");
+        }
+        refused(flag, &[SHARD_URL, flag, SHARD_URL], "must appear once");
+    }
 }
 
 fn preview(id: &str) -> Http {
@@ -447,6 +568,8 @@ fn preview(id: &str) -> Http {
         json!({
             "room_id": ROOM, "model": model(id), "estimated_stage_bytes":[1024, 2048],
             "ctx_per_slot":32768, "member_count":3, "responsibility":"Members are responsible for the license.",
+            "locality": "IT", "max_rtt_ms": 60, "min_vram_gib": 8, "recommended_min_vram_gib": 9,
+            "estimate": {"tok_s_one_user": 12.3, "tok_s_full": 7.5}, "rtt_ms": 42.4, "rtt_ok": true,
         }),
     )
 }
@@ -1155,7 +1278,7 @@ fn preference_preflight_blocks_unknown_model_and_paused_switch_before_leaving() 
 
     // update_required blocks both use and free before confirming or leaving.
     let mut blocked = status(json!({"room_id":ROOM}));
-    blocked["status"]["update_required"] = json!("agent 0.4.0 required");
+    blocked["status"]["update_required"] = json!("agent 0.5.0 required");
     for args in [&["use", "qwen4", "--yes"][..], &["free", "--yes"][..]] {
         let (result, order) = cli(
             args,
@@ -1166,7 +1289,7 @@ fn preference_preflight_blocks_unknown_model_and_paused_switch_before_leaving() 
         );
         assert!(output(result, false)
             .1
-            .contains("Update required: agent 0.4.0 required"));
+            .contains("Update required: agent 0.5.0 required"));
         assert_eq!(order, ["agent status", "GET /v1/custom"]);
     }
 }
@@ -1226,14 +1349,31 @@ fn preference_waits_for_active_custom_download_to_clear_before_setting_preferenc
 }
 
 fn catalog(id: &str) -> Http {
+    get("/v1/models", json!({"data":[{"id":id,"mode":"OPEN"}]}))
+}
+
+fn private_catalog(id: &str) -> Http {
     get(
         "/v1/models",
-        json!({"data":[{"id":id,"room_id":ROOM,"architecture":"qwen4exp"}]}),
+        json!({"data":[{"id":id,"room_id":ROOM,"mode":"ROOM_E2E_V1","quantization":"Q4_K",
+            "weights_sha256":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "availability":{"ROOM_E2E_V1":"READY"},"architecture":"qwen4exp"}]}),
     )
 }
 
-fn chat_body(model: &str, content: &str) -> Value {
-    json!({"model":model, "room_id":ROOM, "stream":true, "messages":[{"role":"user","content":content}]})
+/// Catalog and membership are read at startup and again before every turn.
+fn public_discovery() -> [Http; 2] {
+    [catalog(QWEN), outside()]
+}
+
+fn chat_body(content: &str) -> Value {
+    json!({"model":QWEN, "stream":true, "messages":[{"role":"user","content":content}]})
+}
+
+fn public_turn(content: &str, reply: Reply) -> Vec<Http> {
+    let mut steps: Vec<Http> = public_discovery().into_iter().chain(public_discovery()).collect();
+    steps.push(Http { path: CHAT_PATH, body: chat_body(content), reply });
+    steps
 }
 
 #[test]
@@ -1246,13 +1386,10 @@ fn chat_explains_known_http_errors_in_english_and_keeps_other_messages() {
         (503, "network_busy", remote),
     ] {
         let (result, _) = cli(
-            &["chat", "question"],
+            &["chat", "--model", QWEN, "question"],
             "",
             true,
-            vec![
-                catalog(MODEL),
-                post(CHAT_PATH, chat_body(MODEL, "question"), status, error(code, remote)),
-            ],
+            public_turn("question", Reply::Json(status, error(code, remote))),
             vec![],
         );
         let (stdout, stderr) = output(result, false);
@@ -1263,37 +1400,12 @@ fn chat_explains_known_http_errors_in_english_and_keeps_other_messages() {
 }
 
 #[test]
-fn chat_binds_private_models_and_stops_on_http_or_sse_revocation() {
-    let response = concat!(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"private reasoning\"}}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{\"content\":\"</think>answer\"}}]}\n\n",
-        "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
-        "data: [DONE]\n\n",
-    );
-    let (result, _) = cli(
-        &["chat", "--api", "API_URL", "question"],
-        "",
-        true,
-        vec![
-            catalog(MODEL),
-            Http {
-                path: CHAT_PATH,
-                body: chat_body(MODEL, "question"),
-                reply: Reply::Sse(response.into()),
-            },
-        ],
-        vec![],
-    );
-    assert_eq!(output(result, true).0, "answer");
-
+fn chat_stops_on_http_or_sse_refusals_without_retrying() {
     for (status, code, message) in [
         (503, "room_chain_not_ready", "chain is not ready"),
         (403, "model_blocked", "blocked by policy"),
-        (
-            403,
-            "room_access_revoked",
-            "access to this custom room was revoked",
-        ),
+        (403, "room_access_revoked", "access to this custom room was revoked"),
+        (401, "unauthorized", "not logged in"),
     ] {
         for sse in [true, false] {
             let error = error(code, TOKEN);
@@ -1302,78 +1414,85 @@ fn chat_binds_private_models_and_stops_on_http_or_sse_revocation() {
             } else {
                 Reply::Json(status, error)
             };
-            let (args, stdin) = if code == "room_access_revoked" {
-                (
-                    vec!["chat", "--model", QWEN],
-                    "question\nanother question\n",
-                )
-            } else {
-                (vec!["chat", "--model", QWEN, "question"], "")
-            };
-            let (result, _) = cli(
-                &args,
-                stdin,
+            let (result, order) = cli(
+                &["chat", "--model", QWEN, "question"],
+                "",
                 true,
-                vec![
-                    catalog(QWEN),
-                    Http {
-                        path: CHAT_PATH,
-                        body: chat_body(QWEN, "question"),
-                        reply,
-                    },
-                ],
+                public_turn("question", reply),
                 vec![],
             );
             let (stdout, stderr) = output(result, false);
-            assert!(
-                stdout.is_empty() && stderr.contains(code) && stderr.contains(message),
-                "{stderr}"
-            );
+            assert!(stdout.is_empty(), "{stdout}");
+            // An error inside a stream is reported as sent, without the friendlier text.
+            if code != "unauthorized" {
+                assert!(stderr.contains(code) && stderr.contains(message), "{stderr}");
+            }
+            assert_eq!(order.iter().filter(|step| step.starts_with("POST")).count(), 1);
         }
     }
 }
 
 #[test]
-fn chat_distinguishes_catalog_failure_blocked_room_and_public_fallback() {
-    let public = || get("/v1/models", json!({"data":[{"id":QWEN}]}));
-    let (result, _) = cli(
-        &["chat", "question"],
+fn private_chat_is_disabled_without_a_trusted_key() {
+    let (result, order) = cli(
+        &["chat", "private question"],
         "",
         true,
-        vec![Http {
-            path: "/v1/models",
-            body: Value::Null,
-            reply: Reply::Json(503, error("offline", "network unavailable")),
-        }],
+        vec![private_catalog(MODEL), member("member")],
         vec![],
     );
-    assert!(output(result, false)
-        .1
-        .contains("model catalog unavailable"));
+    assert!(output(result, false).1.contains("room_disabled"));
+    assert_eq!(order, ["GET /v1/models", "GET /v1/custom"]);
+}
+
+#[test]
+fn chat_distinguishes_catalog_failure_blocked_room_and_public_fallback() {
+    let failed = |path| Http {
+        path,
+        body: Value::Null,
+        reply: Reply::Json(503, error("offline", "network unavailable")),
+    };
+    let missing = Http {
+        path: ROOM_PATH,
+        body: Value::Null,
+        reply: Reply::Json(404, error("unknown_url", "Unknown path.")),
+    };
+    for steps in [
+        vec![failed("/v1/models")],
+        vec![catalog(QWEN), failed(ROOM_PATH)],
+        vec![catalog(QWEN), missing],
+    ] {
+        let (result, _) = cli(&["chat", "question"], "", true, steps, vec![]);
+        assert!(output(result, false).1.contains("catalog_unavailable"));
+    }
 
     let (result, _) = cli(
         &["chat", "question"],
         "",
         true,
-        vec![public(), member("member"), public()],
+        vec![catalog(QWEN), member("member")],
         vec![],
     );
     assert!(output(result, false).1.contains("model_blocked"));
 
     let response = "data: {\"choices\":[{\"delta\":{\"content\":\"</think>public\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let not_owner = Http {
+        path: ROOM_PATH,
+        body: Value::Null,
+        reply: Reply::Json(409, error("owner_required", "Link a card first.")),
+    };
+    let mut steps = vec![catalog(QWEN), not_owner];
+    steps.extend(public_discovery());
+    steps.push(Http {
+        path: CHAT_PATH,
+        body: chat_body("question"),
+        reply: Reply::Sse(response.into()),
+    });
     let (result, _) = cli(
         &["chat", "question"],
         "",
         true,
-        vec![
-            public(),
-            outside(),
-            Http {
-                path: CHAT_PATH,
-                body: json!({"model":QWEN,"stream":true,"messages":[{"role":"user","content":"question"}]}),
-                reply: Reply::Sse(response.into()),
-            },
-        ],
+        steps,
         vec![(status_request(), status(json!({"serving":QWEN})))],
     );
     assert_eq!(output(result, true).0, "public");
@@ -1424,44 +1543,333 @@ fn standard_use_preserves_variant_flags_and_agent_messages() {
 }
 
 #[test]
-fn private_chat_keeps_the_room_binding_after_a_successful_turn() {
+fn a_public_conversation_stops_when_the_account_joins_a_room_with_its_model() {
     let response = concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"</think>first answer\"},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n",
     );
+    let mut steps = public_turn("first question", Reply::Sse(response.into()));
+    steps.extend([private_catalog(QWEN), get(ROOM_PATH, json!({"room": room(QWEN, "member")}))]);
     let (result, order) = cli(
-        &["chat"],
-        "first question\nsecond question\nthird question\n",
+        &["chat", "--model", QWEN],
+        "first question\nsecond question\n",
         true,
-        vec![
-            catalog(QWEN),
-            Http {
-                path: CHAT_PATH,
-                body: chat_body(QWEN, "first question"),
-                reply: Reply::Sse(response.into()),
-            },
-            post(
-                CHAT_PATH,
-                json!({"model":QWEN,"room_id":ROOM,"stream":true,"messages":[
-                    {"role":"user","content":"first question"},
-                    {"role":"assistant","content":"first answer"},
-                    {"role":"user","content":"second question"},
-                ]}),
-                403,
-                error("room_access_revoked", "Kicked from room"),
-            ),
-        ],
+        steps,
         vec![],
     );
     let (stdout, stderr) = output(result, false);
     assert_eq!(stdout, "first answer");
-    assert!(stderr.contains("room_access_revoked"));
-    assert_eq!(
-        order,
-        [
-            "GET /v1/models",
-            "POST /v1/chat/completions",
-            "POST /v1/chat/completions"
-        ]
+    assert!(stderr.contains("room_access_revoked"), "{stderr}");
+    assert_eq!(order.iter().filter(|step| step.starts_with("POST")).count(), 1);
+}
+
+#[test]
+fn status_and_join_show_the_limits_and_the_measured_rtt() {
+    let (result, _) = cli(
+        &["custom"],
+        "",
+        true,
+        vec![member("creator")],
+        vec![(status_request(), status(json!({"room_id":ROOM,"detail":"waiting for peers"})))],
     );
+    let (stdout, _) = output(result, true);
+    for text in [
+        "Locality: IT",
+        "RTT limit: 60 ms",
+        "Minimum VRAM: 0 GiB (recommended 9 GiB)",
+        "Estimate: 12.3 tok/s with one user, 7.5 tok/s each with every seat taken",
+    ] {
+        assert!(stdout.lines().any(|line| line == text), "{text}: {stdout}");
+    }
+
+    let (result, _) = cli(
+        &["custom", "join", "--code-stdin"],
+        &format!("{CODE}\n"),
+        true,
+        vec![outside(), preview(MODEL)],
+        vec![],
+    );
+    let (stdout, _) = output(result, false);
+    assert!(stdout.contains("RTT to room: 42 ms (limit 60 ms)"), "{stdout}");
+    assert!(stdout.contains("Minimum VRAM: 8 GiB (recommended 9 GiB)"), "{stdout}");
+
+    // A card or a member offline: the preview warns and joining stays possible.
+    let warned = post(
+        "/v1/custom/join/preview",
+        json!({"code":CODE}),
+        200,
+        json!({
+            "room_id": ROOM, "model": model(MODEL), "estimated_stage_bytes":[1024],
+            "ctx_per_slot":32768, "member_count":1, "responsibility":"r",
+            "locality": "", "max_rtt_ms": 60, "min_vram_gib": 0, "recommended_min_vram_gib": null,
+            "estimate": null, "rtt_ms": null, "rtt_ok": null, "rtt_warning": "Could not measure it.",
+        }),
+    );
+    let (result, _) = cli(&["custom", "join", "--code-stdin"], &format!("{CODE}\n"), true, vec![outside(), warned], vec![]);
+    let (stdout, _) = output(result, false);
+    assert!(stdout.contains("RTT to room: not measured. Could not measure it."), "{stdout}");
+    assert!(stdout.contains("Estimate: n/a") && stdout.contains("(recommended n/a)"), "{stdout}");
+
+    // The server refuses a connection above the limit: its message reaches the user.
+    let (result, _) = cli(
+        &["custom", "join", "--code-stdin"],
+        &format!("{CODE}\n"),
+        true,
+        vec![
+            outside(),
+            post("/v1/custom/join/preview", json!({"code":CODE}), 422,
+                error("rtt_too_high", "Your connection to this room measures 80 ms, above its limit of 60 ms.")),
+        ],
+        vec![],
+    );
+    assert!(output(result, false).1.contains("measures 80 ms, above its limit of 60 ms"));
+}
+
+#[test]
+fn create_sends_the_limit_flags_and_rejects_bad_values() {
+    let mut created = room(MODEL, "creator");
+    created["code"] = json!(CODE);
+    let (result, _) = cli(
+        &["custom", "create", MODEL_URL, "--locality", "it-nord", "--max-rtt", "90", "--min-vram", "12"],
+        "",
+        true,
+        vec![
+            outside(),
+            post(
+                "/v1/custom/rooms",
+                json!({"url":MODEL_URL, "locality":"IT-NORD", "max_rtt_ms":90, "min_vram_gib":12}),
+                201,
+                created.clone(),
+            ),
+        ],
+        vec![],
+    );
+    let (stdout, _) = output(result, true);
+    assert!(stdout.contains(CODE) && stdout.contains("RTT limit: 60 ms"), "{stdout}");
+
+    // With --yes the defaults are used: no limit fields, no questions.
+    let (result, _) = cli(
+        &["custom", "create", MODEL_URL, "--yes"],
+        "",
+        true,
+        vec![outside(), post("/v1/custom/rooms", json!({"url":MODEL_URL}), 201, created)],
+        vec![],
+    );
+    assert!(output(result, true).0.contains(CODE));
+
+    for (flags, message) in [
+        (vec!["--max-rtt", "14"], "--max-rtt must be a number from 15 to 150"),
+        (vec!["--max-rtt", "151"], "--max-rtt must be a number from 15 to 150"),
+        (vec!["--min-vram", "257"], "--min-vram must be a number from 0 to 256"),
+        (vec!["--min-vram", "x"], "--min-vram must be a number from 0 to 256"),
+        (vec!["--locality", "a b"], "at most 16 letters, digits or dashes"),
+        (vec!["--locality", "ABCDEFGHIJKLMNOPQ"], "at most 16 letters, digits or dashes"),
+        (vec!["--max-rtt", "30", "--max-rtt", "40"], "--max-rtt must appear once"),
+    ] {
+        let mut args = vec!["custom", "create", MODEL_URL];
+        args.extend(flags);
+        let (result, _) = cli(&args, "", true, vec![], vec![]);
+        assert!(output(result, false).1.contains(message), "{message}");
+    }
+}
+
+#[test]
+fn limits_command_updates_the_room_of_the_creator() {
+    let mut updated = room(MODEL, "creator");
+    updated["max_rtt_ms"] = json!(80);
+    let (result, order) = cli(
+        &["custom", "limits", "--max-rtt", "80"],
+        "",
+        true,
+        vec![
+            member("creator"),
+            post("/v1/custom/limits", json!({"expected_room_id":ROOM, "max_rtt_ms":80}), 200, updated),
+        ],
+        vec![],
+    );
+    let (stdout, _) = output(result, true);
+    assert!(stdout.contains("Updated limits") && stdout.contains("RTT limit: 80 ms"), "{stdout}");
+    assert_eq!(order, ["GET /v1/custom", "POST /v1/custom/limits"]);
+
+    let (result, _) = cli(&["custom", "limits", "--max-rtt", "80"], "", true, vec![member("member")], vec![]);
+    assert!(output(result, false).1.contains("only the room creator"));
+
+    let (result, _) = cli(&["custom", "limits"], "", true, vec![member("creator")], vec![]);
+    assert!(output(result, false).1.contains("pass --locality, --max-rtt or --min-vram"));
+
+    let (result, _) = cli(
+        &["custom", "limits", "--min-vram", "300"],
+        "",
+        true,
+        vec![],
+        vec![],
+    );
+    assert!(output(result, false).1.contains("--min-vram must be a number from 0 to 256"));
+
+    let (result, _) = cli(
+        &["custom", "limits", "--min-vram", "64"],
+        "",
+        true,
+        vec![
+            member("creator"),
+            post("/v1/custom/limits", json!({"expected_room_id":ROOM, "min_vram_gib":64}), 422,
+                error("min_vram_above_creator", "The minimum VRAM (64 GiB) is above the 24 GiB your own cards provide.")),
+        ],
+        vec![],
+    );
+    assert!(output(result, false).1.contains("above the 24 GiB your own cards provide"));
+}
+
+#[test]
+fn use_force_reaches_the_agent_only_when_asked() {
+    let status = (status_request(), status(Value::Null));
+    let mut forced = pref(Some(QWEN), Some("Q4_K"));
+    forced["force"] = json!(true);
+    let (result, _) = cli(
+        &["use", "qwen4", "--force", "--quant", "Q4_K"],
+        "",
+        false,
+        vec![],
+        vec![status.clone(), (forced, json!({"ok":true,"revision":7}))],
+    );
+    assert_eq!(output(result, true).0.trim(), format!("using {QWEN}"));
+
+    // Without the flag the request carries no `force` key at all.
+    let plain = pref(Some(QWEN), Some("Q4_K"));
+    assert!(plain.get("force").is_none());
+    let (result, _) = cli(
+        &["use", "qwen4", "--quant", "Q4_K"],
+        "",
+        false,
+        vec![],
+        vec![status, (plain, json!({"ok":true,"revision":7}))],
+    );
+    output(result, true);
+}
+
+#[test]
+fn force_is_refused_twice_and_for_free_before_the_agent_is_asked() {
+    for args in [&["use", "qwen4", "--force", "--force"][..], &["free", "--force"][..]] {
+        let (result, order) = cli(args, "", false, vec![], vec![]);
+        output(result, false);
+        assert!(order.is_empty());
+    }
+}
+
+#[test]
+fn use_force_is_kept_when_leaving_a_room_and_in_the_retry_command() {
+    let local = (status_request(), status(json!({"room_id":ROOM})));
+    let empty = (status_request(), status(Value::Null));
+    let mut forced = pref(Some(QWEN), None);
+    forced["force"] = json!(true);
+    for (reply, success) in [
+        (json!({"ok":true,"state":"downloading"}), true),
+        (json!({"ok":false,"error":"too_soon","text":"wait"}), false),
+    ] {
+        let (result, _) = cli(
+            &["use", "qwen4", "--force", "--api", "API_URL", "--yes"],
+            "",
+            true,
+            vec![
+                member("creator"),
+                post(
+                    "/v1/custom/leave",
+                    json!({"expected_room_id":ROOM}),
+                    200,
+                    json!({"ok":true}),
+                ),
+            ],
+            vec![
+                local.clone(),
+                (models_request(), local_models()),
+                empty.clone(),
+                (forced.clone(), reply),
+            ],
+        );
+        let (_, stderr) = output(result, success);
+        if !success {
+            assert!(
+                stderr.contains(&format!("publicompute use {QWEN} --force")),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn status_and_join_show_multi_chain_queue_vram_and_regional_warning() {
+    let mut current = room(MODEL, "member");
+    current["chains"] = json!([
+        {"id":"ch-1", "region":"EU", "state":"ready", "stages":2, "seats":4, "busy_seats":1, "in_chain":true},
+        {"id":"ch-2", "region":"US\x1b", "state":"downloading", "stages":2, "seats":4, "busy_seats":0}
+    ]);
+    current["queue"] = json!({
+        "total_members": 3,
+        "total_nodes": 4,
+        "regions": [
+            {"region":"EU", "queued_members":2, "queued_nodes":3},
+            {"region":"US", "queued_members":1, "queued_nodes":1}
+        ],
+        "your_position": 2,
+        "your_region": "EU",
+        "your_region_size": 2
+    });
+    let (result, _) = cli(
+        &["custom"],
+        "",
+        true,
+        vec![get(ROOM_PATH, json!({"room":current}))],
+        vec![(status_request(), status(json!({"room_id":ROOM, "detail":"serving"})))],
+    );
+    let (stdout, _) = output(result, true);
+    for text in [
+        "Chains (2):",
+        "ch-1 [EU]: ready, 2 stages, 1/4 seats (your stage)",
+        "ch-2 [US\\u{1b}]: downloading, 2 stages, 0/4 seats",
+        "Queue: 3 members (4 cards) — EU: 2 (3 cards), US: 1 (1 card)",
+        "Your queue position: #2 of 2 (EU)",
+    ] {
+        assert!(stdout.contains(text), "{text}: {stdout}");
+    }
+
+    let preview_body = json!({
+        "room_id": ROOM,
+        "model": model(MODEL),
+        "estimated_stage_bytes": [8_589_934_592_u64, 8_589_934_592_u64],
+        "ctx_per_slot": 65536,
+        "member_count": 4,
+        "active_chains": 2,
+        "regions": ["EU", "US"],
+        "queue_len": 1,
+        "min_vram_gib": 16,
+        "max_rtt_ms": 60,
+        "your_vram_gib": 8.0,
+        "vram_ok": false,
+        "vram_warning": "Below room minimum of 16 GiB.\nYou can still chat.",
+        "rtt_ms": null,
+        "rtt_warning": "No room member is currently online in your region (US).",
+        "responsibility": "Members download from the source.",
+    });
+    let (result, _) = cli(
+        &["custom", "join", "--code-stdin", "--yes"],
+        &format!("{CODE}\n"),
+        true,
+        vec![
+            outside(),
+            post("/v1/custom/join/preview", json!({"code":CODE}), 200, preview_body),
+            post("/v1/custom/join", json!({"code":CODE}), 200, room(MODEL, "member")),
+        ],
+        vec![],
+    );
+    let (stdout, _) = output(result, true);
+    for text in [
+        "Active chains: 2 (EU, US)",
+        "Queued members: 1",
+        "Your GPU memory: 8 GiB",
+        "VRAM warning: Below room minimum of 16 GiB.\\nYou can still chat.",
+        "RTT to room: not measured. No room member is currently online in your region (US).",
+        "Joined room",
+    ] {
+        assert!(stdout.contains(text), "{text}: {stdout}");
+    }
 }

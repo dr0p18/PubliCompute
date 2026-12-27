@@ -58,6 +58,9 @@ message Sampling {
   // Zero disables the corresponding sampling cutoff.
   float top_p = 3;
   uint32 top_k = 4;
+  // Mask end-of-generation tokens during sampling and drafting. Internal
+  // benchmark option; never exposed on public APIs.
+  bool ignore_eos = 5;
 }
 
 // Reserve this conversation's slot before sending the first PrefillBlock.

@@ -47,6 +47,10 @@ use crate::{
 };
 
 mod custom;
+mod room;
+pub use room::{RoomHead, RoomRequest};
+#[cfg(test)]
+pub(crate) use room::test_support as room_test_support;
 
 pub const CUSTOM_LOAD_TIMEOUT: Duration = Duration::from_secs(80 * 60);
 use crate::engine::{
@@ -156,7 +160,7 @@ pub fn validate_extra_args(extra_args: &[String]) -> Result<()> {
         }
         // Extra arguments come last and the stage keeps the last occurrence of an option, so one of these
         // would silently replace the measured profile or the verified weights file.
-        if matches!(option, "--model" | "--shard" | "--mtp-model" | "--state-format" | "--cache-type-k" | "--cache-type-v" | "--flash-attn" | "--draft-max-tokens" | "--draft-source" | "--mtp" | "--park-ttl-s" | "--park-grace-s" | "--stop-on-stdin-eof") {
+        if matches!(option, "--model" | "--shard" | "--mtp-model" | "--state-format" | "--cache-type-k" | "--cache-type-v" | "--flash-attn" | "--draft-max-tokens" | "--draft-source" | "--mtp" | "--park-ttl-s" | "--park-grace-s" | "--stop-on-stdin-eof" | "--tls-cert" | "--tls-key" | "--tls-ca" | "--capability" | "--capability-pub" | "--clock-offset-s" | "--room-id" | "--service" | "--service-pipe") {
             bail!("{option} cannot be passed through --stage-arg because the agent or the engine profile sets it");
         }
     }
@@ -175,6 +179,15 @@ fn validate(cfg: &StagesConfig, a: &StageAssign) -> Result<(Role, EngineProfile)
     // The assigned slots and batch size must fit in a group step.
     validate_extra_args(&cfg.extra_args)?;
     let profile = engine_profile(a)?;
+    if profile.ngram {
+        if a.custom_source.is_none() {
+            bail!("ngram drafting is only supported by custom stages");
+        }
+        // Only this profile sets the match length, so the option stays free for the other profiles.
+        if cfg.extra_args.iter().any(|arg| arg.split('=').next() == Some("--lookup-min-match")) {
+            bail!("--lookup-min-match cannot be passed through --stage-arg because the agent or the engine profile sets it");
+        }
+    }
     if a.layer_end >= 0 && (a.layer_end as u32) <= a.layer_start {
         bail!("empty layer range: [{}, {})", a.layer_start, a.layer_end);
     }
@@ -212,6 +225,8 @@ struct EngineProfile {
     cache_type_v: &'static str,
     flash_attn: &'static str,
     mtp: bool,
+    /// The head drafts from repetitions in the prompt; no draft weights are loaded.
+    ngram: bool,
     /// Deepest draft per step, zero without a draft.
     draft_max_tokens: u32,
     park_ttl_s: u32,
@@ -232,7 +247,7 @@ fn cache_type_str(name: &str, value: &str) -> Result<&'static str> {
 fn engine_profile(a: &StageAssign) -> Result<EngineProfile> {
     // A coordinator that omits engine_profile can only mean the pre-profile default f16/f16/auto/none/0.
     let Some(p) = a.engine_profile.as_ref() else {
-        return Ok(EngineProfile { cache_type_k: "f16", cache_type_v: "f16", flash_attn: "auto", mtp: false, draft_max_tokens: 0, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s });
+        return Ok(EngineProfile { cache_type_k: "f16", cache_type_v: "f16", flash_attn: "auto", mtp: false, ngram: false, draft_max_tokens: 0, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s });
     };
     let cache_type_k = cache_type_str("cache_type_k", &p.cache_type_k)?;
     let cache_type_v = cache_type_str("cache_type_v", &p.cache_type_v)?;
@@ -246,12 +261,26 @@ fn engine_profile(a: &StageAssign) -> Result<EngineProfile> {
         bail!("engine_profile.cache_type_v {cache_type_v} requires flash_attn \"on\", not \"{flash_attn}\"");
     }
     let depth = p.draft_max_tokens.context("engine_profile.draft_max_tokens is missing")?;
-    let mtp = match (p.draft_source.as_str(), depth) {
-        ("none", 0) => false,
-        ("mtp", 1..=4) => true,
-        (source, depth) => bail!("engine_profile.draft_source \"{source}\" with draft_max_tokens {depth}: use none with 0 or mtp with 1 to 4"),
+    let (mtp, ngram) = match (p.draft_source.as_str(), depth) {
+        ("none", 0) => (false, false),
+        ("mtp", 1..=4) => (true, false),
+        ("ngram", 8) => (false, true),
+        (source, depth) => bail!("engine_profile.draft_source \"{source}\" with draft_max_tokens {depth}: use none with 0, mtp with 1 to 4 or ngram with 8"),
     };
-    Ok(EngineProfile { cache_type_k, cache_type_v, flash_attn, mtp, draft_max_tokens: depth, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s })
+    Ok(EngineProfile { cache_type_k, cache_type_v, flash_attn, mtp, ngram, draft_max_tokens: depth, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s })
+}
+
+/// Custom drafting is limited by the architecture read from the prepared weights: prompt drafting to
+/// two dense ones, the separate draft block to the one it is built for.
+fn check_draft_architecture(a: &StageAssign, architecture: &str) -> Result<()> {
+    let profile = engine_profile(a)?;
+    if profile.ngram && !matches!(architecture, "llama" | "qwen3") {
+        bail!("ngram drafting does not support the \"{architecture}\" architecture");
+    }
+    if a.custom_source.is_some() && profile.mtp && architecture != "qwen4exp" {
+        bail!("custom MTP drafting does not support the \"{architecture}\" architecture");
+    }
+    Ok(())
 }
 
 /// Files a stage loads, in argument order: the first trunk file, the other trunk files, then the head shards
@@ -277,6 +306,7 @@ fn stage_gpu_weight_bytes(model: &ModelPaths, layer_start: u32, layer_end: Optio
         layer_start,
         layer_end,
         external_ple: true,
+        include_mtp: false,
         drop_tensors: Vec::new(),
         expected_header_sha256: None,
     };
@@ -335,11 +365,11 @@ fn arguments_with_model(cfg: &StagesConfig, a: &StageAssign, model: &ModelPaths,
     op("--park-ttl-s", profile.park_ttl_s.to_string());
     op("--park-grace-s", profile.park_grace_s.to_string());
     // Every stage uses the same cache types and, with a draft, the same depth. Only the head asks for the draft
-    // source and only the tail loads the draft block.
+    // source and, with MTP, only the tail loads the draft block.
     op("--cache-type-k", profile.cache_type_k.into());
     op("--cache-type-v", profile.cache_type_v.into());
     op("--flash-attn", profile.flash_attn.into());
-    if profile.mtp {
+    if profile.mtp || profile.ngram {
         op("--draft-max-tokens", profile.draft_max_tokens.to_string());
     }
     match role {
@@ -347,6 +377,10 @@ fn arguments_with_model(cfg: &StagesConfig, a: &StageAssign, model: &ModelPaths,
             op("--state-format", format.into());
             if profile.mtp {
                 op("--draft-source", "mtp".into());
+            }
+            if profile.ngram {
+                op("--draft-source", "ngram".into());
+                op("--lookup-min-match", "8".into());
             }
             op("--next", a.next_addr.clone());
             op("--listen-token", a.head_token_addr.clone());
@@ -387,6 +421,13 @@ fn arguments_with_model(cfg: &StagesConfig, a: &StageAssign, model: &ModelPaths,
 
 /// Construct a lifecycle update for the coordinator.
 fn status_message(a: &StageAssign, state: State, error: &str, port: u32, load_seconds: f64) -> StageStatus {
+    let error = if error.is_empty() || a.room_id.is_empty() {
+        error
+    } else if state == State::Failed {
+        "room stage failed"
+    } else {
+        "room stage stopped"
+    };
     StageStatus { chain_id: a.chain_id.clone(), assign_epoch: a.assign_epoch, state: state as i32, error: error.to_string(), port, load_seconds, ..Default::default() }
 }
 
@@ -434,6 +475,7 @@ impl HeadResponses {
 pub struct HeadConnection {
     scrittore: AsyncMutex<Option<Box<dyn AsyncWrite + Send + Unpin>>>,
     in_volo: Mutex<HashMap<u64, OutputSender<OutgoingLink>>>,
+    room_routes: Mutex<HashMap<u64, room::RoomRoute>>,
     prossimo: AtomicU64,
     state: Mutex<pb::Status>,
     chiuso: watch::Sender<bool>,
@@ -445,6 +487,7 @@ impl HeadConnection {
         let link = Arc::new(HeadConnection {
             scrittore: AsyncMutex::new(Some(Box::new(scrittura))),
             in_volo: Mutex::new(HashMap::new()),
+            room_routes: Mutex::new(HashMap::new()),
             prossimo: AtomicU64::new(1),
             state: Mutex::new(pb::Status::default()),
             chiuso,
@@ -478,6 +521,7 @@ impl HeadConnection {
         let mut pending = self.in_volo.lock().unwrap();
         self.chiuso.send_replace(true);
         pending.clear();
+        self.room_routes.lock().unwrap().clear();
     }
 
     async fn close_input(&self) {
@@ -486,6 +530,9 @@ impl HeadConnection {
     }
 
     fn smista(&self, m: pb::FromHead) {
+        if self.route_room(&m) {
+            return;
+        }
         match m.body {
             Some(pb::from_head::Body::Token(t)) => {
                 if let Some(tx) = self.in_volo.lock().unwrap().get(&t.id) {
@@ -527,9 +574,13 @@ impl HeadConnection {
     }
 
     async fn write(&self, m: pb::FromAgent) -> Result<()> {
+        self.write_until(m, Duration::from_secs(30)).await
+    }
+
+    async fn write_until(&self, m: pb::FromAgent, timeout: Duration) -> Result<()> {
         let mut v = Vec::with_capacity(prost::Message::encoded_len(&m) + 8);
         wire::encode_frame(&m, &mut v)?;
-        let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let result = tokio::time::timeout(timeout, async {
             let mut writer = self.scrittore.lock().await;
             if !self.aperto() {
                 return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "head pipe closed"));
@@ -597,6 +648,8 @@ pub struct CustomDownloadView {
 struct Attivo {
     chain_id: String,
     role: Role,
+    stage_index: u32,
+    n_stages: u32,
     /// Maximum concurrent conversations served by the head of this chain.
     slots: u32,
     epoch: u64,
@@ -604,6 +657,11 @@ struct Attivo {
     parking: (u32, u32),
     model: Option<ModelRef>,
     room_id: String,
+    ctx_per_slot: u32,
+    groups: u32,
+    n_batch: u32,
+    state_format: String,
+    room_capability: Option<publicompute_proto::node::ChainCapability>,
     layer_start: u32,
     layer_end: i32,
     custom_source: Option<CustomStageSource>,
@@ -675,6 +733,8 @@ struct Interno {
     closed: HashSet<(String, u64)>,
     link: Option<Arc<HeadConnection>>,
     tls: TlsFiles,
+    room_identity: Option<room::RoomIdentity>,
+    room_capability_key: Option<Vec<u8>>,
     /// Clock correction used when a stage checks signed assignment expiry.
     clock_offset_s: i64,
     /// Local bridge endpoint. With no endpoint, chain links use direct TCP.
@@ -771,6 +831,7 @@ impl Stages {
 
     /// Write the certificate chain and a private PKCS #8 key as PEM for the stage.
     pub fn set_identity(&self, id: &crate::identity::Identity) -> Result<()> {
+        self.interno.lock().unwrap().room_identity = None;
         let (cert, key) = (self.cfg.tls_dir.join("nodo-cert.pem"), self.cfg.tls_dir.join("nodo-key.pem"));
         let chain: String = id.chain.iter().map(|c| pem("CERTIFICATE", c)).collect();
         write_atomic(&cert, chain.as_bytes(), 0o644)?;
@@ -784,8 +845,13 @@ impl Stages {
     /// Store the assignment verification key from the handshake. An empty
     /// value leaves verification material unavailable.
     pub fn set_capability_key(&self, chiave: &[u8]) -> Result<()> {
+        {
+            let mut i = self.interno.lock().unwrap();
+            i.tls.cap_pub = None;
+            i.room_capability_key = None;
+        }
+        self.confirm_room_pin(&[]);
         if chiave.is_empty() {
-            self.interno.lock().unwrap().tls.cap_pub = None;
             return Ok(());
         }
         if chiave.len() != 32 {
@@ -793,7 +859,12 @@ impl Stages {
         }
         let path = self.cfg.tls_dir.join("capability.pub");
         write_atomic(&path, hex::encode(chiave).as_bytes(), 0o644)?;
-        self.interno.lock().unwrap().tls.cap_pub = Some(path);
+        {
+            let mut i = self.interno.lock().unwrap();
+            i.tls.cap_pub = Some(path);
+            i.room_capability_key = Some(chiave.to_vec());
+        }
+        self.confirm_room_pin(chiave);
         Ok(())
     }
 
@@ -829,9 +900,9 @@ impl Stages {
         let key = f.key.context("signed chains require a node key")?;
         let cap_pub = f.cap_pub.context("signed chains require the signing key from Welcome")?;
         let cap = self.capability_path(a);
-        let scarto = self.clock_offset();
+        let scarto = if a.room_id.is_empty() { self.clock_offset() } else { 0 };
         let p = |x: PathBuf| x.to_string_lossy().into_owned();
-        Ok(vec![
+        let mut args = vec![
             "--tls-cert".into(),
             p(cert),
             "--tls-key".into(),
@@ -844,7 +915,11 @@ impl Stages {
             p(cap_pub),
             "--clock-offset-s".into(),
             scarto.to_string(),
-        ])
+        ];
+        if !a.room_id.is_empty() {
+            args.extend(["--room-id".into(), a.room_id.clone()]);
+        }
+        Ok(args)
     }
 
     pub fn queue_assignment(&self, a: StageAssign) {
@@ -1011,7 +1086,7 @@ impl Stages {
     /// Return the service connection only when this node's head is ready.
     pub fn head(&self) -> Option<Arc<HeadConnection>> {
         let i = self.interno.lock().unwrap();
-        if i.attivo.as_ref().is_some_and(|a| a.closing)
+        if i.attivo.as_ref().is_some_and(|a| a.closing || !a.room_id.is_empty())
             || i.switching.as_ref().is_some_and(|s| !s.can_start_stage()) {
             return None;
         }
@@ -1116,6 +1191,10 @@ impl Stages {
             }
         }
         // Validate the assignment before allocating child resources.
+        let room_capability = match self.room_capability(a) {
+            Ok(cap) => cap,
+            Err(error) => return Some(failed(error)),
+        };
         let (role, source) = match self.controlla(a) {
             Ok(x) => x,
             Err(e) => return Some(failed(e)),
@@ -1163,12 +1242,19 @@ impl Stages {
             i.attivo = Some(Attivo {
                 chain_id: a.chain_id.clone(),
                 role,
+                stage_index: a.stage_index,
+                n_stages: a.n_stages,
                 slots: a.slots,
                 epoch: a.assign_epoch,
                 engine_profile: a.engine_profile.clone(),
                 parking: (a.park_ttl_s, a.park_grace_s),
                 model: a.model.clone(),
                 room_id: a.room_id.clone(),
+                ctx_per_slot: a.ctx_per_slot,
+                groups: a.groups,
+                n_batch: a.n_batch,
+                state_format: a.state_format.clone(),
+                room_capability,
                 layer_start: a.layer_start,
                 layer_end: a.layer_end,
                 custom_source: a.custom_source.clone(),
@@ -1204,23 +1290,53 @@ impl Stages {
     }
 
     async fn renew(&self, a: &StageAssign) {
-        let unchanged = {
+        let (unchanged, is_room) = {
             let i = self.interno.lock().unwrap();
             let Some(active) = i.attivo.as_ref()
                 .filter(|active| active.chain_id == a.chain_id && active.epoch == a.assign_epoch && !active.closing)
             else { return };
-            active.engine_profile == a.engine_profile
+            let same = active.engine_profile == a.engine_profile
+                && active.ctx_per_slot == a.ctx_per_slot
+                && active.slots == a.slots
+                && active.stage_index == a.stage_index
+                && active.n_stages == a.n_stages
+                && active.groups == a.groups
+                && active.n_batch == a.n_batch
+                && active.state_format == a.state_format
+                && ruolo_di(a).ok() == Some(active.role)
                 && active.parking == (a.park_ttl_s, a.park_grace_s)
                 && active.room_id == a.room_id
                 && active.model == a.model
                 && active.layer_start == a.layer_start
                 && active.layer_end == a.layer_end
                 && active.custom_source == a.custom_source
-                && (self.cfg.in_chiaro || !a.capability.is_empty())
+                && (self.cfg.in_chiaro || !a.capability.is_empty());
+            (same, !active.room_id.is_empty())
         };
-        if !unchanged {
+        let renewed = self.room_capability(a);
+        let unchanged_room = renewed.as_ref().is_ok_and(|new| {
+            let i = self.interno.lock().unwrap();
+            i.attivo.as_ref().is_some_and(|active| match (&active.room_capability, new) {
+                (Some(old), Some(new)) => {
+                    old.chain_id == new.chain_id
+                        && old.assign_epoch == new.assign_epoch
+                        && old.room_id == new.room_id
+                        && old.stages == new.stages
+                        && new.expires_unix >= old.expires_unix
+                }
+                (None, None) => true,
+                _ => false,
+            })
+        });
+        if !unchanged || !unchanged_room {
             let message = "cannot change engine_profile or parking settings, room, model, layer range, custom source or TLS on renewal";
-            self.send_status(status_message(a, State::Failed, message, 0, 0.0)).await;
+            let mut status = status_message(a, State::Failed, message, 0, 0.0);
+            if is_room {
+                // Close room admission at once so a tampered renewal cannot leave an invalid stage open.
+                self.close_assignment(&a.chain_id, a.assign_epoch);
+                status.error = "room stage failed".into();
+            }
+            self.send_status(status).await;
             return;
         }
         if !a.capability.is_empty() {
@@ -1234,6 +1350,7 @@ impl Stages {
             if let Some(active) = i.attivo.as_mut()
                 .filter(|active| active.chain_id == a.chain_id && active.epoch == a.assign_epoch && !active.closing)
             {
+                active.room_capability = renewed.unwrap();
                 if active.last.state() == State::Downloading {
                     // Renewals share the download reporting budget.
                     if !active.download_update_due() {
@@ -1248,8 +1365,13 @@ impl Stages {
 
     fn controlla(&self, a: &StageAssign) -> Result<(Role, Option<ValidatedCustomSource>)> {
         let (role, profile) = validate(&self.cfg, a)?;
-        if a.capability.is_empty() && !self.cfg.in_chiaro {
+        if a.capability.is_empty() && (!self.cfg.in_chiaro || !a.room_id.is_empty()) {
             bail!("Rejecting StageAssign without a signed capability; stage links must use TLS");
+        }
+        if !a.room_id.is_empty() {
+            anyhow::ensure!(!self.cfg.extra_args.iter().any(|arg| matches!(arg.split('=').next(),
+                Some("--log-top" | "--log-experts" | "--log-mtp" | "--dump-activations-dir" | "--log-llama"))),
+                "stage diagnostics are unavailable for rooms");
         }
         if let Some(source) = &a.custom_source {
             anyhow::ensure!(
@@ -1257,8 +1379,11 @@ impl Stages {
                 "custom model cache is unavailable"
             );
             let source = gguf_partial::validate_custom_source(a.model.as_ref(), source)?;
-            if profile.mtp {
-                bail!("custom stages do not support MTP");
+            if profile.mtp && profile.draft_max_tokens != 1 {
+                bail!("custom MTP drafting needs depth 1");
+            }
+            if profile.ngram && source.tail_mtp.is_some() {
+                bail!("custom stages cannot use ngram drafting with a separate draft file");
             }
             if self.cfg.extra_args.iter().any(|arg| arg.split('=').next() == Some("--timeout-s")) {
                 bail!("--timeout-s cannot override the custom stage startup deadline");
@@ -1388,6 +1513,9 @@ impl Stages {
             };
             guard.set_prepared(prepared.layer_end);
             self.notify();
+            if let Err(error) = check_draft_architecture(a, &prepared.architecture) {
+                return failed(&error.to_string());
+            }
             tokio::select! {
                 biased;
                 reason = &mut ferma => return stopped(reason),
@@ -1456,7 +1584,7 @@ impl Stages {
                 return status_message(a, State::Stopped, &reason, 0, 0.0);
             }
             _ = tokio::time::sleep_until(deadline) => return timed_out(),
-            result = start(&self.cfg, &args, &log_path, role == Role::Head, child_gpu, fast_attention_eligible(a)) => result,
+            result = start(&self.cfg, &args, &log_path, role == Role::Head, child_gpu, fast_attention_eligible(a), !a.room_id.is_empty()) => result,
         };
         let StageProcess { process: mut figlio, ready: pronto_rx, recent_stderr: ultime, mut stderr_done, oom_detected } = match started {
             Ok(x) => x,
@@ -1466,7 +1594,8 @@ impl Stages {
         };
         // Waiting for child exit closes any stdin still owned by Child.
         let lifetime = if role == Role::Head { None } else { figlio.child.stdin.take() };
-        info!(chain = %a.chain_id, role = role.comando(), epoch = a.assign_epoch, ctx_per_slot = a.ctx_per_slot, slots = a.slots, log = %log_path.display(), "stage started");
+        let log_field = if a.room_id.is_empty() { log_path.display().to_string() } else { "none".into() };
+        info!(chain = %a.chain_id, role = role.comando(), epoch = a.assign_epoch, ctx_per_slot = a.ctx_per_slot, slots = a.slots, log = %log_field, "stage started");
         let scadenza = tokio::time::sleep_until(deadline);
         tokio::pin!(scadenza);
         let esito: Outcome = {
@@ -1784,9 +1913,13 @@ fn set_fast_attention(cmd: &mut Command, eligible: bool, env: &[(String, String)
     cmd.env(FAST_ATTENTION_ENV, configured.or(inherited).unwrap_or_else(|| "1".into()));
 }
 
-async fn start(cfg: &StagesConfig, args: &[String], log_path: &Path, use_pipes: bool, gpu: Option<&str>, fast_attention: bool) -> Result<StageProcess> {
-    tokio::fs::create_dir_all(&cfg.log_dir).await.with_context(|| format!("create {}", cfg.log_dir.display()))?;
-    let mut log = tokio::fs::OpenOptions::new().create(true).append(true).open(log_path).await.with_context(|| format!("open {}", log_path.display()))?;
+async fn start(cfg: &StagesConfig, args: &[String], log_path: &Path, use_pipes: bool, gpu: Option<&str>, fast_attention: bool, private_room: bool) -> Result<StageProcess> {
+    let mut log = if private_room {
+        None
+    } else {
+        tokio::fs::create_dir_all(&cfg.log_dir).await.with_context(|| format!("create {}", cfg.log_dir.display()))?;
+        Some(tokio::fs::OpenOptions::new().create(true).append(true).open(log_path).await.with_context(|| format!("open {}", log_path.display()))?)
+    };
     let mut cmd = Command::new(&cfg.stage_bin);
     cmd.args(args).envs(cfg.env.iter().cloned()).stderr(Stdio::piped());
     set_fast_attention(&mut cmd, fast_attention, &cfg.env, std::env::var_os(FAST_ATTENTION_ENV));
@@ -1830,11 +1963,16 @@ async fn start(cfg: &StagesConfig, args: &[String], log_path: &Path, use_pipes: 
             if gpu::is_oom_stderr_line(&r) {
                 oom.store(true, Ordering::Release);
             }
-            let _ = log.write_all(&line).await;
+            if let Some(log) = &mut log {
+                let _ = log.write_all(&line).await;
+            }
             if r.starts_with("[stage]") && r.contains(" ready on ") {
                 if let Some(p) = pronto.take() {
                     let _ = p.send(());
                 }
+            }
+            if private_room {
+                continue;
             }
             let mut v = u2.lock().unwrap();
             if v.len() >= 20 {
@@ -2203,6 +2341,75 @@ pub(crate) mod tests {
             assert!(!middle.join(" ").contains("--draft-source") && !middle.contains(&"--mtp".to_string()));
             assert!(tail.contains(&"--mtp".to_string()) && !tail.join(" ").contains("--draft-source"));
         }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn arguments_route_ngram_drafting_by_role() {
+        let d = tempdir("ngram-args");
+        let mut cfg = multi_file_config(&d);
+        let stage = |index| StageAssign {
+            engine_profile: Some(profile("q4_0", "q4_0", "on", "ngram", 8)),
+            custom_source: Some(Default::default()),
+            ..assignment("c", 1, index, 3, 7001)
+        };
+        for index in 1..=3 {
+            let args = arguments(&cfg, &stage(index)).unwrap();
+            assert_eq!(flags(&args, "--draft-max-tokens"), ["8"], "{args:?}");
+            assert!(args.iter().all(|a| !a.starts_with("--mtp")), "{args:?}");
+            let head: &[&str] = if index == 1 { &["ngram"] } else { &[] };
+            assert_eq!(flags(&args, "--draft-source"), head, "{args:?}");
+            let head: &[&str] = if index == 1 { &["8"] } else { &[] };
+            assert_eq!(flags(&args, "--lookup-min-match"), head, "{args:?}");
+        }
+        // Standard models do not take this profile.
+        let standard = StageAssign { custom_source: None, ..stage(1) };
+        assert!(arguments(&cfg, &standard).unwrap_err().to_string().contains("only supported by custom stages"));
+        for depth in [0, 4, 7, 9] {
+            let a = StageAssign { engine_profile: Some(profile("q4_0", "q4_0", "on", "ngram", depth)), ..stage(1) };
+            assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("draft_source"), "depth {depth}");
+        }
+        for option in ["--draft-max-tokens", "--draft-source", "--lookup-min-match", "--mtp", "--mtp-model"] {
+            for extra_args in [vec![option.into(), "1".into()], vec![format!("{option}=1")]] {
+                cfg.extra_args = extra_args;
+                for index in 1..=3 {
+                    let error = arguments(&cfg, &stage(index)).unwrap_err().to_string();
+                    assert!(error.starts_with(&format!("{option} cannot be passed through --stage-arg")), "{error}");
+                }
+            }
+        }
+        // MTP keeps accepting its own match length.
+        cfg.extra_args = vec!["--lookup-min-match".into(), "0".into()];
+        let mtp = StageAssign { engine_profile: Some(profile("f16", "f16", "auto", "mtp", 1)), ..assignment("c", 1, 1, 3, 0) };
+        assert_eq!(flags(&arguments(&cfg, &mtp).unwrap(), "--lookup-min-match"), ["0"]);
+
+        for architecture in ["llama", "qwen3"] {
+            check_draft_architecture(&stage(1), architecture).unwrap();
+        }
+        for architecture in ["qwen3moe", "qwen4exp", "qwen35moe", "mistral3", "deepseek4"] {
+            assert!(check_draft_architecture(&stage(1), architecture).is_err(), "{architecture}");
+            check_draft_architecture(&assignment("c", 1, 1, 3, 0), architecture).unwrap();
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn custom_tail_drafts_from_a_draft_file_or_the_fused_block() {
+        let d = tempdir("custom-draft-args");
+        let tail = StageAssign {
+            engine_profile: Some(profile("q4_0", "q4_0", "on", "mtp", 1)),
+            custom_source: Some(Default::default()),
+            ..assignment("c", 1, 3, 3, 7001)
+        };
+        let args = arguments(&multi_file_config(&d), &tail).unwrap();
+        assert_eq!(flags(&args, "--mtp-model"), [d.join("draft.gguf").to_string_lossy().into_owned()]);
+        assert!(!args.contains(&"--mtp".to_string()));
+
+        let args = arguments(&cfg_test(&d), &tail).unwrap();
+        assert!(args.contains(&"--mtp".to_string()) && flags(&args, "--mtp-model").is_empty(), "{args:?}");
+
+        check_draft_architecture(&tail, "qwen4exp").unwrap();
+        assert!(check_draft_architecture(&tail, "llama").is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -2591,7 +2798,7 @@ pub(crate) mod tests {
         };
         let assign = assignment("c", 1, 3, 3, porta_libera().unwrap());
         let args = arguments(&cfg, &assign).unwrap();
-        let StageProcess { process: mut child, ready, .. } = start(&cfg, &args, &cfg.log_dir.join("reap.log"), false, None, false).await.unwrap();
+        let StageProcess { process: mut child, ready, .. } = start(&cfg, &args, &cfg.log_dir.join("reap.log"), false, None, false, false).await.unwrap();
         let pid = child.child.id().unwrap();
         tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap().unwrap();
         let stages = Stages::new(cfg);
@@ -2754,7 +2961,7 @@ exec sleep 60
         let mut config = cfg_test(&dir);
         config.env.push(("FAKE_STAGE_CLOSE_STDOUT".into(), "1".into()));
         let args = arguments(&config, &assignment("c", 1, 1, 2, 0)).unwrap();
-        let StageProcess { process: mut child, .. } = start(&config, &args, &dir.join("head.log"), true, None, false).await.unwrap();
+        let StageProcess { process: mut child, .. } = start(&config, &args, &dir.join("head.log"), true, None, false, false).await.unwrap();
         let stdout = child.child.stdout.take().unwrap();
         let stdin = child.child.stdin.take().unwrap();
         let (reader, writer, buf) = head_ready(stdout, stdin).await.unwrap();
@@ -3121,6 +3328,7 @@ mod real_tests {
                 CapStage { index: 1, node_id: "n_testa".into(), model_sha256: sha.clone(), layer_start: 0, layer_end: 6 },
                 CapStage { index: 2, node_id: "n_coda".into(), model_sha256: sha.clone(), layer_start: 6, layer_end: -1 },
             ],
+            room_id: String::new(),
         };
         let body = c.encode_to_vec();
         let capability = SignedCapability { signature: firma.sign(&body).as_ref().to_vec(), body, key_id: "test".into() }.encode_to_vec();

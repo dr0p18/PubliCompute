@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::{
     chat::{terminal, Account, HttpError, NOT_LOGGED_IN},
     sock::{self, RequestError, Socket},
-    status::{gib, CacheEntry},
+    status::{gib, CacheEntry, RoomLimits},
 };
 
 const QWEN: &str = "qwen4-35b-a3b";
@@ -20,6 +20,7 @@ const QWEN_QUANT: &str = "Q4_K";
 const LEAVE_FIRST: &str = "already in a custom room; run publicompute custom leave first";
 const CLEAN_REMINDER: &str = "Run publicompute custom clean to review downloaded files.";
 const ROTATE_REMINDER: &str = "Run publicompute custom rotate-code to get a new invite code.";
+const DEFAULT_MAX_RTT_MS: u32 = 60;
 
 #[derive(Deserialize)]
 pub(crate) struct Model {
@@ -28,7 +29,7 @@ pub(crate) struct Model {
     display_name: String,
     pub(crate) architecture: String,
     repo: Option<String>,
-    quantization: String,
+    pub(crate) quantization: String,
     license: String,
     total_bytes: u64,
 }
@@ -54,12 +55,98 @@ impl Model {
     }
 }
 
+#[derive(Deserialize, Default)]
+struct Estimate {
+    tok_s_one_user: f32,
+    tok_s_full: f32,
+}
+
+/// The creator's limits as the API returns them, with the values computed from the room's model.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Limits {
+    locality: String,
+    max_rtt_ms: u32,
+    min_vram_gib: u32,
+    recommended_min_vram_gib: Option<u32>,
+    estimate: Option<Estimate>,
+}
+
+impl Limits {
+    fn view(&self) -> RoomLimits {
+        let estimate = self.estimate.as_ref();
+        RoomLimits {
+            locality: self.locality.clone(),
+            max_rtt_ms: self.max_rtt_ms,
+            min_vram_gib: self.min_vram_gib,
+            recommended_min_vram_gib: self.recommended_min_vram_gib.unwrap_or(0),
+            est_tok_s_one_user: estimate.map_or(0.0, |e| e.tok_s_one_user),
+            est_tok_s_full: estimate.map_or(0.0, |e| e.tok_s_full),
+        }
+    }
+
+    fn lines(&self, account: &Account) -> String {
+        let view = self.view();
+        format!(
+            "Locality: {}\nRTT limit: {}\nMinimum VRAM: {}\nEstimate: {}",
+            account.text(&view.locality_text()),
+            view.rtt_text(),
+            view.vram_text(),
+            view.estimate_text()
+        )
+    }
+}
+
 #[derive(Deserialize)]
 struct Member {
     owner_id: String,
     role: String,
     #[serde(default)]
     you: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct RoomChain {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    stages: usize,
+    #[serde(default)]
+    seats: usize,
+    #[serde(default)]
+    busy_seats: usize,
+    #[serde(default)]
+    in_chain: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct RoomQueueRegion {
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    queued_members: usize,
+    #[serde(default)]
+    queued_nodes: usize,
+}
+
+#[derive(Deserialize, Default)]
+struct RoomQueue {
+    #[serde(default)]
+    total_members: usize,
+    #[serde(default)]
+    total_nodes: usize,
+    #[serde(default)]
+    regions: Vec<RoomQueueRegion>,
+    #[serde(default)]
+    your_position: usize,
+    #[serde(default)]
+    your_region: String,
+    #[serde(default)]
+    your_region_size: usize,
 }
 
 #[derive(Deserialize)]
@@ -69,7 +156,13 @@ pub(crate) struct Room {
     role: String,
     ctx_per_slot: u32,
     members: Vec<Member>,
+    #[serde(default)]
+    chains: Vec<RoomChain>,
+    #[serde(default)]
+    queue: RoomQueue,
     code: Option<String>,
+    #[serde(flatten)]
+    limits: Limits,
 }
 
 impl Room {
@@ -93,7 +186,25 @@ struct Preview {
     estimated_stage_bytes: Vec<u64>,
     ctx_per_slot: u32,
     member_count: usize,
+    #[serde(default)]
+    active_chains: usize,
+    #[serde(default)]
+    regions: Vec<String>,
+    #[serde(default)]
+    queue_len: usize,
+    #[serde(default)]
+    your_vram_gib: Option<f64>,
+    #[serde(default)]
+    vram_ok: Option<bool>,
+    #[serde(default)]
+    vram_warning: String,
     responsibility: String,
+    #[serde(flatten)]
+    limits: Limits,
+    /// Measured round trip from this account's card to the room; absent when it could not be measured.
+    rtt_ms: Option<f64>,
+    #[serde(default)]
+    rtt_warning: String,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +249,10 @@ pub(crate) fn error_text(error: &HttpError) -> String {
         (404, "unknown_url" | "") => "this server does not support custom rooms".into(),
         (422, "missing_ple_shard") if message.is_empty() => "Add --head-shard <url>.".into(),
         (422, "missing_ple_shard") => format!("{message} Add --head-shard <url>."),
+        (422, "invalid_mtp_sidecar") if message.is_empty() => {
+            "The server rejected the MTP sidecar. Check --mtp-url.".into()
+        }
+        (422, "invalid_mtp_sidecar") => format!("{message} Check --mtp-url."),
         (422, "unsupported_architecture") if !message.is_empty() => message.clone(),
         _ => error.message(),
     }
@@ -218,6 +333,11 @@ impl<'a> Options<'a> {
                 }
                 "--yes" if !options.yes => options.yes = true,
                 "--api" | "--yes" => return Err("options must appear once".into()),
+                // Keep the value next to its flag, so a global flag between them is not skipped over.
+                "--head-shard" | "--mtp-url" => {
+                    options.args.push(arg);
+                    options.args.extend(args.next());
+                }
                 _ => options.args.push(arg),
             }
         }
@@ -238,17 +358,24 @@ pub(crate) fn run(socket: &Socket, args: &[String]) -> Result<String, String> {
         return Ok(concat!(
             "usage: publicompute custom [--api URL]\n",
             "       publicompute custom create <qwen4|URL> [--ctx 32k|64k|100k] [--head-shard URL]\n",
+            "                                  [--mtp-url URL]\n",
+            "                                  [--locality NAME] [--max-rtt MS] [--min-vram GIB] [--yes]\n",
+            "       publicompute custom limits [--locality NAME] [--max-rtt MS] [--min-vram GIB]\n",
             "       publicompute custom join [CODE|--code-stdin] [--yes]\n",
             "       publicompute custom leave|delete [--yes]\n",
             "       publicompute custom kick <member> [--yes]\n",
             "       publicompute custom rotate-code\n",
-            "       publicompute custom clean [list|keep [fp]|delete [fp]] [--yes]",
+            "       publicompute custom clean [list|keep [fp]|delete [fp]] [--yes]\n",
+            "\n",
+            "--mtp-url registers an MTP sidecar source for a custom Qwen4 model, with or without\n",
+            "--head-shard. Custom rooms do not currently activate it.",
         ).into());
     }
     let account = Account::open(options.api)?;
     match args {
         [] if !options.yes => room_status(socket, &account),
-        ["create", source, flags @ ..] if !options.yes => create(socket, &account, source, flags),
+        ["create", source, flags @ ..] => create(socket, &account, source, flags, options.yes),
+        ["limits", flags @ ..] => limits(&account, flags, options.yes),
         ["join", code @ ..] => join(socket, &account, code, options.yes),
         ["leave"] | ["delete"] => leave_or_delete(&account, args[0], options.yes),
         ["kick", member] => kick(&account, member, options.yes),
@@ -276,10 +403,10 @@ fn room_status(socket: &Socket, account: &Account) -> Result<String, String> {
                 Ok(models) => models
                     .iter()
                     .find(|model| model.room_id.as_deref() == Some(&room.id))
-                    .and_then(|model| model.availability.open.as_deref())
+                    .and_then(|model| model.availability.room.as_deref())
                     .map_or_else(
                         || "room model unavailable in the catalog".into(),
-                        |open| account.text(open),
+                        |availability| account.text(availability),
                     ),
                 Err(error) => error,
             },
@@ -292,10 +419,68 @@ fn room_status(socket: &Socket, account: &Account) -> Result<String, String> {
         format!("Quantization: {}", account.text(&room.model.quantization)),
         format!("License: {}", account.text(&room.model.license)),
         format!("Context per slot: {} tokens", room.ctx_per_slot),
+        room.limits.lines(account),
         format!("Role: {}", account.text(&room.role)),
         format!("Chain: {chain}"),
-        "Members:".into(),
     ];
+    if !room.chains.is_empty() {
+        lines.push(format!("Chains ({}):", room.chains.len()));
+        for c in &room.chains {
+            let region = if c.region.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", account.text(&c.region))
+            };
+            let yours = if c.in_chain { " (your stage)" } else { "" };
+            lines.push(format!(
+                "  {}{region}: {}, {} stages, {}/{} seats{yours}",
+                account.text(&c.id),
+                account.text(&c.state),
+                c.stages,
+                c.busy_seats,
+                c.seats
+            ));
+        }
+    }
+    if room.queue.total_members > 0 {
+        let plural = |n: usize, one: &str, many: &str| {
+            format!("{n} {}", if n == 1 { one } else { many })
+        };
+        let mut summary = format!(
+            "Queue: {} ({})",
+            plural(room.queue.total_members, "member", "members"),
+            plural(room.queue.total_nodes, "card", "cards")
+        );
+        if !room.queue.regions.is_empty() {
+            let parts: Vec<String> = room
+                .queue
+                .regions
+                .iter()
+                .map(|r| {
+                    let reg = if r.region.is_empty() {
+                        "unknown".into()
+                    } else {
+                        account.text(&r.region)
+                    };
+                    format!("{reg}: {} ({})", r.queued_members, plural(r.queued_nodes, "card", "cards"))
+                })
+                .collect();
+            summary.push_str(&format!(" — {}", parts.join(", ")));
+        }
+        lines.push(summary);
+        if room.queue.your_position > 0 && room.queue.your_region_size > 0 {
+            let region = if room.queue.your_region.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", account.text(&room.queue.your_region))
+            };
+            lines.push(format!(
+                "Your queue position: #{} of {}{region}",
+                room.queue.your_position, room.queue.your_region_size
+            ));
+        }
+    }
+    lines.push("Members:".into());
     lines.extend(room.members.iter().map(|member| {
         format!(
             "  {} ({}){}",
@@ -326,10 +511,104 @@ fn prepare_qwen(socket: &Socket, account: &Account, quant: &str) -> Result<(), S
         return Ok(());
     }
     eprintln!("The room will wait for the local Qwen4 weights. An API rejection can leave the model change running.");
-    let reply = sock::set_preference(socket, Some(QWEN), Some(quant), None)
+    let reply = sock::set_preference(socket, Some(QWEN), Some(quant), None, false)
         .map_err(|error| account.text(&error))?;
     eprintln!("{}", account.text(&preference_text(&reply, Some(QWEN))?));
     Ok(())
+}
+
+/// Limit flags shared by `custom create` and `custom limits`; unset ones keep the room's value or the default.
+#[derive(Default)]
+struct LimitFlags {
+    locality: Option<String>,
+    max_rtt: Option<u32>,
+    min_vram: Option<u32>,
+}
+
+impl LimitFlags {
+    fn is_empty(&self) -> bool {
+        self.locality.is_none() && self.max_rtt.is_none() && self.min_vram.is_none()
+    }
+
+    /// Takes `flag` and its value if it is a limit flag; false if it is some other flag.
+    fn take<'a>(&mut self, flag: &str, flags: &mut impl Iterator<Item = &'a str>) -> Result<bool, String> {
+        match flag {
+            "--locality" if self.locality.is_none() => {
+                self.locality = Some(valid_locality(flags.next().ok_or("--locality needs a name")?)?)
+            }
+            "--max-rtt" if self.max_rtt.is_none() => {
+                self.max_rtt = Some(number("--max-rtt", flags.next(), 15, 150)?)
+            }
+            "--min-vram" if self.min_vram.is_none() => {
+                self.min_vram = Some(number("--min-vram", flags.next(), 0, 256)?)
+            }
+            "--locality" | "--max-rtt" | "--min-vram" => return Err(format!("{flag} must appear once")),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn put(&self, body: &mut Value) {
+        if let Some(locality) = &self.locality {
+            body["locality"] = json!(locality);
+        }
+        if let Some(rtt) = self.max_rtt {
+            body["max_rtt_ms"] = json!(rtt);
+        }
+        if let Some(vram) = self.min_vram {
+            body["min_vram_gib"] = json!(vram);
+        }
+    }
+
+    /// Asks for each limit on a terminal. Enter keeps `current`; `recommended` is only shown.
+    fn ask(current: &Limits) -> Result<Self, String> {
+        let rtt = if current.max_rtt_ms == 0 { DEFAULT_MAX_RTT_MS } else { current.max_rtt_ms };
+        let locality = choice(&format!(
+            "Locality label, up to 16 letters, digits or dashes (optional) [{}]: ",
+            if current.locality.is_empty() { "none" } else { &current.locality }
+        ))?;
+        let locality = if locality.is_empty() { None } else { Some(valid_locality(&locality)?) };
+        let max_rtt = ask_number(&format!("Maximum RTT between cards, 15-150 ms [{rtt}]: "), rtt, 15, 150)?;
+        let hint = current
+            .recommended_min_vram_gib
+            .map_or(String::new(), |rec| format!(", recommended {rec}"));
+        let min_vram = ask_number(
+            &format!("Minimum total VRAM per member, 0-256 GiB [{}{hint}]: ", current.min_vram_gib),
+            current.min_vram_gib,
+            0,
+            256,
+        )?;
+        Ok(Self { locality, max_rtt: Some(max_rtt), min_vram: Some(min_vram) })
+    }
+}
+
+fn number(flag: &str, value: Option<&str>, min: u32, max: u32) -> Result<u32, String> {
+    value
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| (min..=max).contains(v))
+        .ok_or_else(|| format!("{flag} must be a number from {min} to {max}"))
+}
+
+/// A blank or flag-like value means the URL was forgotten, so it is never sent to the server.
+fn url_value<'a>(flag: &str, value: Option<&'a str>) -> Result<&'a str, String> {
+    value
+        .filter(|url| !url.trim().is_empty() && !url.trim_start().starts_with('-'))
+        .ok_or_else(|| format!("{flag} needs a URL"))
+}
+
+fn ask_number(prompt: &str, default: u32, min: u32, max: u32) -> Result<u32, String> {
+    match choice(prompt)?.as_str() {
+        "" => Ok(default),
+        answer => number("the answer", Some(answer), min, max),
+    }
+}
+
+fn valid_locality(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.len() > 16 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("the locality is at most 16 letters, digits or dashes".into());
+    }
+    Ok(name.to_ascii_uppercase())
 }
 
 fn create(
@@ -337,11 +616,22 @@ fn create(
     account: &Account,
     source: &str,
     flags: &[&str],
+    yes: bool,
 ) -> Result<String, String> {
+    if source.starts_with('-') {
+        return Err(
+            "put qwen4 or the model URL right after create; see publicompute custom --help".into(),
+        );
+    }
     let mut context = None;
     let mut head_shard = None;
+    let mut mtp_url = None;
+    let mut limit_flags = LimitFlags::default();
     let mut flags = flags.iter().copied();
     while let Some(flag) = flags.next() {
+        if limit_flags.take(flag, &mut flags)? {
+            continue;
+        }
         match flag {
             "--ctx" if context.is_none() => {
                 context = Some(match flags.next() {
@@ -352,19 +642,22 @@ fn create(
                 })
             }
             "--head-shard" if head_shard.is_none() => {
-                head_shard = Some(flags.next().ok_or("--head-shard needs a URL")?)
+                head_shard = Some(url_value(flag, flags.next())?)
             }
+            "--mtp-url" if mtp_url.is_none() => mtp_url = Some(url_value(flag, flags.next())?),
+            "--head-shard" | "--mtp-url" => return Err(format!("{flag} must appear once")),
             _ => return Err("invalid create option; see publicompute custom --help".into()),
         }
     }
     let standard = normalize_model(source) == QWEN;
-    if standard && (context.is_some() || head_shard.is_some()) {
+    if standard && (context.is_some() || head_shard.is_some() || mtp_url.is_some()) {
         return Err(
-            "Qwen4 uses the standard context and weights. Omit --ctx and --head-shard.".into(),
+            "Qwen4 uses the standard context and weights. Omit --ctx, --head-shard and --mtp-url."
+                .into(),
         );
     }
     check_outside_room(account)?;
-    let body = if standard {
+    let mut body = if standard {
         prepare_qwen(socket, account, QWEN_QUANT)?;
         json!({"standard_model_id": QWEN})
     } else {
@@ -375,17 +668,64 @@ fn create(
         if let Some(shard) = head_shard {
             body["head_shard_url"] = json!(shard);
         }
+        if let Some(url) = mtp_url {
+            body["mtp_shard_url"] = json!(url);
+        }
         body
     };
-    let room: Room = mutate(account, "/v1/custom/rooms", body, true, None)?;
+    limit_flags.put(&mut body);
+    let mut room: Room = mutate(account, "/v1/custom/rooms", body, true, None)?;
+    let code = invitation(account, room.code.as_deref().unwrap_or_default())?;
+    // The recommended value depends on the model, so the questions come after the room exists.
+    let mut note = String::new();
+    if limit_flags.is_empty() && !yes && io::stdin().is_terminal() {
+        match LimitFlags::ask(&room.limits).and_then(|answers| {
+            let mut body = json!({"expected_room_id": room.id});
+            answers.put(&mut body);
+            mutate::<Room>(account, "/v1/custom/limits", body, false, None)
+        }) {
+            Ok(updated) => room.limits = updated.limits,
+            Err(error) => note = format!("\nLimits not changed: {error}\nRun publicompute custom limits to set them."),
+        }
+    }
+    let sidecar = if mtp_url.is_some() {
+        "\nMTP sidecar: source registered. Custom rooms do not currently activate it."
+    } else {
+        ""
+    };
     Ok(format!(
-        "Created {}\nArchitecture: {}\nLicense: {}\nSize: {}\n{}",
+        "Created {}\nArchitecture: {}\nLicense: {}\nSize: {}\n{}{sidecar}\n{code}{note}",
         room.label(account),
         account.text(&room.model.architecture),
         account.text(&room.model.license),
         size(room.model.total_bytes),
-        invitation(account, room.code.as_deref().unwrap_or_default())?
+        room.limits.lines(account),
     ))
+}
+
+fn limits(account: &Account, flags: &[&str], yes: bool) -> Result<String, String> {
+    let mut given = LimitFlags::default();
+    let mut flags = flags.iter().copied();
+    while let Some(flag) = flags.next() {
+        if !given.take(flag, &mut flags)? {
+            return Err("invalid limits option; see publicompute custom --help".into());
+        }
+    }
+    let room = current_room(account)?;
+    if !room.creator() {
+        return Err("only the room creator can change its limits".into());
+    }
+    if given.is_empty() {
+        if yes || !io::stdin().is_terminal() {
+            return Err("pass --locality, --max-rtt or --min-vram".into());
+        }
+        println!("{}", room.limits.lines(account));
+        given = LimitFlags::ask(&room.limits)?;
+    }
+    let mut body = json!({"expected_room_id": room.id});
+    given.put(&mut body);
+    let updated: Room = mutate(account, "/v1/custom/limits", body, false, None)?;
+    Ok(format!("Updated limits of {}\n{}", updated.label(account), updated.limits.lines(account)))
 }
 
 fn invitation(account: &Account, code: &str) -> Result<String, String> {
@@ -450,6 +790,35 @@ fn join(socket: &Socket, account: &Account, args: &[&str], yes: bool) -> Result<
         preview.member_count,
         account.text(&preview.responsibility)
     );
+    println!("{}", preview.limits.lines(account));
+    if preview.active_chains > 0 || preview.queue_len > 0 || !preview.regions.is_empty() {
+        let regions = if preview.regions.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = preview.regions.iter().map(|r| account.text(r)).collect();
+            format!(" ({})", names.join(", "))
+        };
+        println!("Active chains: {}{regions}", preview.active_chains);
+        println!("Queued members: {}", preview.queue_len);
+    }
+    if let Some(vram) = preview.your_vram_gib {
+        let note = if preview.vram_ok == Some(true) && preview.limits.min_vram_gib > 0 {
+            " (meets minimum)"
+        } else {
+            ""
+        };
+        println!("Your GPU memory: {vram:.0} GiB{note}");
+    }
+    if !preview.vram_warning.is_empty() {
+        println!("VRAM warning: {}", account.text(&preview.vram_warning));
+    }
+    match preview.rtt_ms {
+        Some(ms) => println!("RTT to room: {ms:.0} ms (limit {} ms)", preview.limits.max_rtt_ms),
+        None if !preview.rtt_warning.is_empty() => {
+            println!("RTT to room: not measured. {}", account.text(&preview.rtt_warning))
+        }
+        None => println!("RTT to room: not measured"),
+    }
     let standard = preview.model.id == QWEN && preview.model.kind == "standard";
     if standard {
         println!("Full local download: {}", size(preview.model.total_bytes));
@@ -586,6 +955,7 @@ pub(crate) fn preference(
     let mut args = options.args.iter().copied();
     let mut quant = None;
     let mut sha = None;
+    let mut force = false;
     let model = if use_model {
         let model = args
             .next()
@@ -599,6 +969,8 @@ pub(crate) fn preference(
                 "--weights-sha256" if sha.is_none() => {
                     sha = Some(args.next().ok_or("--weights-sha256 needs a value")?)
                 }
+                // Download even when the line is below the network standard.
+                "--force" if !force => force = true,
                 _ => return Err("invalid use option".into()),
             }
         }
@@ -618,11 +990,7 @@ pub(crate) fn preference(
             Err(error) if error.unauthorized() && local_room.is_some() => {
                 return Err(NOT_LOGGED_IN.into())
             }
-            Err(error)
-                if error.unauthorized()
-                    || error.is(409, "owner_required")
-                    || error.unsupported_custom() =>
-            {
+            Err(error) if error.unauthorized() || error.is(409, "owner_required") => {
                 None
             }
             Err(error) => return Err(error_text(&error)),
@@ -671,12 +1039,12 @@ pub(crate) fn preference(
         }
         let verb = if room.creator() { "Deleted" } else { "Left" };
         let label = room.label(account);
-        let accepted = match sock::set_preference(socket, model, quant, sha)
+        let accepted = match sock::set_preference(socket, model, quant, sha, force)
             .and_then(|reply| preference_text(&reply, model))
         {
             Ok(text) => account.text(&text),
             Err(error) => {
-                let retry = account.text(&retry_preference_command(model, quant, sha));
+                let retry = account.text(&retry_preference_command(model, quant, sha, force));
                 return Err(format!(
                     "{verb} {label}, but could not update the agent preference: {}. Run {retry} to retry.",
                     account.text(&error),
@@ -685,7 +1053,7 @@ pub(crate) fn preference(
         };
         return Ok(format!("{accepted}\n{verb} {label}. {CLEAN_REMINDER}"));
     }
-    let reply = sock::set_preference(socket, model, quant, sha)?;
+    let reply = sock::set_preference(socket, model, quant, sha, force)?;
     Ok(match model {
         Some(model) => {
             terminal::single_line(&crate::use_reply_text(&reply, model)).into_owned()
@@ -773,6 +1141,7 @@ fn retry_preference_command(
     model: Option<&str>,
     quant: Option<&str>,
     sha: Option<&str>,
+    force: bool,
 ) -> String {
     let Some(model) = model else {
         return "publicompute free".into();
@@ -783,6 +1152,9 @@ fn retry_preference_command(
     }
     if let Some(sha) = sha {
         command.push_str(&format!(" --weights-sha256 {sha}"));
+    }
+    if force {
+        command.push_str(" --force");
     }
     command
 }

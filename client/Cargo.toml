@@ -1,6 +1,6 @@
 [package]
 name = "publicompute"
-version = "0.4.0"
+version = "0.5.0"
 description = "Command-line client for the PubliCompute agent"
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,7 @@ name = "publicompute"
 path = "src/main.rs"
 
 [dependencies]
+publicompute-proto = { path = "../proto/rust" }
 serde.workspace = true
 serde_json.workspace = true
 crossterm = "0.28"
@@ -22,4 +23,6 @@ signal-hook = "0.3"
 ureq = { version = "3.5.2", default-features = false, features = ["json", "rustls"] }
 
 [dev-dependencies]
+# Plays the coordinator and the head in the private chat tests.
+ring = "0.17.14"
 tempfile = "3"

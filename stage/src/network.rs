@@ -45,6 +45,10 @@ fn security() -> Option<Arc<StageSecurity>> {
     SICUREZZA.get().cloned()
 }
 
+pub(crate) fn private_room() -> bool {
+    SICUREZZA.get().is_some_and(|security| security.private_room())
+}
+
 /// Maximum accepted connections still waiting for `Hello`. Close any excess immediately.
 pub const HELLO_PENDENTI_MAX: usize = 64;
 

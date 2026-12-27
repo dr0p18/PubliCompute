@@ -93,7 +93,7 @@ message Welcome {
   google.protobuf.Duration heartbeat_interval = 3;
   // Used to estimate the offset between coordinator and node clocks.
   google.protobuf.Timestamp server_time = 4;
-  // The coordinator requires this agent release.
+  // Oldest agent release the coordinator accepts.
   string min_agent_version = 5;
   // Ed25519 key for verifying signed chain capabilities. Empty means the
   // coordinator does not advertise a signing key.
@@ -102,6 +102,9 @@ message Welcome {
   publicompute.common.v1.ProtocolVersion protocol_version = 7;
   // Allows the agent to send the peer probe replies it advertised in Hello.
   bool peer_probes = 8;
+  // Newest agent release the coordinator accepts. Between min_agent_version
+  // and this one the node keeps serving and may update when it wants.
+  string latest_agent_version = 9;
 }
 
 message Goodbye {
@@ -169,6 +172,8 @@ message CachedCustomStage {
   bool has_ple = 6;
   string commit_sha = 7;
   string header_sha256 = 8;
+  // True when the cached tail file fuses the draft block into the trunk weights.
+  bool include_mtp = 9;
 }
 
 message InstalledModel {
@@ -294,6 +299,9 @@ enum AgentFeature {
   // f16/f16/auto/none/0, which is what such a node already does.
   AGENT_FEATURE_STAGE_ENGINE_PROFILE = 9;
   AGENT_FEATURE_CUSTOM_PARTIAL_DOWNLOAD = 10;
+  // Required on every stage of a private room chain, because each one handles
+  // data derived from end-to-end encrypted turns.
+  AGENT_FEATURE_ROOM_E2E_V1 = 11;
 }
 
 enum ContributionMode {
@@ -345,6 +353,20 @@ message ContributionStatus {
   // message again whenever it changes, so it must not change on every pass.
   string detail = 8;
   string room_id = 9;
+  RoomLimits room_limits = 10; // Only for a private room.
+  uint32 room_active_chains = 11; // Active (ready and not draining) chains in the private room.
+  uint32 room_queue_position = 12; // 1-based FIFO position of the member in its region's queue (0 if in a chain or not queued).
+  uint32 room_queue_size = 13; // Distinct members queued in the node's region for the room (0 if not queued).
+}
+
+// The quality limits chosen by the creator of a private room, with the values the model gives them.
+message RoomLimits {
+  string locality = 1;
+  uint32 max_rtt_ms = 2;
+  uint32 min_vram_gib = 3;
+  uint32 recommended_min_vram_gib = 4; // Zero when the model has no data.
+  float est_tok_s_one_user = 5;        // Per user with one user. Zero when unknown.
+  float est_tok_s_full = 6;            // Per user with every seat taken. Zero when unknown.
 }
 
 enum ModelRole {

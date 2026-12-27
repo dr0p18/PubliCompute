@@ -189,7 +189,7 @@ impl PromptInput {
                     };
                     let fingerprint = assistant_fingerprint(&assistant.text, &assistant.calls);
                     let replay = cache.lock().unwrap().replay(
-                        history.context,
+                        history.context.clone(),
                         &assistant.text,
                         &assistant.calls,
                         thinking,
@@ -363,6 +363,7 @@ pub(super) fn count_tokens(
     body: &[u8],
     response: &mut Response<'_>,
 ) -> Result<(), Error> {
+    super::http::check_target(body)?;
     let input: PromptInput = parse(body)?;
     input.model(state)?;
     let tokens = input.count_tokens()?;
@@ -378,9 +379,13 @@ pub(super) fn complete(
     body: &[u8],
     response: &mut Response<'_>,
 ) -> Result<(), Error> {
+    super::http::check_target(body)?;
     let input: Input = parse(body)?;
-    let model = input.prompt.model(state)?;
-    let tools = input.prompt.tools(state.verbose)?;
+    if input.prompt.model.is_empty() {
+        return Err(Error::invalid("model must be a nonempty string."));
+    }
+    let model = state.chat_model(Some(&input.prompt.model), agent)?;
+    let tools = input.prompt.tools(state.verbose && model.target.room_id().is_none())?;
     let prompt = input.prepare(&model, &tools, &state.cache, state.strip_thinking)?;
     let mode = if matches!(input.thinking, Some(ThinkingMode::Disabled)) {
         ReasoningMode::Hide
@@ -687,15 +692,15 @@ mod tests {
 
     fn model() -> Model {
         Model {
-            id: "qwen4-35b-a3b".into(),
-            room_id: None,
+            target: crate::room_chat::Target::Public("qwen4-35b-a3b".into()),
             architecture: None,
+            scope: Default::default(),
         }
     }
 
     fn input(fields: Value) -> Input {
         let mut request = json!({
-            "model": model().id, "max_tokens": 64,
+            "model": model().id(), "max_tokens": 64,
             "messages": [{"role": "user", "content": "hello"}],
         });
         request
@@ -708,7 +713,8 @@ mod tests {
     fn upstream(input: &Input, cache: &Mutex<TranscriptCache>, strip: bool) -> Value {
         let tools = input.prompt.tools(false).unwrap();
         let prompt = input.prepare(&model(), &tools, cache, strip).unwrap();
-        serde_json::from_slice(&prompt.body).unwrap()
+        let super::super::prompt::Request::Public(body) = prompt.request else { panic!("expected a public request"); };
+        serde_json::from_slice(&body).unwrap()
     }
 
     #[test]
@@ -725,7 +731,7 @@ mod tests {
             assert_eq!(
                 upstream(&input, &Mutex::default(), false),
                 json!({
-                    "model": model().id, "stream": true, "max_tokens": 64,
+                    "model": model().id(), "stream": true, "max_tokens": 64,
                     "temperature": 0.4, "top_p": 0.9, "top_k": 27, "stop": ["a", "b", "c", "d"],
                     "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hello"}],
                 })

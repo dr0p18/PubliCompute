@@ -64,8 +64,8 @@ message StageEngineProfile {
   string cache_type_k = 1;           // "f16", "q8_0" or "q4_0".
   string cache_type_v = 2;           // "f16", "q8_0" or "q4_0". Quantized V requires flash attention.
   string flash_attn = 3;             // "auto", "on" or "off".
-  string draft_source = 4;           // "none" or "mtp".
-  optional uint32 draft_max_tokens = 5;  // 0 with "none", 1 with "mtp".
+  string draft_source = 4;           // "none", "mtp" or "ngram" (custom chains only).
+  optional uint32 draft_max_tokens = 5;  // 0 with "none", 1 to 4 with "mtp", 8 with "ngram".
 }
 
 message StageRelease {
@@ -109,6 +109,8 @@ message ChainCapability {
   uint64 assign_epoch = 2;
   int64  expires_unix = 3;       // Unix seconds.
   repeated CapStage stages = 4;  // Ordered from the head at index 1.
+  // Signed so a stage of one room cannot be reused for another. Empty for public chains.
+  string room_id = 5;
 }
 
 message CapStage {

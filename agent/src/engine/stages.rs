@@ -29,7 +29,7 @@ use crate::stages::{HeadConnection, OutgoingLink, Stages};
 
 /// Map the request's temperature, seed and sampling cutoffs to the head service protocol.
 fn campionamento_testa(s: &SamplingParams) -> pb::Sampling {
-    pb::Sampling { temperature: s.temperature, seed: s.seed, top_p: s.top_p, top_k: s.top_k }
+    pb::Sampling { temperature: s.temperature, seed: s.seed, top_p: s.top_p, top_k: s.top_k, ignore_eos: false }
 }
 
 /// Default generation limit when the request omits one.

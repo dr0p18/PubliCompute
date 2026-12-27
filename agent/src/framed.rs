@@ -9,17 +9,28 @@ use std::time::Duration;
 pub struct FrameReader {
     recv: quinn::RecvStream,
     buf: BytesMut,
+    max_frame: usize,
 }
 
 impl FrameReader {
     pub fn new(recv: quinn::RecvStream) -> Self {
-        Self { recv, buf: BytesMut::with_capacity(16 << 10) }
+        Self { recv, buf: BytesMut::with_capacity(16 << 10), max_frame: wire::MAX_FRAME_SIZE }
+    }
+
+    pub fn room(recv: quinn::RecvStream) -> Self {
+        Self { max_frame: (32 << 10) + 64, ..Self::new(recv) }
     }
 
     /// Read the next frame. Return None at clean EOF and an error on a truncated frame.
     pub async fn read<M: Message + Default>(&mut self) -> Result<Option<M>> {
         let mut tmp = [0u8; 16 << 10];
         loop {
+            if self.max_frame != wire::MAX_FRAME_SIZE {
+                let mut prefix = &self.buf[..];
+                if prost::encoding::decode_varint(&mut prefix).is_ok_and(|len| len > self.max_frame as u64) {
+                    bail!("room work frame exceeds its size limit");
+                }
+            }
             if let Some(m) = wire::try_decode_frame(&mut self.buf)? {
                 return Ok(Some(m));
             }

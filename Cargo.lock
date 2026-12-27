@@ -2968,11 +2968,13 @@ dependencies = [
 
 [[package]]
 name = "publicompute"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crossterm",
  "getrandom 0.4.3",
  "httpdate",
+ "publicompute-proto",
+ "ring",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -2984,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "publicompute-agent"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3016,29 +3018,36 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
+ "x509-parser",
 ]
 
 [[package]]
 name = "publicompute-llama-sys"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bindgen",
 ]
 
 [[package]]
 name = "publicompute-proto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "prost",
  "prost-build",
  "prost-types",
  "protox",
+ "rcgen",
+ "ring",
+ "serde",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]
 name = "publicompute-stage"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "prost",

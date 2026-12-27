@@ -40,6 +40,71 @@ pub struct Contribution {
     pub detail: String,
     /// Earliest time a preference change can take effect, in Unix seconds.
     pub stable_until: Option<i64>,
+    /// Quality limits of the private room, when the card is in one.
+    #[serde(default)]
+    pub room_limits: Option<RoomLimits>,
+    #[serde(default)]
+    pub room_active_chains: u32,
+    #[serde(default)]
+    pub room_queue_position: u32,
+    #[serde(default)]
+    pub room_queue_size: u32,
+}
+
+impl Contribution {
+    pub fn room_chains_text(&self) -> Option<String> {
+        (self.room_active_chains > 0).then(|| format!("{} active", self.room_active_chains))
+    }
+
+    pub fn room_queue_text(&self) -> Option<String> {
+        (self.room_queue_position > 0 && self.room_queue_size > 0)
+            .then(|| format!("#{} of {}", self.room_queue_position, self.room_queue_size))
+    }
+}
+
+/// Limits chosen by the room creator and the values the model gives them (zero = unknown).
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct RoomLimits {
+    #[serde(default)]
+    pub locality: String,
+    #[serde(default)]
+    pub max_rtt_ms: u32,
+    #[serde(default)]
+    pub min_vram_gib: u32,
+    #[serde(default)]
+    pub recommended_min_vram_gib: u32,
+    #[serde(default)]
+    pub est_tok_s_one_user: f32,
+    #[serde(default)]
+    pub est_tok_s_full: f32,
+}
+
+impl RoomLimits {
+    pub fn locality_text(&self) -> String {
+        if self.locality.is_empty() { "-".into() } else { single_line(&self.locality).into_owned() }
+    }
+
+    pub fn rtt_text(&self) -> String {
+        format!("{} ms", self.max_rtt_ms)
+    }
+
+    pub fn vram_text(&self) -> String {
+        match self.recommended_min_vram_gib {
+            0 => format!("{} GiB (recommended n/a)", self.min_vram_gib),
+            rec => format!("{} GiB (recommended {rec} GiB)", self.min_vram_gib),
+        }
+    }
+
+    pub fn estimate_text(&self) -> String {
+        if self.est_tok_s_one_user > 0.0 && self.est_tok_s_full > 0.0 {
+            format!(
+                "{:.1} tok/s with one user, {:.1} tok/s each with every seat taken",
+                self.est_tok_s_one_user, self.est_tok_s_full
+            )
+        } else {
+            "n/a".into()
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -100,8 +165,12 @@ pub(crate) fn gib(bytes: u64) -> f64 {
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Status {
+    #[serde(default)]
+    pub version: String,
     pub connected: bool,
     pub update_required: Option<String>,
+    #[serde(default)]
+    pub update_available: Option<String>,
     pub paused: bool,
     #[serde(default)]
     pub preference: Preference,
@@ -138,7 +207,26 @@ impl Status {
     }
 
     pub fn update_message(&self) -> Option<String> {
-        self.update_required.as_ref().map(|reason| format!("Update required: {} — run the installer again", single_line(reason)))
+        self.update_required.as_ref().map(|reason| format!("Update required: {} — run publicompute update", single_line(reason)))
+    }
+
+    pub fn update_available_line(&self) -> Option<String> {
+        let version = self.update_available.as_deref().filter(|_| self.update_required.is_none())?;
+        Some(format!("Update available: {} — run publicompute update", single_line(version)))
+    }
+
+    /// The release `publicompute update` installs. A blocked agent has no newest release, only the
+    /// coordinator's message, which ends with the release it accepts.
+    pub fn update_target(&self) -> Option<String> {
+        if let Some(version) = &self.update_available {
+            return Some(version.clone());
+        }
+        self.update_required.as_deref()?.split_whitespace().rev().find_map(|word| {
+            let word = word.trim_matches(|c: char| !c.is_ascii_digit());
+            let parts: Vec<&str> = word.split('.').collect();
+            let numeric = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (p.len() == 1 || !p.starts_with('0'));
+            (parts.len() == 3 && parts.iter().all(numeric)).then(|| word.to_owned())
+        })
     }
 
     pub fn download_line(&self) -> Option<String> {
@@ -192,6 +280,16 @@ pub const GPU_LOST: &str = "GPU not available: check the driver, then sudo syste
 pub fn status_text(status: &Status, now: u64) -> String {
     let (line, tone) = status_line(status);
     let mut text = if tone == Tone::Warn { format!("! {line}") } else { line };
+    if status.in_custom_room() {
+        if let Some(c) = &status.contribution {
+            if let Some(chains) = c.room_chains_text() {
+                text.push_str(&format!("\nroom chains: {chains}"));
+            }
+            if let Some(queue) = c.room_queue_text() {
+                text.push_str(&format!("\nroom queue: {queue} in region"));
+            }
+        }
+    }
     if let Some(detail) = status.download_line().filter(|_| !status.mirrors_custom_download()) {
         text.push('\n');
         text.push_str(&detail);
@@ -202,6 +300,10 @@ pub fn status_text(status: &Status, now: u64) -> String {
     }
     if let Some(error) = &status.model_error {
         text.push_str(&format!("\n! {}", single_line(error)));
+    }
+    if let Some(line) = status.update_available_line() {
+        text.push('\n');
+        text.push_str(&line);
     }
     let pending = status.pending_custom_cleanup.len();
     if pending > 0 {

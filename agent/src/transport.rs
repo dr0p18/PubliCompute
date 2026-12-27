@@ -30,6 +30,14 @@ impl Transport {
         Ok(Self { endpoint, ca: CertificateDer::from(ca_der), addr, server_name })
     }
 
+    pub fn address(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
     fn client_config(&self, id: Option<&Identity>) -> Result<quinn::ClientConfig> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.ca.clone()).context("invalid coordinator CA")?;

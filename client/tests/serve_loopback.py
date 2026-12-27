@@ -17,6 +17,8 @@ import threading
 import time
 import unittest
 
+from room_fixture import RoomFixture, TURNS
+
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = (Path(sys.argv.pop(1)).resolve()
@@ -87,21 +89,31 @@ class Coordinator(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Cookie") != f"pc_session={self.server.session}":
             return self.error(401, "unauthorized", "Sign in first.")
+        room = self.server.fixture
         if self.path == "/v1/models":
             data = [{"id": MODEL}, {"id": "public-other"}]
-            if self.server.room:
-                data.append({"id": CUSTOM_MODEL, "architecture": "qwen4exp", "room_id": ROOM})
+            if room:
+                data = [entry for entry in data if entry["id"] != room.model] + room.catalog()
             return self.send_json(200, {"object": "list", "data": data})
         if self.path == "/v1/custom":
-            return self.send_json(200, {"room": self.server.room})
+            return self.send_json(200, {"room": room.room() if room else None})
         self.error(404, "unknown_url", "Unknown path.")
 
+    def do_DELETE(self):
+        if not self.path.startswith(TURNS + "/") or self.headers.get("Cookie") != f"pc_session={self.server.session}":
+            return self.error(404, "unknown_url", "Unknown path.")
+        self.server.fixture.cancel(self)
+
     def do_POST(self):
+        if self.path.startswith(TURNS) and self.server.fixture:
+            return self.server.fixture.post(self)
         if self.path != PATH:
             return self.error(404, "unknown_url", "Unknown path.")
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         cookie = self.headers.get("Cookie")
         self.server.requests.append((cookie, body))
+        if self.headers.get("X-Chat-Mode") != "OPEN":
+            return self.error(400, "invalid_request", "The chat mode is missing.")
         if cookie != f"pc_session={self.server.session}":
             return self.error(401, "unauthorized", "Sign in again.")
         if not body.get("stream"):
@@ -184,12 +196,25 @@ class Coordinator(BaseHTTPRequestHandler):
             pass
 
 
-class ServeLoopback(unittest.TestCase):
+def tool_history(deltas):
+    """The assistant message a client sends back, reformatted the way clients do."""
+    assistant = {"role": "assistant",
+                 "reasoning_content": "".join(d.get("reasoning_content", "") for d in deltas).strip(),
+                 "content": "".join(d.get("content", "") for d in deltas).strip(),
+                 "tool_calls": [call.copy() for d in deltas for call in d.get("tool_calls", [])]}
+    for call in assistant["tool_calls"]:
+        del call["index"]
+        args = json.loads(call["function"]["arguments"])
+        call["function"]["arguments"] = json.dumps(dict(reversed(list(args.items()))), indent=2)
+    return assistant
+
+
+class Server(unittest.TestCase):
     def setUp(self):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT / "target")))
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), Coordinator)
         self.upstream.session = SESSION
-        self.upstream.room = None
+        self.upstream.fixture = None
         self.upstream.room_error = None
         self.upstream.requests = []
         self.upstream.holds = {}
@@ -281,6 +306,7 @@ class ServeLoopback(unittest.TestCase):
             events.append(payload)
         return events
 
+class ServeLoopback(Server):
     def test_discovery_host_origin_key_and_listen(self):
         for address in ("0.0.0.0:8421", "[::]:8421", "192.0.2.1:8421", "localhost:8421"):
             with self.subTest(address=address):
@@ -358,19 +384,13 @@ class ServeLoopback(unittest.TestCase):
         self.assertEqual(choices[-1]["finish_reason"], "tool_calls")
         self.assertTrue(all("usage" not in chunk for chunk in self.stream(raw)))
         deltas = [choice["delta"] for choice in choices]
-        assistant = {"role": "assistant",
-                     "reasoning_content": "".join(d.get("reasoning_content", "") for d in deltas).strip(),
-                     "content": "".join(d.get("content", "") for d in deltas).strip(),
-                     "tool_calls": [call.copy() for d in deltas for call in d.get("tool_calls", [])]}
-        self.assertEqual(assistant["content"], "Before the call.")
-        self.assertEqual(len(assistant["tool_calls"]), 2)
-        for index, call in enumerate(assistant["tool_calls"]):
-            self.assertEqual(call.pop("index"), index)
+        calls = [call for d in deltas for call in d.get("tool_calls", [])]
+        self.assertEqual([call["index"] for call in calls], [0, 1])
+        for index, call in enumerate(calls):
             self.assertRegex(call["id"], r"^call_[0-9a-f]{16}$")
-            args = json.loads(call["function"]["arguments"])
-            self.assertEqual(args["code"], CODE if index == 0 else "another")
-            args["z"] = dict(reversed(list(args["z"].items())))
-            call["function"]["arguments"] = json.dumps(dict(reversed(list(args.items()))), indent=2)
+            self.assertEqual(json.loads(call["function"]["arguments"])["code"], CODE if index == 0 else "another")
+        assistant = tool_history(deltas)
+        self.assertEqual(assistant["content"], "Before the call.")
         first, second = [call["id"] for call in assistant["tool_calls"]]
         self.assertNotEqual(first, second)
         status, _, raw = self.request("POST", PATH, {"tools": TOOLS, "messages": [
@@ -486,7 +506,7 @@ class ServeLoopback(unittest.TestCase):
                 with self.assertRaises(OSError):
                     socket.create_connection(("127.0.0.1", self.port), timeout=0.5)
 
-    def test_session_redaction_and_reload_once(self):
+    def test_session_redaction_and_no_repost_after_login_changes(self):
         child, _ = self.start("-v")
         status, _, raw = self.chat("echo session", stream=True)
         self.assertEqual(status, 200)
@@ -496,48 +516,25 @@ class ServeLoopback(unittest.TestCase):
                          "pc_session=[redacted] previous=[redacted]")
         self.assertEqual("".join(c["delta"].get("reasoning_content", "") for c in choices), "[redacted]")
 
+        self.upstream.room_error = (401, "unauthorized")
+        status, _, raw = self.chat("plain")
+        self.assertEqual(status, 401, raw)
+        self.assertEqual(json.loads(raw)["error"]["type"], "authentication_error")
+        self.assertEqual(len(self.upstream.requests), 2)
+
+        self.upstream.room_error = None
         new_token = "new_session_secret"
         self.upstream.session = new_token
         self.write_session(new_token)
-        status, _, raw = self.chat("echo session")
-        self.assertEqual(status, 200, raw)
-        self.assertEqual([cookie for cookie, _ in self.upstream.requests],
-                         [f"pc_session={token}" for token in (SESSION, SESSION, new_token)])
-        self.assertNotIn(SESSION.encode(), raw)
-        self.assertNotIn(new_token.encode(), raw)
-        self.upstream.session = "not-on-disk"
-        status, _, raw = self.chat("echo session")
+        status, _, raw = self.chat("plain")
         self.assertEqual(status, 401, raw)
-        self.assertEqual(len(self.upstream.requests), 5)
-        self.assertEqual(json.loads(raw)["error"]["type"], "authentication_error")
+        self.assertIn("restart publicompute serve", json.loads(raw)["error"]["message"])
+        self.assertEqual(len(self.upstream.requests), 2)
         child.terminate()
         self.assertEqual(child.wait(timeout=3), 0)
         logs = child.stderr.read()
         self.assertNotIn(SESSION.encode(), logs)
         self.assertNotIn(new_token.encode(), logs)
-
-    def test_custom_room_binding_and_errors_without_fallback(self):
-        self.upstream.room = {"id": ROOM, "role": "member", "ctx_per_slot": 8192, "members": [],
-                              "model": {"id": CUSTOM_MODEL, "kind": "custom", "display_name": "Fixture",
-                                        "architecture": "qwen4exp", "quantization": "Q4", "license": "MIT",
-                                        "total_bytes": 100}}
-        _, startup = self.start()
-        self.assertNotIn("privacy: OPEN chain", startup)
-        status, _, raw = self.chat("private")
-        self.assertEqual(status, 200, raw)
-        self.assertEqual(self.upstream.requests[-1][1]["room_id"], ROOM)
-        self.assertEqual(self.upstream.requests[-1][1]["model"], CUSTOM_MODEL)
-
-        self.start("--room", ROOM, "--strict-model")
-        for code, error in ((403, "room_access_revoked"), (503, "room_chain_not_ready")):
-            self.upstream.room_error = (code, error)
-            status, _, raw = self.chat("private", model=CUSTOM_MODEL, stream=True)
-            self.assertEqual(status, code)
-            self.assertEqual(json.loads(raw)["error"]["code"], error)
-        status, _, raw = self.chat("private", model="public-other")
-        self.assertEqual(status, 404, raw)
-        self.assertEqual(len(self.upstream.requests), 3)
-        self.assertTrue(all(body["room_id"] == ROOM for _, body in self.upstream.requests))
 
     def test_anthropic_stream_and_exact_transcript_replay(self):
         _, startup = self.start("-v")
@@ -705,10 +702,8 @@ class ServeLoopback(unittest.TestCase):
             self.assertIn("Images and documents", json.loads(raw)["error"]["message"])
         self.assertEqual(self.upstream.requests, [])
 
-    def test_anthropic_upstream_errors_and_private_room_binding(self):
-        _, startup = self.start("--room", ROOM, "--model", CUSTOM_MODEL)
-        self.assertIn(f"model {CUSTOM_MODEL}, room {ROOM}", startup)
-        self.assertNotIn("privacy: OPEN chain", startup)
+    def test_anthropic_upstream_errors(self):
+        self.start()
         cases = [
             (503, "network_full", 529, "overloaded_error"),
             (503, "room_chain_not_ready", 529, "overloaded_error"),
@@ -727,8 +722,6 @@ class ServeLoopback(unittest.TestCase):
                 if code == "context_length_exceeded":
                     self.assertIn("prompt is too long:", payload["error"]["message"])
         self.assertEqual(len(self.upstream.requests), len(cases))
-        self.assertTrue(all(body["room_id"] == ROOM and body["model"] == CUSTOM_MODEL
-                            for _, body in self.upstream.requests))
 
         self.upstream.room_error = None
         status, _, raw = self.messages("stream error", stream=True)
@@ -739,18 +732,18 @@ class ServeLoopback(unittest.TestCase):
             "error": {"type": "overloaded_error", "message": "Unavailable: [redacted]"}})
         self.assertFalse(any(event["type"] == "message_stop" for event in events))
 
-    def test_anthropic_session_reload_and_redaction(self):
+    def test_anthropic_redaction_and_new_login(self):
         self.start()
+        status, _, raw = self.messages("echo session", stream=True, model=SESSION)
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn(SESSION.encode(), raw)
+        self.assertEqual(self.anthropic_events(raw)[0]["message"]["model"], "[redacted]")
         new_token = "new_session_secret"
         self.upstream.session = new_token
         self.write_session(new_token)
-        status, _, raw = self.messages("echo session", stream=True, model=SESSION)
-        self.assertEqual(status, 200, raw)
-        self.assertEqual([cookie for cookie, _ in self.upstream.requests],
-                         [f"pc_session={token}" for token in (SESSION, new_token)])
-        self.assertNotIn(SESSION.encode(), raw)
-        self.assertNotIn(new_token.encode(), raw)
-        self.assertEqual(self.anthropic_events(raw)[0]["message"]["model"], "[redacted]")
+        status, _, raw = self.messages("echo session", stream=True)
+        self.assertEqual(status, 401, raw)
+        self.assertEqual(len(self.upstream.requests), 1)
 
     def test_anthropic_disconnect_during_streaming(self):
         self.start()
@@ -775,6 +768,282 @@ class ServeLoopback(unittest.TestCase):
         connection.close()
         self.assertTrue(hold.closed.wait(0.5))
         self.assertLess(hold.closed_at - start, 0.5)
+
+
+def private_parts(request):
+    """The head of the private chain, choosing an answer from the last message."""
+    last = request["messages"][-1]["content"]
+    if last == "use tools":
+        return list(THINKING + "</think>" + TOOL_TEXT)
+    if last.startswith("<tool_response>"):
+        return ["checked</think>", "done"]
+    if last.startswith("hidden "):
+        return ["hidden</think>", "\n\nvisible \n"]
+    return ["<th", "ink>check ", "twice</thi", "nk>\n", "all ", "good"]
+
+
+class RoomLoopback(Server):
+    def setUp(self):
+        super().setUp()
+        self.room = RoomFixture(CUSTOM_MODEL, "qwen4exp", "custom")
+        self.room.parts = private_parts
+        self.upstream.fixture = self.room
+        self.env["PUBLICOMPUTE_ROOM_DEV_PIN"] = self.room.pin
+
+    def assert_sealed(self, *sentinels):
+        self.assertEqual(self.upstream.requests, [], "a private server used the public endpoint")
+        for blob in self.room.uploads + [json.dumps(entry).encode() for entry in self.room.reservations]:
+            for sentinel in sentinels:
+                self.assertNotIn(sentinel.encode(), blob)
+
+    def post(self, path, text, stream=False, history=()):
+        body = {"messages": [*history, {"role": "user", "content": text}], "stream": stream}
+        if path == MESSAGES:
+            # With thinking hidden there is no signature, so plain history can hit the cache.
+            body.update(model=SONNET, max_tokens=64, thinking={"type": "disabled"})
+        return self.request("POST", path, body)
+
+    def test_private_openai_replies(self):
+        _, startup = self.start()
+        self.assertIn(f"model {CUSTOM_MODEL}, room {ROOM}", startup)
+        self.assertNotIn("privacy: OPEN chain", startup)
+        _, _, raw = self.request("GET", "/v1/models")
+        self.assertEqual([model["id"] for model in json.loads(raw)["data"]], [CUSTOM_MODEL])
+        status, _, raw = self.request("POST", PATH, {"max_tokens": 23, "stop": ["1", "2", "3", "4", "5"],
+            "messages": [{"role": "developer", "content": "secret rules"},
+                         {"role": "user", "content": "secret question"}]})
+        self.assertEqual(status, 200, raw)
+        reply = json.loads(raw)
+        self.assertEqual(reply["choices"][0]["message"],
+                         {"role": "assistant", "reasoning_content": "check twice", "content": "\nall good"})
+        self.assertEqual(reply["usage"], {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12,
+                                          "prompt_tokens_details": {"cached_tokens": 2}})
+        self.assertEqual(self.room.prompts[0], {"max_tokens": 23, "stop": ["1", "2", "3", "4"], "messages": [
+            {"role": "system", "content": "secret rules"}, {"role": "user", "content": "secret question"}]})
+
+        status, headers, raw = self.post(PATH, "secret question", stream=True)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(headers["Content-Type"], "text/event-stream")
+        self.assertIn(b": keepalive\n\n", raw)
+        choices = [chunk["choices"][0] for chunk in self.stream(raw)]
+        self.assertEqual("".join(c["delta"].get("content", "") for c in choices), "\nall good")
+        self.assertEqual(choices[-1]["finish_reason"], "stop")
+        self.assertEqual(self.room.cancels, [])
+        self.assert_sealed("secret", "all good")
+
+    def test_private_openai_tools_and_replay(self):
+        self.start()
+        status, _, raw = self.request("POST", PATH, {"tools": TOOLS, "stream": True,
+            "messages": [{"role": "user", "content": "use tools"}]})
+        self.assertEqual(status, 200, raw)
+        choices = [chunk["choices"][0] for chunk in self.stream(raw)]
+        self.assertEqual(choices[-1]["finish_reason"], "tool_calls")
+        assistant = tool_history([choice["delta"] for choice in choices])
+        first, second = [call["id"] for call in assistant["tool_calls"]]
+        status, _, raw = self.request("POST", PATH, {"tools": TOOLS, "messages": [
+            {"role": "user", "content": "use tools"}, assistant,
+            {"role": "tool", "tool_call_id": second, "content": "second"},
+            {"role": "tool", "tool_call_id": first, "content": "first"},
+        ]})
+        self.assertEqual(status, 200, raw)
+        before, after = [prompt["messages"] for prompt in self.room.prompts]
+        self.assertEqual(after[:2], before)
+        self.assertEqual(after[2]["content"], "<think>" + THINKING + "</think>" + TOOL_TEXT)
+        self.assert_sealed("use tools", "Before the call", "another")
+
+    def test_private_anthropic_tools_thinking_and_replay(self):
+        self.start()
+        status, _, raw = self.messages("use tools", tools=ANTHROPIC_TOOLS, stream=True)
+        self.assertEqual(status, 200, raw)
+        events = self.anthropic_events(raw)
+        self.assertEqual(events[-1], {"type": "message_stop"})
+        self.assertEqual(events[-2]["delta"]["stop_reason"], "tool_use")
+        blocks = []
+        for event in events:
+            if event["type"] == "content_block_start":
+                blocks.append(dict(event["content_block"], partial=""))
+            elif event["type"] == "content_block_delta":
+                delta = event["delta"]
+                if delta["type"] == "signature_delta":
+                    blocks[-1]["signature"] = delta["signature"]
+                else:
+                    blocks[-1]["partial"] += delta.get("thinking", delta.get("text", delta.get("partial_json", "")))
+        self.assertEqual([block["type"] for block in blocks], ["thinking", "text", "tool_use", "tool_use"])
+        thinking, text, *calls = blocks
+        self.assertEqual(thinking.pop("partial"), THINKING)
+        thinking["thinking"] = THINKING
+        text["text"] = text.pop("partial").strip()
+        for call in calls:
+            call["input"] = json.loads(call.pop("partial"))
+        results = [{"type": "tool_result", "tool_use_id": call["id"], "content": "ok"} for call in calls]
+        status, _, raw = self.messages(tools=ANTHROPIC_TOOLS, messages=[
+            {"role": "user", "content": "use tools"}, {"role": "assistant", "content": blocks},
+            {"role": "user", "content": results}])
+        self.assertEqual(status, 200, raw)
+        reply = json.loads(raw)
+        self.assertEqual([block["type"] for block in reply["content"]], ["thinking", "text"])
+        self.assertEqual(reply["usage"], {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 2})
+        before, after = [prompt["messages"] for prompt in self.room.prompts]
+        self.assertEqual(after[:2], before)
+        self.assertEqual(after[2]["content"], "<think>" + THINKING + "</think>" + TOOL_TEXT)
+        self.assert_sealed("use tools", "Before the call", "another")
+
+    def test_private_count_tokens_stays_local(self):
+        self.start()
+        status, _, raw = self.request("POST", COUNT_TOKENS,
+                                      {"model": HAIKU, "messages": [{"role": "user", "content": "secret"}]})
+        self.assertEqual(status, 200, raw)
+        self.assertGreater(json.loads(raw)["input_tokens"], 0)
+        self.assertEqual(self.room.reservations, [])
+        self.assert_sealed("secret")
+
+    def test_private_server_refuses_destination_overrides(self):
+        self.start()
+        message = [{"role": "user", "content": "secret"}]
+        for path in (PATH, MESSAGES, COUNT_TOKENS):
+            body = {"model": SONNET, "max_tokens": 8, "messages": message}
+            for field in ({"room_id": "other"}, {"mode": "OPEN"}, {"quantization": "Q8"},
+                          {"weights_sha256": "x"}, {"room_id": None}):
+                with self.subTest(path=path, field=field):
+                    self.assertEqual(self.request("POST", path, {**body, **field})[0], 400)
+            with self.subTest(path=path):
+                self.assertEqual(self.request("POST", path, body, {"X-Chat-Mode": "OPEN"})[0], 400)
+                for model in (MODEL, "public-other", "custom-other"):
+                    self.assertEqual(self.request("POST", path, {**body, "model": model})[0], 404, model)
+        self.assertEqual(self.room.reservations, [])
+        self.assert_sealed("secret")
+
+    def test_private_disconnect_cancels_the_turn_and_caches_nothing(self):
+        self.start()
+        for path in (PATH, MESSAGES):
+            with self.subTest(path=path):
+                question = f"hidden {path}"
+                history = [{"role": "user", "content": question}, {"role": "assistant", "content": "visible"}]
+                self.room.wait_in_stream = True
+                self.room.cancelled.clear()
+                connection = self.connection()
+                self.addCleanup(connection.close)
+                body = {"model": SONNET, "max_tokens": 64, "stream": True, "thinking": {"type": "disabled"},
+                        "messages": [{"role": "user", "content": question}]}
+                connection.request("POST", path, json.dumps(body))
+                local_socket = connection.sock
+                reply = connection.getresponse()
+                self.assertEqual(reply.status, 200)
+                while True:
+                    line = reply.readline()
+                    self.assertTrue(line, "the completion ended before the expected delta")
+                    if b"visible" in line:
+                        break
+                start = time.monotonic()
+                local_socket.shutdown(socket.SHUT_RDWR)
+                reply.close()
+                connection.close()
+                self.assertTrue(self.room.cancelled.wait(0.5))
+                self.assertLess(time.monotonic() - start, 0.5)
+                self.assertEqual(self.room.cancels[-1], self.room.reservations[-1]["turn_id"])
+
+                # The aborted answer was not remembered; a complete one is.
+                self.room.wait_in_stream = False
+                self.assertEqual(self.post(path, "again", history=history)[0], 200)
+                self.assertEqual(self.room.prompts[-1]["messages"][1]["content"], "visible")
+                self.assertEqual(self.post(path, question)[0], 200)
+                self.assertEqual(self.post(path, "again", history=history)[0], 200)
+                self.assertEqual(self.room.prompts[-1]["messages"][1]["content"], "\n\nvisible \n")
+        self.assertEqual(len(self.room.cancels), 2)
+
+    def test_private_disconnect_while_queued_and_shutdown(self):
+        child, _ = self.start()
+        self.room.wait_in_queue = True
+        for stop in ("disconnect", "shutdown"):
+            with self.subTest(stop=stop):
+                self.room.queued.clear()
+                self.room.cancelled.clear()
+                connection = self.connection()
+                self.addCleanup(connection.close)
+                connection.request("POST", PATH, json.dumps({"messages": [{"role": "user", "content": "secret"}]}))
+                self.assertTrue(self.room.queued.wait(2))
+                start = time.monotonic()
+                if stop == "disconnect":
+                    connection.sock.shutdown(socket.SHUT_RDWR)
+                    connection.close()
+                else:
+                    child.send_signal(signal.SIGINT)
+                self.assertTrue(self.room.cancelled.wait(0.5))
+                self.assertLess(time.monotonic() - start, 0.5)
+                self.assertEqual(self.room.cancels[-1], self.room.reservations[-1]["turn_id"])
+        self.assertEqual(child.wait(timeout=3), 0)
+        self.assertEqual(self.room.uploads, [])
+
+    def test_private_broken_answers_fail_and_are_not_cached(self):
+        self.start()
+        history = [{"role": "user", "content": "hidden question"}, {"role": "assistant", "content": "visible"}]
+        for path in (PATH, MESSAGES):
+            for mutation in ("tag", "truncated", "done", "duplicate", "partial_line", "error"):
+                for stream in (False, True):
+                    with self.subTest(path=path, mutation=mutation, stream=stream):
+                        self.room.bad_stream = mutation
+                        status, _, raw = self.post(path, "hidden question", stream=stream)
+                        if not stream:
+                            self.assertEqual(status, 529 if (mutation, path) == ("error", MESSAGES)
+                                             else 503 if mutation == "error" else 502, raw)
+                            self.assertNotIn(b"visible", raw)
+                        else:
+                            self.assertEqual(status, 200, raw)
+                            self.assertIn(b'"error"', raw)
+                            self.assertNotIn(b'"finish_reason":"stop"', raw)
+                            self.assertNotIn(b"message_stop", raw)
+                        if mutation == "tag":
+                            self.assertNotIn(b"hidden", raw)
+                        self.room.bad_stream = None
+                        self.assertEqual(self.post(path, "again", history=history)[0], 200)
+                        self.assertEqual(self.room.prompts[-1]["messages"][1]["content"], "visible")
+        self.assert_sealed("hidden question")
+
+    def test_private_untrusted_offer_uploads_nothing(self):
+        self.start()
+        for mutation in ("grant", "signature", "head_key", "head_signature", "room"):
+            for path in (PATH, MESSAGES):
+                with self.subTest(mutation=mutation, path=path):
+                    self.room.bad_offer = mutation
+                    status, _, raw = self.post(path, "secret", stream=True)
+                    self.assertEqual(status, 502, raw)
+        self.assertEqual(self.room.uploads, [])
+        self.assertEqual(len(self.room.cancels), 10)
+        self.assert_sealed("secret")
+
+    def test_private_destination_change_blocks_before_the_reservation(self):
+        self.start()
+        self.room.weights = bytes(32)
+        for path in (PATH, MESSAGES):
+            self.assertEqual(self.post(path, "secret")[0], 403)
+        self.room.membership = self.room.catalog_room = False
+        for path in (PATH, MESSAGES):
+            self.assertEqual(self.post(path, "secret")[0], 403)
+        self.assertEqual(self.room.reservations, [])
+        self.assert_sealed("secret")
+
+    def test_private_refusals_are_never_reposted(self):
+        self.start()
+        for path in (PATH, MESSAGES):
+            for phase in ("reservation", "upload"):
+                with self.subTest(path=path, phase=phase):
+                    self.room.reservation_error = (401, "unauthorized") if phase == "reservation" else None
+                    self.room.upload_error = (401, "unauthorized") if phase == "upload" else None
+                    reserved, uploaded = len(self.room.reservations), len(self.room.uploads)
+                    status, _, raw = self.post(path, "secret", stream=True)
+                    self.assertEqual(status, 401, raw)
+                    self.assertNotIn(b"remote sentinel", raw)
+                    self.assertEqual(len(self.room.reservations), reserved + 1)
+                    self.assertEqual(len(self.room.uploads), uploaded + (phase == "upload"))
+        self.assert_sealed("secret")
+
+    def test_private_server_needs_a_trusted_key(self):
+        del self.env["PUBLICOMPUTE_ROOM_DEV_PIN"]
+        child = subprocess.run([str(BINARY), "serve", "--listen", "127.0.0.1:0"],
+                               env=self.env, capture_output=True, timeout=4)
+        self.assertEqual(child.returncode, 1)
+        self.assertIn(b"room_disabled", child.stderr)
+        self.assertEqual(self.room.reservations, [])
 
 
 if __name__ == "__main__":

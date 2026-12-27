@@ -9,7 +9,7 @@ use super::*;
 use crate::{
     custom_cache::CustomCache,
     gguf_partial::{
-        tests::{offline_head_fixture, HfMock, HfReply},
+        tests::{offline_head_fixture, HfMock, HfReply, FUSED_BLOCK_BYTES, FUSED_EMBEDDING_BYTES},
         DiskSpace, SpaceChecker,
     },
     stages::{self, TlsFiles},
@@ -71,7 +71,6 @@ fn custom_assignment(hf: &HfMock, role: u32, count: u32, start: u32, end: i32) -
     assignment.layer_end = end;
     assignment.model = Some(hf.model.clone());
     assignment.custom_source = Some(hf.source.clone());
-    assignment.room_id = "custom-room".into();
     assignment
 }
 
@@ -169,26 +168,40 @@ async fn wait_for(mut condition: impl FnMut() -> bool) {
 #[tokio::test]
 async fn cached_custom_head_can_start_offline_and_report_telemetry() {
     let dir = Directory::new("custom-offline");
-    let (model, source) = offline_head_fixture(&dir.0).await;
+    let (mut model, source) = offline_head_fixture(&dir.0).await;
+    model.quantization = "Q4_K_M".into();
     let live = crate::control::Live::new();
     let cache = CustomCache::open(&dir.0, &dir.0, Duration::from_millis(50), || {})
         .await
         .unwrap();
+    let world = crate::stages::room_test_support::RoomWorld::new(&dir.0);
+    let identity = world.node_identity("head-node");
     let (stages, mut rx) = stage_peer(StagesConfig {
         model: None,
         weights_sha256: vec![],
         custom_cache: Some(cache),
         disk_reservations: live.disk_reservations.clone(),
         live_notify: Some(live),
+        ca_path: Some(world.ca_pem.clone()),
         vram_probe: Some(|_| 4 << 20),
         ram_probe: Some(|_| 8 << 20),
         ..cfg_test(&dir.0)
     });
+    world.configure(&stages, &identity);
     let mut assign = assignment("custom-offline", 1, 1, 2, 0);
     assign.model = Some(model.clone());
     assign.custom_source = Some(source);
     assign.layer_end = 1;
     assign.room_id = "new-room".into();
+    let expires = crate::network::unix_seconds() as i64 + 3600;
+    assign.capability = world.sign_capability(
+        &assign.chain_id,
+        &assign.room_id,
+        assign.assign_epoch,
+        expires,
+        &[("head-node", 0, 1), ("tail-node", 1, -1)],
+        &model.weights_sha256,
+    );
     stages.queue_assignment(assign.clone());
     download_to_ready(&mut rx).await;
     assert_eq!(stages.active_model(), Some(model));
@@ -391,6 +404,284 @@ async fn external_ple_is_head_only_and_internal_ple_stays_in_the_recomposed_file
             next_state(&mut rx, State::Stopped).await;
         }
         assert_eq!(hf.whole_file_requests(), usize::from(index == 3));
+    }
+}
+
+fn drafting(mut assignment: StageAssign, epoch: u64, source: &str, depth: u32) -> StageAssign {
+    assignment.assign_epoch = epoch;
+    assignment.engine_profile = Some(stages::tests::profile("q4_0", "q4_0", "on", source, depth));
+    assignment
+}
+
+#[tokio::test]
+async fn custom_draft_file_is_fetched_once_and_only_by_the_drafting_tail() {
+    let dir = Directory::new("custom-draft");
+    let hf = HfMock::draft("qwen4exp", HfReply::Normal).await;
+    let live = crate::control::Live::new();
+    let config = stage_config(&dir.0, &hf, &live).await;
+    let cache = config.custom_cache.clone().unwrap();
+    let (stages, mut rx) = stage_peer(config);
+    let model = model_dir(&dir.0, &hf);
+    let draft = model.join("2.gguf");
+    // (epoch, stage, first layer, end, draft depth, requests for the draft file so far)
+    for (epoch, role, start, end, depth, requests) in [
+        (1, 1, 0, 1, 1, 0),
+        (2, 2, 1, 2, 1, 0),
+        (3, 3, 2, -1, 0, 0),
+        (4, 3, 2, -1, 1, 1),
+        (5, 3, 2, -1, 0, 1),
+        (6, 3, 2, -1, 1, 1),
+        (7, 3, 2, -1, 1, 2),
+    ] {
+        let original = if epoch == 7 {
+            // Same size, different contents and time stamp.
+            let original = std::fs::read(&draft).unwrap();
+            let mut altered = original.clone();
+            *altered.last_mut().unwrap() ^= 1;
+            std::fs::write(&draft, altered).unwrap();
+            std::fs::File::open(&draft)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            Some(original)
+        } else {
+            None
+        };
+        let source = if depth == 0 { "none" } else { "mtp" };
+        let assign = drafting(custom_assignment(&hf, role, 3, start, end), epoch, source, depth);
+        stages.queue_assignment(assign.clone());
+        download_to_ready(&mut rx).await;
+        let log = stage_log(&dir.0, &assign).await;
+        assert_eq!(hf.file_requests(2), requests, "epoch {epoch}");
+        assert_eq!(
+            log.contains(&format!("--mtp-model {}", draft.display())),
+            role == 3 && depth == 1,
+            "{log}"
+        );
+        assert!(!log.split_whitespace().any(|arg| arg == "--mtp"), "{log}");
+        assert_eq!(log.contains("--draft-source mtp"), role == 1, "{log}");
+        assert_eq!(log.contains("--draft-max-tokens 1"), depth == 1, "{log}");
+        assert_eq!(log.contains("--shard"), role == 1, "{log}");
+        if let Some(original) = original {
+            assert_eq!(std::fs::read(&draft).unwrap(), original);
+        }
+        stages.queue_release(release(&assign));
+        next_state(&mut rx, State::Stopped).await;
+    }
+    // The PLE table once for the head, the draft once and once more after the alteration.
+    assert_eq!(hf.file_requests(1), 1);
+    assert_eq!(hf.whole_file_requests(), 3);
+    assert_eq!(live.disk_reservations.reserved_bytes(), 0);
+
+    let fingerprint = hex::encode(&hf.model.weights_sha256);
+    let draft_bytes = std::fs::metadata(&draft).unwrap().len();
+    let cleaned = cache.clean("delete", Some(&fingerprint)).await.unwrap();
+    assert!(cleaned.freed_bytes > draft_bytes);
+    assert!(!draft.exists() && !model.exists());
+}
+
+#[tokio::test]
+async fn corrupt_draft_download_fails_without_installing_it() {
+    let dir = Directory::new("custom-draft-corrupt");
+    let hf = HfMock::draft("qwen4exp", HfReply::CorruptPle).await;
+    let live = crate::control::Live::new();
+    let (stages, mut rx) = stage_peer(stage_config(&dir.0, &hf, &live).await);
+    stages.queue_assignment(drafting(custom_assignment(&hf, 3, 3, 2, -1), 1, "mtp", 1));
+    let failed = loop {
+        let update = status(&mut rx).await;
+        if update.state() != State::Downloading {
+            break update;
+        }
+    };
+    assert_eq!(failed.state(), State::Failed, "{failed:?}");
+    assert!(!failed.load_oom && failed.error.contains("SHA-256"), "{failed:?}");
+    let model = model_dir(&dir.0, &hf);
+    assert!(!model.join("2.gguf").exists() && !model.join("2.gguf.agent.part").exists());
+    assert_eq!(live.disk_reservations.reserved_bytes(), 0);
+}
+
+#[tokio::test]
+async fn custom_drafting_refuses_unsupported_options_and_weights() {
+    // (model architecture, separate draft file, stage, draft source, depth, expected error)
+    for (case, (architecture, has_draft, role, source, depth, text)) in [
+        // Without a draft file the block must be fused into the weights, which this model lacks.
+        ("qwen4exp", false, 1, "mtp", 1, "does not support"),
+        ("llama", false, 3, "mtp", 1, "does not support"),
+        ("qwen4exp", true, 2, "mtp", 2, "depth 1"),
+        ("qwen4exp", true, 1, "ngram", 8, "ngram"),
+        ("llama", true, 2, "mtp", 1, "does not support"),
+        ("llama", true, 3, "mtp", 1, "does not support"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = Directory::new(&format!("custom-draft-refused-{case}"));
+        let hf = if has_draft {
+            HfMock::draft(architecture, HfReply::Normal).await
+        } else {
+            HfMock::layers(Duration::ZERO, HfReply::Normal).await
+        };
+        let live = crate::control::Live::new();
+        let (stages, mut rx) = stage_peer(stage_config(&dir.0, &hf, &live).await);
+        let (start, end) = [(0, 1), (1, 2), (2, -1)][role as usize - 1];
+        let assign = custom_assignment(&hf, role, 3, start, end);
+        stages.queue_assignment(drafting(assign, 1, source, depth));
+        let failed = loop {
+            let update = status(&mut rx).await;
+            if update.state() != State::Downloading {
+                break update;
+            }
+        };
+        assert_eq!(failed.state(), State::Failed, "case {case}: {failed:?}");
+        assert!(failed.error.contains(text), "case {case}: {failed:?}");
+        if has_draft {
+            assert_eq!(hf.file_requests(2), 0, "case {case}");
+        }
+    }
+}
+
+/// Run the tail of a fused model to Ready, release it and return its launch log.
+async fn run_fused_tail(
+    dir: &Path,
+    hf: &HfMock,
+    stages: &Arc<Stages>,
+    rx: &mut mpsc::Receiver<StageStatus>,
+    epoch: u64,
+    draft: bool,
+) -> String {
+    let (source, depth) = if draft { ("mtp", 1) } else { ("none", 0) };
+    let assign = drafting(custom_assignment(hf, 3, 3, 2, -1), epoch, source, depth);
+    stages.queue_assignment(assign.clone());
+    download_to_ready(rx).await;
+    let log = stage_log(dir, &assign).await;
+    let args: Vec<_> = log.split_whitespace().collect();
+    assert_eq!(args.contains(&"--mtp"), draft, "{log}");
+    assert!(!args.contains(&"--mtp-model"), "{log}");
+    assert_eq!(log.contains("--draft-max-tokens 1"), draft, "{log}");
+    stages.queue_release(release(&assign));
+    next_state(rx, State::Stopped).await;
+    log
+}
+
+#[tokio::test]
+async fn fused_drafting_tail_downloads_only_the_block_over_a_plain_tail() {
+    for tied in [false, true] {
+        let dir = Directory::new(&format!("custom-fused-add-{tied}"));
+        let hf = HfMock::fused(tied, "").await;
+        let live = crate::control::Live::new();
+        let (stages, mut rx) = stage_peer(stage_config(&dir.0, &hf, &live).await);
+        run_fused_tail(&dir.0, &hf, &stages, &mut rx, 1, false).await;
+        let first = hf.requests();
+        run_fused_tail(&dir.0, &hf, &stages, &mut rx, 2, true).await;
+        // Tied embeddings are already in the plain tail.
+        let embeddings = if tied { 0 } else { FUSED_EMBEDDING_BYTES };
+        assert_eq!(
+            hf.weight_bytes_since(first),
+            FUSED_BLOCK_BYTES + embeddings,
+            "tied {tied}"
+        );
+        let model = model_dir(&dir.0, &hf);
+        assert!(
+            model.join("stage_2_3_t.gguf").exists() && model.join("stage_2_3_t_mtp.gguf").exists()
+        );
+    }
+}
+
+#[tokio::test]
+async fn fused_plain_tail_copies_a_drafting_tail_without_downloading_weights() {
+    let dir = Directory::new("custom-fused-remove");
+    let hf = HfMock::fused(false, "").await;
+    let live = crate::control::Live::new();
+    let (stages, mut rx) = stage_peer(stage_config(&dir.0, &hf, &live).await);
+    run_fused_tail(&dir.0, &hf, &stages, &mut rx, 1, true).await;
+    let first = hf.requests();
+    run_fused_tail(&dir.0, &hf, &stages, &mut rx, 2, false).await;
+    assert_eq!(hf.weight_bytes_since(first), 0);
+    let model = model_dir(&dir.0, &hf);
+    let size = |name: &str| std::fs::metadata(model.join(name)).unwrap().len();
+    assert!(size("stage_2_3_t.gguf") + FUSED_BLOCK_BYTES < size("stage_2_3_t_mtp.gguf"));
+}
+
+#[tokio::test]
+async fn fused_tail_variants_are_cached_apart_and_deleted_together() {
+    let dir = Directory::new("custom-fused-both");
+    let hf = HfMock::fused(false, "").await;
+    let live = crate::control::Live::new();
+    let (stages, mut rx) = stage_peer(stage_config(&dir.0, &hf, &live).await);
+    run_fused_tail(&dir.0, &hf, &stages, &mut rx, 1, false).await;
+    run_fused_tail(&dir.0, &hf, &stages, &mut rx, 2, true).await;
+    drop((stages, rx));
+
+    // A restarted agent finds both files on disk and asks nothing to the server.
+    let config = stage_config(&dir.0, &hf, &live).await;
+    let cache = config.custom_cache.clone().unwrap();
+    let (stages, mut rx) = stage_peer(config);
+    let first = hf.requests();
+    run_fused_tail(&dir.0, &hf, &stages, &mut rx, 3, false).await;
+    run_fused_tail(&dir.0, &hf, &stages, &mut rx, 4, true).await;
+    assert_eq!(hf.requests(), first);
+    // The coordinator sees both the plain and fused tails for this range.
+    let stages_inv = cache.cached_stages_for_inventory();
+    assert_eq!(stages_inv.len(), 2);
+    assert!(!stages_inv[0].include_mtp && stages_inv[1].include_mtp);
+
+    let model = model_dir(&dir.0, &hf);
+    let cleaned = cache
+        .clean("delete", Some(&hex::encode(&hf.model.weights_sha256)))
+        .await
+        .unwrap();
+    assert!(cleaned.freed_bytes > 0);
+    assert!(!model.exists());
+}
+
+#[tokio::test]
+async fn prompt_drafting_tail_keeps_the_plain_weights() {
+    let dir = Directory::new("custom-ngram-tail");
+    let hf = HfMock::layers(Duration::ZERO, HfReply::Normal).await;
+    let live = crate::control::Live::new();
+    let (stages, mut rx) = stage_peer(stage_config(&dir.0, &hf, &live).await);
+    let assign = drafting(custom_assignment(&hf, 3, 3, 30, -1), 1, "ngram", 8);
+    stages.queue_assignment(assign.clone());
+    download_to_ready(&mut rx).await;
+    let log = stage_log(&dir.0, &assign).await;
+    assert!(
+        !log.split_whitespace().any(|arg| arg.starts_with("--mtp")),
+        "{log}"
+    );
+    stages.queue_release(release(&assign));
+    next_state(&mut rx, State::Stopped).await;
+    let model = model_dir(&dir.0, &hf);
+    assert!(
+        model.join("stage_30_40_t.gguf").exists() && !model.join("stage_30_40_t_mtp.gguf").exists()
+    );
+}
+
+#[tokio::test]
+async fn incomplete_fused_block_fails_the_tail_before_the_stage_starts() {
+    let dir = Directory::new("custom-fused-incomplete");
+    let hf = HfMock::fused(false, "blk.3.ffn_up_exps.weight").await;
+    let live = crate::control::Live::new();
+    let (stages, mut rx) = stage_peer(stage_config(&dir.0, &hf, &live).await);
+    // A second attempt takes the cached file and must refuse it again.
+    for epoch in [1, 2] {
+        let assign = drafting(custom_assignment(&hf, 3, 3, 2, -1), epoch, "mtp", 1);
+        stages.queue_assignment(assign.clone());
+        let failed = loop {
+            let update = status(&mut rx).await;
+            if !matches!(update.state(), State::Downloading | State::Loading) {
+                break update;
+            }
+        };
+        assert_eq!(failed.state(), State::Failed, "{failed:?}");
+        assert!(
+            failed.error.contains("blk.3.ffn_up_exps.weight"),
+            "{failed:?}"
+        );
+        assert!(!dir
+            .0
+            .join("log")
+            .join(format!("stage-custom-chain-{epoch}.log"))
+            .exists());
     }
 }
 
@@ -954,15 +1245,33 @@ async fn control_tracks_rooms_and_cleans_custom_weights_only_on_request() {
     let dir = Directory::new("custom-socket");
     let hf = HfMock::layers(Duration::from_millis(30), HfReply::Normal).await;
     let live = crate::control::Live::new();
-    let config = stage_config(&dir.0, &hf, &live).await;
+    let world = crate::stages::room_test_support::RoomWorld::new(&dir.0);
+    let identity = world.node_identity("head-node");
+    let mut config = stage_config(&dir.0, &hf, &live).await;
+    config.ca_path = Some(world.ca_pem.clone());
     let cfg = custom_node(&dir.0, config.clone(), live.clone());
+    let stages = cfg.stages.as_ref().unwrap();
+    stages.set_identity(&identity).unwrap();
+    stages.configure_rooms_with_pin("localhost", "127.0.0.1:7443".parse().unwrap(), &identity, Some(world.cap_pub));
     let cache = config.custom_cache.clone().unwrap();
     let socket = dir.0.join("agent.sock");
     let control = serve_control(&cfg, &socket);
     let revision = cfg.contribution.preference().revision;
-    let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
+    let mut welcome_msg = welcome(Some(PROTOCOL_VERSION.minor), "", 60_000);
+    welcome_msg.capability_pub = world.cap_pub.to_vec();
+    let (mut peer, _) = Finta::start(cfg, welcome_msg).await;
     peer.manda(room_status("custom-room", revision)).await;
-    let assign = custom_assignment(&hf, 1, 2, 0, 20);
+    let mut assign = custom_assignment(&hf, 1, 2, 0, 20);
+    assign.room_id = "custom-room".into();
+    let expires = crate::network::unix_seconds() as i64 + 3600;
+    assign.capability = world.sign_capability(
+        &assign.chain_id,
+        &assign.room_id,
+        assign.assign_epoch,
+        expires,
+        &[("head-node", 0, 20), ("tail-node", 20, -1)],
+        &hf.model.weights_sha256,
+    );
     peer.manda(coordinator_message::Body::StageAssign(assign.clone()))
         .await;
     peer.stage(State::Downloading).await;
@@ -1280,6 +1589,7 @@ async fn hello_and_inventory_report_cached_custom_stages_ple_and_delete() {
         has_ple: true,
         commit_sha: hf.source.commit_sha.clone(),
         header_sha256: hf.source.header_sha256.clone(),
+        include_mtp: false,
     };
     // Mid-session ModelInventory update is emitted as soon as set_prepared completes, before Ready.
     let mut updated = None;
@@ -1317,6 +1627,7 @@ async fn hello_and_inventory_report_cached_custom_stages_ple_and_delete() {
         has_ple: false,
         commit_sha: hf.source.commit_sha.clone(),
         header_sha256: hf.source.header_sha256.clone(),
+        include_mtp: false,
     };
     let mut updated = None;
     let mut ready = false;
@@ -1500,7 +1811,7 @@ async fn release_of_downloading_custom_stage_frees_disk_reservation_for_uninstal
     let (hold_tx, hold_rx) = oneshot::channel();
     assert!(live
         .changes
-        .request(&live, &store, model, Some(hold_rx))
+        .request(&live, &store, model, Some(hold_rx), false)
         .is_err());
     drop(hold_tx);
 
@@ -1514,7 +1825,7 @@ async fn release_of_downloading_custom_stage_frees_disk_reservation_for_uninstal
     let (hold_tx, hold_rx) = oneshot::channel();
     let (installed, missing) = live
         .changes
-        .request(&live, &store, model, Some(hold_rx))
+        .request(&live, &store, model, Some(hold_rx), false)
         .expect("uninstalled model should fit once custom reservation is released");
     assert!(!installed && missing == size);
     live.changes.cancel();
@@ -1522,4 +1833,107 @@ async fn release_of_downloading_custom_stage_frees_disk_reservation_for_uninstal
 
     peer.stop_tx.send(true).unwrap();
     assert!(matches!(peer.done().await, SessionEnd::Shutdown));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hello_and_inventory_report_fused_tail_include_mtp_mid_session_and_after_restart() {
+    use publicompute_proto::node::CachedCustomStage;
+
+    let dir = Directory::new("custom-inventory-fused-mtp");
+    let hf = HfMock::fused(false, "").await;
+    let live = crate::control::Live::new();
+    let config = stage_config(&dir.0, &hf, &live).await;
+    let cfg = custom_node(&dir.0, config, live);
+    let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
+    assert!(peer
+        .hello
+        .models
+        .as_ref()
+        .unwrap()
+        .cached_custom_stages
+        .is_empty());
+
+    let expected_stage = |include_mtp: bool| CachedCustomStage {
+        weights_sha256: hf.model.weights_sha256.clone(),
+        layer_start: 2,
+        layer_end: 3,
+        is_head: false,
+        is_tail: true,
+        has_ple: false,
+        commit_sha: hf.source.commit_sha.clone(),
+        header_sha256: hf.source.header_sha256.clone(),
+        include_mtp,
+    };
+    let expected_plain = expected_stage(false);
+    let expected_fused = expected_stage(true);
+
+    // 1) Plain tail: mid-session ModelInventory reports include_mtp = false.
+    let plain_tail = drafting(custom_assignment(&hf, 3, 3, 2, -1), 1, "none", 0);
+    peer.manda(coordinator_message::Body::StageAssign(plain_tail.clone()))
+        .await;
+    let mut updated = None;
+    let mut ready = false;
+    while updated.is_none() || !ready {
+        peer.attendi(5000, |body| match body {
+            node_message::Body::ModelInventory(inv) if !inv.cached_custom_stages.is_empty() => {
+                updated = Some(inv.clone());
+                Some(())
+            }
+            node_message::Body::StageStatus(st) if st.state() == State::Ready => {
+                ready = true;
+                Some(())
+            }
+            _ => None,
+        })
+        .await
+        .expect("mid-session ModelInventory update and Ready for plain tail");
+    }
+    assert_eq!(updated.unwrap().cached_custom_stages, vec![expected_plain.clone()]);
+    peer.manda(coordinator_message::Body::StageRelease(release(&plain_tail)))
+        .await;
+    peer.stage(State::Stopped).await;
+
+    // 2) Fused tail: mid-session ModelInventory reports both tails with distinct include_mtp.
+    let fused_tail = drafting(custom_assignment(&hf, 3, 3, 2, -1), 2, "mtp", 1);
+    peer.manda(coordinator_message::Body::StageAssign(fused_tail.clone()))
+        .await;
+    let mut updated = None;
+    let mut ready = false;
+    while updated.is_none() || !ready {
+        peer.attendi(5000, |body| match body {
+            node_message::Body::ModelInventory(inv) if inv.cached_custom_stages.len() == 2 => {
+                updated = Some(inv.clone());
+                Some(())
+            }
+            node_message::Body::StageStatus(st) if st.state() == State::Ready => {
+                ready = true;
+                Some(())
+            }
+            _ => None,
+        })
+        .await
+        .expect("mid-session ModelInventory update and Ready for fused tail");
+    }
+    assert_eq!(
+        updated.unwrap().cached_custom_stages,
+        vec![expected_plain.clone(), expected_fused.clone()]
+    );
+    peer.manda(coordinator_message::Body::StageRelease(release(&fused_tail)))
+        .await;
+    peer.stage(State::Stopped).await;
+    peer.stop_tx.send(true).unwrap();
+    assert!(matches!(peer.done().await, SessionEnd::Shutdown));
+
+    // 3) Restart: Hello reports both plain and fused tails with their include_mtp flags.
+    let live2 = crate::control::Live::new();
+    let config2 = stage_config(&dir.0, &hf, &live2).await;
+    let cfg2 = custom_node(&dir.0, config2, live2);
+    let (peer2, _) = Finta::start(cfg2, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
+    assert_eq!(
+        peer2.hello.models.as_ref().unwrap().cached_custom_stages,
+        vec![expected_plain, expected_fused]
+    );
+    peer2.stop_tx.send(true).unwrap();
+    assert!(matches!(peer2.done().await, SessionEnd::Shutdown));
 }

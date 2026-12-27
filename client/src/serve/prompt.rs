@@ -1,7 +1,7 @@
-use serde::Serialize;
+use publicompute_proto::room::{ChatRequest, Message, Role};
 use serde_json::{json, Value};
 
-use crate::chat::MAX_REQUEST;
+use crate::{chat::MAX_REQUEST, room_chat::Target};
 
 use super::{
     cache::{hash, Context},
@@ -20,14 +20,13 @@ pub(super) struct Settings<'a> {
     pub stop: Vec<&'a str>,
 }
 
-#[derive(Serialize)]
-struct Message {
-    role: String,
-    content: String,
+pub(super) enum Request {
+    Public(Vec<u8>),
+    Room(ChatRequest),
 }
 
 pub(super) struct Prompt {
-    pub body: Vec<u8>,
+    pub request: Request,
     pub context: Context,
     pub conversation: u64,
     pub turn: usize,
@@ -76,12 +75,11 @@ pub(super) struct History {
 
 impl History {
     pub fn new(model: &Model) -> Self {
-        let model_room = hash((&model.id, &model.room_id));
         Self {
             messages: Vec::new(),
             context: Context {
-                model_room,
-                prefix: model_room,
+                scope: model.scope.clone(),
+                prefix: hash(&model.scope),
             },
             conversation: None,
             turn: 0,
@@ -95,7 +93,7 @@ impl History {
             self.conversation.get_or_insert(self.context.prefix);
         }
         self.messages.push(Message {
-            role: role.into(),
+            role: Role::try_from(role.to_owned()).expect("history only uses chat roles"),
             content,
         });
     }
@@ -109,7 +107,7 @@ impl History {
             if let Some(system) = self
                 .messages
                 .first_mut()
-                .filter(|message| message.role == "system")
+                .filter(|message| message.role == Role::System)
             {
                 if system.content.is_empty() {
                     system.content = prompt;
@@ -120,7 +118,7 @@ impl History {
                 self.messages.insert(
                     0,
                     Message {
-                        role: "system".into(),
+                        role: Role::System,
                         content: prompt,
                     },
                 );
@@ -131,23 +129,17 @@ impl History {
                 "The request and its tool instructions exceed 1000 messages.",
             ));
         }
-        let mut upstream = json!({"model": model.id, "stream": true, "messages": self.messages});
-        if let Some(room) = &model.room_id {
-            upstream["room_id"] = json!(room);
-        }
         if let Some(tokens) = settings.max_tokens {
             if tokens < 1 {
                 return Err(Error::invalid(
                     "The maximum completion token count must be positive.",
                 ));
             }
-            upstream["max_tokens"] = json!(tokens);
         }
         if let Some(temperature) = settings.temperature {
             if !(0.0..=2.0).contains(&temperature) {
                 return Err(Error::invalid("temperature must be between 0 and 2."));
             }
-            upstream["temperature"] = json!(temperature);
         }
         if let Some(top_p) = settings.top_p {
             if top_p <= 0.0 || top_p > 1.0 {
@@ -155,29 +147,45 @@ impl History {
                     "top_p must be greater than 0 and at most 1.",
                 ));
             }
-            upstream["top_p"] = json!(top_p);
         }
         if let Some(top_k) = settings.top_k {
             if !(0..=1000).contains(&top_k) {
                 return Err(Error::invalid("top_k must be between 0 and 1000."));
             }
-            upstream["top_k"] = json!(top_k);
         }
-        if !settings.stop.is_empty() {
-            upstream["stop"] = json!(settings.stop);
-        }
-        let body = upstream.to_string().into_bytes();
-        if body.len() > MAX_REQUEST {
-            return Err(Error::new(
-                413,
-                "body_too_large",
-                "The chat request exceeds 2 MiB.",
-            ));
-        }
+        let request = ChatRequest {
+            messages: self.messages,
+            max_tokens: settings.max_tokens,
+            temperature: settings.temperature,
+            top_p: settings.top_p,
+            top_k: settings.top_k,
+            stop: (!settings.stop.is_empty()).then(|| settings.stop.into_iter().map(str::to_owned).collect()),
+        };
+        // Refuse an oversized request here, before a private turn holds a seat for it.
+        let check = |size: usize| {
+            if size > MAX_REQUEST {
+                return Err(Error::new(413, "body_too_large", "The chat request exceeds 2 MiB."));
+            }
+            Ok(())
+        };
+        let request = match &model.target {
+            Target::Room(_) => {
+                check(serde_json::to_vec(&request).expect("validated chat request").len())?;
+                Request::Room(request)
+            }
+            Target::Public(id) => {
+                let mut value = serde_json::to_value(request).expect("validated chat request");
+                value["model"] = json!(id);
+                value["stream"] = json!(true);
+                let body = value.to_string().into_bytes();
+                check(body.len())?;
+                Request::Public(body)
+            }
+        };
         Ok(Prompt {
-            body,
-            context: self.context,
+            request,
             conversation: self.conversation.unwrap_or(self.context.prefix),
+            context: self.context,
             turn: self.turn,
         })
     }

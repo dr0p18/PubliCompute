@@ -30,6 +30,38 @@ impl Identity {
     pub fn private_key(&self) -> PrivateKeyDer<'static> {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_pkcs8.clone()))
     }
+
+    pub fn room_signer(&self) -> Result<publicompute_proto::room::HeadIdentity> {
+        use x509_parser::{extensions::GeneralName, oid_registry::{OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY}, parse_x509_certificate};
+
+        let leaf = self.chain.first().context("missing enrollment certificate")?;
+        let (rest, cert) = parse_x509_certificate(leaf).map_err(|_| anyhow::anyhow!("invalid enrollment certificate"))?;
+        let san = cert.subject_alternative_name().map_err(|_| anyhow::anyhow!("invalid certificate identity"))?
+            .context("missing certificate identity")?;
+        let mut ids = san.value.general_names.iter().filter_map(|name| match name {
+            GeneralName::URI(uri) => uri.strip_prefix("publicompute:node:"),
+            _ => None,
+        });
+        anyhow::ensure!(!self.node_id.is_empty() && ids.next() == Some(self.node_id.as_str()) && ids.next().is_none(),
+            "certificate identity does not match enrollment");
+        let key = cert.public_key();
+        anyhow::ensure!(rest.is_empty() && key.algorithm.algorithm == OID_KEY_TYPE_EC_PUBLIC_KEY
+            && key.algorithm.parameters.as_ref().and_then(|params| params.as_oid().ok()) == Some(OID_EC_P256)
+            && key.subject_public_key.unused_bits == 0, "room identity requires a P-256 certificate");
+        let signer = publicompute_proto::room::HeadIdentity::from_pkcs8(self.key_der())?;
+        anyhow::ensure!(
+            signer.public_key().len() == 65
+                && signer.public_key()[0] == 0x04
+                && signer.public_key() == key.subject_public_key.data.as_ref(),
+            "certificate and signing key differ"
+        );
+        Ok(signer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(node_id: impl Into<String>, chain: Vec<Vec<u8>>, key_pkcs8: Vec<u8>) -> Self {
+        Self { node_id: node_id.into(), chain, key_pkcs8 }
+    }
 }
 
 /// A generated key awaiting its signed certificate.
@@ -213,5 +245,40 @@ mod tests {
     fn csr_is_valid_der() {
         let k = PendingKey::generate().unwrap();
         assert!(k.csr_der.len() > 50 && k.csr_der[0] == 0x30);
+    }
+
+    #[test]
+    fn room_signer_validates_p256_identity_and_san() {
+        use rcgen::{CertificateParams, KeyPair, SanType, PKCS_ED25519};
+
+        let make_cert = |key: &KeyPair, sans: Vec<String>| {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.subject_alt_names = sans
+                .into_iter()
+                .map(|uri| SanType::URI(uri.try_into().unwrap()))
+                .collect();
+            params.self_signed(key).unwrap().der().to_vec()
+        };
+
+        let key = KeyPair::generate().unwrap();
+        let cert = make_cert(&key, vec!["publicompute:node:node-1".into()]);
+        let id = Identity::for_test("node-1", vec![cert.clone()], key.serialize_der());
+        let signer = id.room_signer().unwrap();
+        assert_eq!(signer.public_key().len(), 65);
+        assert_eq!(signer.public_key()[0], 0x04);
+
+        // Wrong node_id or duplicate node SAN fails.
+        assert!(Identity::for_test("node-2", vec![cert.clone()], key.serialize_der()).room_signer().is_err());
+        let dup_cert = make_cert(&key, vec!["publicompute:node:node-1".into(), "publicompute:node:node-1".into()]);
+        assert!(Identity::for_test("node-1", vec![dup_cert], key.serialize_der()).room_signer().is_err());
+
+        // Mismatched private key fails.
+        let other_key = KeyPair::generate().unwrap();
+        assert!(Identity::for_test("node-1", vec![cert], other_key.serialize_der()).room_signer().is_err());
+
+        // Non-P-256 certificate fails.
+        let ed_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let ed_cert = make_cert(&ed_key, vec!["publicompute:node:node-1".into()]);
+        assert!(Identity::for_test("node-1", vec![ed_cert], ed_key.serialize_der()).room_signer().is_err());
     }
 }

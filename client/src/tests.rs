@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Fixture shaped like the agent's JSON status reply.
-fn sample_json() -> Value {
+pub(crate) fn sample_json() -> Value {
     json!({
         "version": "0.1.0", "connected": true, "paused": false,
         "preference": {"mode": "use", "model": "qwen3.5-9b", "quant": "Q4_K_M", "revision": 3},
@@ -252,6 +252,36 @@ fn custom_section_fits_and_only_shows_distinct_downloads() {
         data["download"] = Value::Null;
         let outside = serde_json::from_value(data).unwrap();
         assert_eq!(render::render(&outside, width, 40, 0, "", false), standard);
+    }
+}
+
+#[test]
+fn custom_section_shows_room_limits_only_when_the_agent_sends_them() {
+    for width in [40, 80, 120] {
+        let mut data = sample_json();
+        data["contribution"]["effective_mode"] = json!("custom");
+        data["contribution"]["room_id"] = json!("current-room");
+        data["contribution"]["serving"] = json!("custom-model");
+        let render_rows = |data: &Value| {
+            let status = serde_json::from_value(data.clone()).unwrap();
+            let rows = render::render(&status, width, 40, 0, "", false);
+            assert!(rows.iter().all(|row| visible(row) <= usize::from(width)), "{rows:?}");
+            rows.join("\n")
+        };
+        let without = render_rows(&data);
+        assert!(!without.contains("Max RTT") && !without.contains("Estimate"));
+
+        data["contribution"]["room_limits"] = json!({
+            "locality": "IT-NORD", "max_rtt_ms": 90, "min_vram_gib": 12, "recommended_min_vram_gib": 9,
+            "est_tok_s_one_user": 12.3, "est_tok_s_full": 7.5
+        });
+        let with = render_rows(&data);
+        assert!(with.contains("IT-NORD") && with.contains("90 ms") && with.contains("12 GiB (recommended 9 GiB)"), "{with}");
+        assert!(with.contains("12.3 tok/s") || with.contains("12.3"), "{with}");
+
+        data["contribution"]["room_limits"] = json!({"max_rtt_ms": 60, "min_vram_gib": 0});
+        let unknown = render_rows(&data);
+        assert!(unknown.contains("0 GiB (recommended n/a)") && unknown.contains("Estimate: n/a") && !unknown.contains("Locality"), "{unknown}");
     }
 }
 
@@ -542,7 +572,7 @@ fn capture_ui_preview() {
 }
 
 
-fn temp_socket(name: &str) -> PathBuf {
+pub(crate) fn temp_socket(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("publicompute-test-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("agent.sock");
@@ -731,8 +761,8 @@ fn blocked_agent_displays_update_reason_in_status_and_dashboard() {
     status["connected"] = json!(false);
     status["engine"] = json!("blocked");
     status["gpu_lost"] = json!(true);
-    status["update_required"] = json!("the coordinator requires agent version 0.4.0");
-    let expected = "Update required: the coordinator requires agent version 0.4.0 — run the installer again";
+    status["update_required"] = json!("the coordinator requires agent version 0.5.0");
+    let expected = "Update required: the coordinator requires agent version 0.5.0 — run publicompute update";
     for (name, args) in [("blocked-default", vec![]), ("blocked-status", vec!["status".into()])] {
         let p = temp_socket(name);
         let rx = fake_agent(&p, json!({"ok": true, "status": status}));
@@ -748,6 +778,24 @@ fn blocked_agent_displays_update_reason_in_status_and_dashboard() {
 }
 
 #[test]
+fn an_available_update_is_shown_in_status_and_dashboard_but_not_for_a_blocked_agent() {
+    let mut status = sample_json();
+    status["update_available"] = json!("0.5.0");
+    let expected = "Update available: 0.5.0 — run publicompute update";
+    let p = temp_socket("update-available");
+    fake_agent(&p, json!({"ok": true, "status": status}));
+    let out = command(&Socket::Explicit(p), &["status".into()]).unwrap();
+    assert!(out.lines().any(|line| line == expected), "{out}");
+    let parsed: Status = serde_json::from_value(status.clone()).unwrap();
+    let rows = render::render(&parsed, 100, 30, 0, "", false);
+    assert!(rows.iter().any(|row| row.trim() == expected), "{rows:?}");
+
+    status["update_required"] = json!("the coordinator requires agent version 0.5.0");
+    let blocked: Status = serde_json::from_value(status).unwrap();
+    assert_eq!(blocked.update_available_line(), None);
+}
+
+#[test]
 fn command_rejects_farm() {
     let path = temp_socket("farm");
     let err = command(&Socket::Explicit(path), &["farm".into()]).unwrap_err();
@@ -758,7 +806,7 @@ fn command_rejects_farm() {
 
 /// Serve one reply per connection, in order: pause and start ask for the
 /// status before changing it.
-fn fake_agent_seq(path: &PathBuf, replies: Vec<Value>) -> mpsc::Receiver<Value> {
+pub(crate) fn fake_agent_seq(path: &PathBuf, replies: Vec<Value>) -> mpsc::Receiver<Value> {
     let listener = UnixListener::bind(path).unwrap();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -1088,4 +1136,35 @@ fn status_displays_model_progress_and_failure() {
     status["download"]["error"] = json!("SHA-256 mismatch");
     let s: Status = serde_json::from_value(status).unwrap();
     assert_eq!(s.download_line().as_deref(), Some("! download: medium failed: SHA-256 mismatch"));
+}
+
+#[test]
+fn status_text_and_tui_show_room_chains_and_queue_when_present() {
+    let mut data = sample_json();
+    data["contribution"]["effective_mode"] = json!("custom");
+    data["contribution"]["room_id"] = json!("cr_multi");
+    data["contribution"]["serving"] = json!("custom-1");
+    data["contribution"]["detail"] = json!("Queued for another room chain.");
+
+    let zero_status: Status = serde_json::from_value(data.clone()).unwrap();
+    let zero_text = status_text(&zero_status, 0);
+    assert!(!zero_text.contains("room chains:") && !zero_text.contains("room queue:"));
+    let zero_rows = render::render(&zero_status, 80, 40, 0, "", false).join("\n");
+    assert!(!zero_rows.contains("Chains     ") && !zero_rows.contains("Queue      "), "{zero_rows}");
+
+    data["contribution"]["room_active_chains"] = json!(2);
+    data["contribution"]["room_queue_position"] = json!(2);
+    data["contribution"]["room_queue_size"] = json!(3);
+    let status: Status = serde_json::from_value(data).unwrap();
+    let text = status_text(&status, 0);
+    assert!(text.contains("room chains: 2 active"), "{text}");
+    assert!(text.contains("room queue: #2 of 3 in region"), "{text}");
+
+    for width in [40, 80, 120] {
+        let rows = render::render(&status, width, 40, 0, "", false);
+        assert!(rows.iter().all(|row| visible(row) <= usize::from(width)), "{rows:?}");
+        let rendered = rows.join("\n");
+        assert!(rendered.contains("Chains") && rendered.contains("2 active"), "{rendered}");
+        assert!(rendered.contains("Queue") && rendered.contains("#2 of 3"), "{rendered}");
+    }
 }

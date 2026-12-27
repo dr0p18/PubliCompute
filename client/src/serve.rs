@@ -13,7 +13,7 @@ use std::{
     os::unix::net::UnixStream,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     thread,
     time::Duration,
@@ -29,16 +29,18 @@ use signal_hook::{
     consts::{SIGINT, SIGTERM},
     low_level, SigId,
 };
+use publicompute_proto::room::to_base64url;
 use ureq::Agent;
 
 use crate::{
-    chat::{chat_http, Account, CatalogModel},
+    chat::{chat_http, Account},
     custom,
+    room_chat::{self, Catalog, Target},
     sock::{self, Socket},
 };
 
 use self::{
-    cache::TranscriptCache,
+    cache::{Scope, TranscriptCache},
     http::{Error, Response},
 };
 
@@ -129,25 +131,39 @@ impl<'a> Options<'a> {
 
 #[derive(Clone)]
 struct Model {
-    id: String,
-    room_id: Option<String>,
+    target: Target,
     architecture: Option<String>,
+    scope: Arc<Scope>,
 }
 
-impl From<&CatalogModel> for Model {
-    fn from(entry: &CatalogModel) -> Self {
-        Self {
-            id: entry.id.clone(),
-            room_id: entry.room_id.clone(),
-            architecture: entry.architecture.clone(),
-        }
+impl Model {
+    fn new(account: &Account, catalog: &Catalog, target: Target, architecture: Option<String>) -> Self {
+        let (quantization, weights_sha256) = match &target {
+            Target::Public(id) => catalog.models.iter().find(|entry| &entry.id == id)
+                .map_or((None, None), |entry| (entry.quantization.clone(), entry.weights_sha256.clone())),
+            Target::Room(room) => (
+                Some(room.quantization.clone()),
+                Some(to_base64url(&room.weights_sha256)),
+            ),
+        };
+        let scope = Arc::new(Scope {
+            account: cache::hash(account.session_token()),
+            room: target.room_id().map(str::to_owned),
+            model: target.id().to_owned(),
+            quantization,
+            weights_sha256,
+        });
+        Self { target, architecture, scope }
+    }
+
+    fn id(&self) -> &str {
+        self.target.id()
     }
 }
 
 struct State {
-    account: Mutex<Account>,
-    models: Vec<CatalogModel>,
-    room_model: Option<Model>,
+    account: Account,
+    catalog: Catalog,
     default: Model,
     model_override: bool,
     strict: bool,
@@ -162,51 +178,46 @@ impl State {
         let Some(id) = requested.map(custom::normalize_model) else {
             return Ok(self.default.clone());
         };
-        if id == self.default.id {
+        if id == self.default.id() {
             return Ok(self.default.clone());
         }
-        let known = self
-            .room_model
-            .as_ref()
-            .filter(|model| model.id == id)
-            .cloned()
-            .or_else(|| {
-                self.models
-                    .iter()
-                    .find(|model| model.id == id)
-                    .map(Model::from)
-            });
-        if self.default.room_id.is_none() {
-            if let Some(model) = &known {
-                // A request for a custom room must never go to an open chain.
-                if self.model_override && model.room_id.is_none() {
-                    return Ok(self.default.clone());
-                }
-                return Ok(model.clone());
+        if matches!(self.default.target, Target::Public(_)) {
+            // A request for a room model must never go to an open chain.
+            if let Ok((Target::Public(id), architecture)) = self.catalog.select(Some(id), None) {
+                return if self.model_override {
+                    Ok(self.default.clone())
+                } else {
+                    Ok(Model::new(&self.account, &self.catalog, Target::Public(id), architecture))
+                };
             }
         }
-        if self.strict || id.starts_with("custom-") || known.is_some() {
-            return Err(Error::new(
-                404,
-                "model_not_found",
-                "The requested model is unavailable on this server.",
-            ));
+        // Coding tools send their own model names. Those stay on the default destination.
+        if !self.strict && !id.starts_with("custom-")
+            && !self.catalog.models.iter().any(|entry| entry.id == id)
+        {
+            return Ok(self.default.clone());
         }
-        Ok(self.default.clone())
+        Err(Error::new(404, "model_not_found", "The requested model is unavailable on this server."))
+    }
+
+    fn chat_model(&self, requested: Option<&str>, agent: &Agent) -> Result<Model, Error> {
+        let model = self.model(requested)?;
+        // The server stays bound to the login it started with.
+        self.account.check_current().map_err(|_| Error::new(401, "unauthorized",
+            "The login changed or is missing. Run publicompute login, then restart publicompute serve."))?;
+        model.target.recheck(&self.account, agent, requested.map(custom::normalize_model))
+            .map_err(|error| Error::new(error.0, error.1, error.2))?;
+        Ok(model)
     }
 
     fn model_list(&self) -> Value {
-        let account = self.account.lock().unwrap();
-        let data: Vec<_> = self
-            .models
-            .iter()
-            .map(|model| {
-                json!({
-                    "id": account.text(&model.id), "object": "model", "created": 0,
-                    "owned_by": if model.room_id.is_some() { "custom" } else { "publicompute" },
-                })
-            })
-            .collect();
+        let data: Vec<_> = self.catalog.models.iter().filter(|model| match &self.default.target {
+            Target::Room(room) => model.room_id.as_deref() == Some(&room.room_id) && model.id == room.model_id,
+            Target::Public(_) => model.public() && self.catalog.room_model() != Some(&model.id),
+        }).map(|model| json!({
+            "id": self.account.text(&model.id), "object": "model", "created": 0,
+            "owned_by": if model.room_id.is_some() { "custom" } else { "publicompute" },
+        })).collect();
         json!({"object": "list", "data": data})
     }
 }
@@ -224,67 +235,29 @@ pub(crate) fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
         Err(_) => return Err("invalid PUBLICOMPUTE_SERVE_KEY".into()),
     };
     let account = Account::open(options.api)?;
-    let models = account.models()?;
-    let room = match custom::room(&account) {
-        Ok(room) => room,
-        Err(error) if error.is(409, "owner_required") || error.unsupported_custom() => None,
-        Err(error) => return Err(custom::error_text(&error)),
+    let catalog = Catalog::load(&account).map_err(|error| error.to_string())?;
+    let serving;
+    let model_id = if options.model.is_none() && options.room.is_none() && catalog.room_model().is_none() {
+        serving = sock::get_status(socket)
+            .ok()
+            .and_then(|status| status.contribution)
+            .filter(|contribution| contribution.room_id.is_none())
+            .and_then(|contribution| contribution.serving)
+            .filter(|id| !id.is_empty());
+        Some(serving.as_deref().unwrap_or(DEFAULT_MODEL))
+    } else {
+        options.model
     };
-    let room_model = room
-        .map(|room| Model {
-            id: room.model.id,
-            room_id: Some(room.id),
-            architecture: Some(room.model.architecture),
-        })
-        .or_else(|| {
-            models
-                .iter()
-                .find(|model| model.room_id.is_some())
-                .map(Model::from)
-        });
-    let selected_room = room_model.as_ref().filter(|model| {
-        options
-            .room
-            .is_none_or(|id| model.room_id.as_deref() == Some(id))
-    });
-    if let (Some(_), Some(id), Some(model)) = (options.room, options.model, selected_room) {
-        if id != model.id {
-            return Err("--model does not match the model in --room".into());
-        }
+    if options.room.is_some()
+        && options.model.zip(catalog.room_model()).is_some_and(|(asked, room)| asked != room)
+    {
+        return Err("--model does not match the model in --room".into());
     }
-    let model_id = options
-        .model
-        .map(str::to_owned)
-        .or_else(|| selected_room.map(|model| model.id.clone()))
-        .or_else(|| {
-            sock::get_status(socket)
-                .ok()?
-                .contribution?
-                .serving
-                .filter(|id| !id.is_empty())
-        })
-        .unwrap_or_else(|| DEFAULT_MODEL.into());
-    let mut default = room_model
-        .as_ref()
-        .filter(|model| model.id == model_id)
-        .cloned()
-        .or_else(|| {
-            models
-                .iter()
-                .find(|model| model.id == model_id)
-                .map(Model::from)
-        })
-        .unwrap_or(Model {
-            id: model_id,
-            room_id: None,
-            architecture: None,
-        });
-    if let Some(room) = options.room {
-        default.room_id = Some(room.into());
+    let (target, architecture) = catalog.select(model_id, options.room).map_err(|error| error.to_string())?;
+    if matches!(target, Target::Room(_)) {
+        room_chat::pin(&account).map_err(|error| error.to_string())?;
     }
-    if default.id.starts_with("custom-") && default.room_id.is_none() {
-        return Err("the selected custom model needs a room, use --room ROOM_ID".into());
-    }
+    let default = Model::new(&account, &catalog, target, architecture);
     let listener = TcpListener::bind(options.listen)
         .map_err(|error| format!("cannot listen on {}: {error}", options.listen))?;
     listener
@@ -292,24 +265,23 @@ pub(crate) fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let signals =
         Signals::install().map_err(|error| format!("cannot handle shutdown signals: {error}"))?;
-    if default.room_id.is_none() {
+    if default.target.room_id().is_none() {
         eprintln!("privacy: OPEN chain (head and tail hosts can read prompts; use a custom room for private code)");
     }
     let address = listener.local_addr().map_err(|error| error.to_string())?;
-    let chain = default.room_id.as_ref().map_or_else(
+    let chain = default.target.room_id().map_or_else(
         || "OPEN chain".into(),
         |room| format!("room {}", account.text(room)),
     );
     eprintln!(
         "OpenAI: POST /v1/chat/completions\nAnthropic: POST /v1/messages and /v1/messages/count_tokens\nlistening on http://{address} (model {}, {chain})",
-        account.text(&default.id),
+        account.text(default.id()),
     );
     let state = State {
-        account: Mutex::new(account),
-        models,
+        account,
+        catalog,
         default,
         model_override: options.model.is_some(),
-        room_model,
         strict: options.strict,
         reasoning: options.reasoning,
         strip_thinking: options.strip_thinking,
@@ -454,10 +426,16 @@ fn handle(stream: &TcpStream, agent: &Agent, state: &State, key: Option<&str>) {
     let result = http::read_request(stream, key, |path| {
         anthropic_request = matches!(path, anthropic::MESSAGES | anthropic::COUNT_TOKENS);
     })
+    .and_then(|request| {
+        if matches!(state.default.target, Target::Room(_)) {
+            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        }
+        Ok(request)
+    })
     .and_then(
         |request| match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/health") => {
-                let model = state.account.lock().unwrap().text(&state.default.id);
+                let model = state.account.text(state.default.id());
                 response
                     .json(200, &json!({"ok": true, "model": model}))
                     .map_err(completion::write_failed)

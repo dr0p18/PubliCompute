@@ -27,6 +27,9 @@ message Sampling {
   float top_p = 3;
   // Keep the highest top_k logits, breaking ties by lower index. Zero disables the limit.
   uint32 top_k = 4;
+  // Mask end-of-generation tokens during sampling and drafting. Internal
+  // benchmark option; never exposed on public APIs.
+  bool ignore_eos = 5;
 }
 
 message Message {

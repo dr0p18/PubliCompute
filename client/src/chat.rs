@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use publicompute_proto::room::{self, FinishReason, Role};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use ureq::{
@@ -26,7 +27,7 @@ use ureq::{
     Agent, Body,
 };
 
-use crate::{custom, render, sock::{self, Socket}};
+use crate::{render, room_chat::{self, Catalog, Target}, sock::{self, Socket}};
 use session::{directory, Endpoint, Session, SessionDir, EXPIRED};
 use terminal::{AnswerOutput, Input, Interrupt};
 
@@ -38,6 +39,8 @@ pub(crate) const MAX_REQUEST: usize = 2 * 1024 * 1024;
 // Starts before the POST. The coordinator gives quota 75s and seats 100s to
 // find a lease across all attempts, leaving at least 20s to deliver no_capacity.
 pub(crate) const CHAT_IDLE: Duration = Duration::from_secs(120);
+// Private turns allow up to 30s to start and 180s for prefill before the first delta.
+pub(crate) const ROOM_FIRST_DELTA: Duration = Duration::from_secs(215);
 const FIRST_DELTA_TIMEOUT: &str = "chat timed out waiting for the first delta";
 const NEXT_DELTA_TIMEOUT: &str = "chat timed out waiting for the next delta";
 
@@ -57,7 +60,7 @@ struct DirectResolver;
 
 impl Resolver for DirectResolver {
     fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        if uri.scheme_str() == Some("http") && uri.host() == Some("localhost") {
+        if uri.host() == Some("localhost") {
             // Do not allow a hosts file or DNS override to send a cleartext credential off loopback.
             let port = uri.port_u16().unwrap_or(80);
             let mut addrs = self.empty();
@@ -77,7 +80,7 @@ pub(crate) fn chat_http() -> Agent {
     http_with_timeout(None)
 }
 
-fn http_with_timeout(timeout: Option<Duration>) -> Agent {
+pub(crate) fn http_with_timeout(timeout: Option<Duration>) -> Agent {
     let config = Config::builder()
         .proxy(None)
         .max_redirects(0)
@@ -172,40 +175,34 @@ pub fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
         }
     }
     let account = Account::open(url)?;
-    let mut models = account.models()?;
-    if models.iter().all(|model| model.room_id.is_none()) {
-        // The catalog omits blocked models, so verify membership before choosing a public model.
-        match custom::room(&account) {
-            Ok(Some(room)) if model.is_none_or(|id| id == room.model.id) => {
-                models = account.models()?;
-                if !models.iter().any(|entry| entry.room_id.as_deref() == Some(&room.id)) {
-                    return Err(MODEL_BLOCKED.into());
-                }
-            }
-            Ok(_) => {}
-            Err(error) if error.is(409, "owner_required") || error.unsupported_custom() => {}
-            Err(error) => return Err(custom::error_text(&error)),
-        }
-    }
-    let preferred = model.or_else(|| models.iter().find(|entry| entry.room_id.is_some()).map(|entry| entry.id.as_str()));
-    let id = match preferred {
-        Some(id) => id.to_owned(),
-        None => sock::get_status(socket)
+    let catalog = Catalog::load(&account).map_err(|error| error.to_string())?;
+    let model_help = account.model_help(&catalog.models);
+    let serving;
+    let preferred = if model.is_none() && catalog.room_model().is_none() {
+        serving = sock::get_status(socket)
             .ok()
             .and_then(|s| s.contribution)
             .filter(|contribution| contribution.room_id.is_none())
             .and_then(|contribution| contribution.serving)
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| format!("the agent has no serving model, {}", account.model_help(&models)))?,
+            .ok_or_else(|| format!("the agent has no serving model, {model_help}"))?;
+        Some(serving.as_str())
+    } else {
+        model
     };
-    let entry = models.iter().find(|entry| entry.id == id);
-    let room_id = entry.and_then(|entry| entry.room_id.clone());
-    let architecture = entry.and_then(|entry| entry.architecture.clone());
-    let model_help = account.model_help(&models);
-    let chat = Chat { account, model: id, room_id, architecture, model_help, debug };
+    let (target, architecture) = catalog.select(preferred, None).map_err(|error| {
+        if error.0 == 404 { format!("model_not_found: {model_help}") } else { error.to_string() }
+    })?;
+    if matches!(target, Target::Room(_)) {
+        room_chat::pin(&account).map_err(|error| error.to_string())?;
+    }
+    let chat = Chat { account, target, architecture, model_help, debug };
     if let Some(question) = question {
-        chat.answer(&chat_http(), &[Message::user(question.into())], None)?;
-        return Ok(());
+        let interrupt = Interrupt::install().map_err(|e| format!("cannot handle Ctrl-C: {e}"))?;
+        return match chat.interruptible_answer(&[Message::user(question.into())], &interrupt) {
+            Some(result) => result.map(|_| ()),
+            None => Err("answer stopped".into()),
+        };
     }
     chat.conversation()
 }
@@ -232,10 +229,6 @@ impl HttpError {
         matches!(self, Self::Response { status: 401, .. })
     }
 
-    pub(crate) fn unsupported_custom(&self) -> bool {
-        self.is(404, "unknown_url") || self.is(404, "")
-    }
-
     pub(crate) fn message(&self) -> String {
         match self {
             Self::Uncertain => "could not get a complete response from the API".into(),
@@ -250,15 +243,25 @@ impl HttpError {
 pub(crate) struct CatalogModel {
     pub id: String,
     pub room_id: Option<String>,
+    pub mode: Option<String>,
+    pub quantization: Option<String>,
+    pub weights_sha256: Option<String>,
     #[serde(alias = "arch")]
     pub(crate) architecture: Option<String>,
     #[serde(default)]
     pub availability: Availability,
 }
 
+impl CatalogModel {
+    pub(crate) fn public(&self) -> bool {
+        self.room_id.is_none() && self.mode.as_deref().is_none_or(|mode| mode == "OPEN")
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub(crate) struct Availability {
-    pub open: Option<String>,
+    #[serde(rename = "ROOM_E2E_V1")]
+    pub room: Option<String>,
 }
 
 impl Account {
@@ -280,7 +283,7 @@ impl Account {
         Ok(Some(Self { api, session, http: http() }))
     }
 
-    pub(crate) fn reload_session(&mut self) -> Result<(), String> {
+    pub(crate) fn check_current(&self) -> Result<(), String> {
         let session = SessionDir::open(&directory()?, false)
             .and_then(|dir| dir.load())
             .map_err(|error| {
@@ -291,8 +294,22 @@ impl Account {
                 }
             })?;
         session.check(&self.api)?;
-        self.session = session;
+        if session.token() != self.session.token() {
+            return Err(NOT_LOGGED_IN.into());
+        }
         Ok(())
+    }
+
+    pub(crate) fn using(&self, agent: &Agent) -> Self {
+        Self { http: agent.clone(), ..self.clone() }
+    }
+
+    pub(crate) fn url(&self, path: &str) -> String {
+        self.api.url(path)
+    }
+
+    pub(crate) fn cookie(&self) -> String {
+        self.session.cookie()
     }
 
     pub(crate) fn session_token(&self) -> &str {
@@ -310,6 +327,7 @@ impl Account {
             .header("Cookie", self.session.cookie())
             .header("Accept", "text/event-stream")
             .header("Content-Type", "application/json")
+            .header("X-Chat-Mode", "OPEN")
             .header("X-Client-Request-ID", &trace.client_id)
             .send(body)
             .map_err(|_| "cannot reach the API for chat")?;
@@ -331,7 +349,10 @@ impl Account {
         let url = self.api.url(path);
         let mut reply = match body {
             Some(body) => self.http.post(url).header("Cookie", self.session.cookie()).send_json(body),
-            None => self.http.get(url).header("Cookie", self.session.cookie()).call(),
+            None => self.http.get(url)
+                .config().timeout_global(Some(Duration::from_secs(10))).build()
+                .header("Cache-Control", "no-store")
+                .header("Cookie", self.session.cookie()).call(),
         }.map_err(|_| HttpError::Uncertain)?;
         if !reply.status().is_success() {
             return Err(self.response_error(reply));
@@ -397,6 +418,15 @@ const ROOM_REVOKED: &str = "room_access_revoked: access to this custom room was 
 const ROOM_NOT_READY: &str = "room_chain_not_ready: your custom room chain is not ready yet";
 const MODEL_BLOCKED: &str = "model_blocked: this custom room model is blocked by policy";
 
+// Use the same text as the public chat where the conversation has to end.
+fn room_error(error: room_chat::Failure) -> String {
+    match error.1 {
+        "room_access_revoked" => ROOM_REVOKED.into(),
+        "unauthorized" => NOT_LOGGED_IN.into(),
+        _ => error.to_string(),
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct Message {
     role: &'static str,
@@ -412,25 +442,22 @@ impl Message {
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    room_id: Option<&'a str>,
     stream: bool,
     messages: &'a [Message],
 }
 
-fn request_body(model: &str, room_id: Option<&str>, messages: &[Message]) -> Vec<u8> {
+fn request_body(model: &str, messages: &[Message]) -> Vec<u8> {
     serde_json::to_vec(&ChatRequest {
         model,
-        room_id,
         stream: true,
         messages,
     })
     .expect("a chat request is always serializable")
 }
 
-fn trim_history(model: &str, room_id: Option<&str>, messages: &mut Vec<Message>) -> bool {
+fn trim_history(model: &str, messages: &mut Vec<Message>) -> bool {
     // The empty request gives the envelope length. Each message adds its JSON and a comma except the first.
-    let envelope = request_body(model, room_id, &[]).len();
+    let envelope = request_body(model, &[]).len();
     let sizes: Vec<_> = messages
         .iter()
         .map(|message| {
@@ -456,7 +483,8 @@ fn trim_history(model: &str, room_id: Option<&str>, messages: &mut Vec<Message>)
 // blocked on HTTP headers, a partial SSE event, or a stream of keepalives.
 pub(crate) fn with_chat_deadline<T>(
     agent: &Agent,
-    limit: Duration,
+    first_limit: Duration,
+    next_limit: Duration,
     cancel: &AtomicBool,
     run: impl FnOnce(&mpsc::Sender<Instant>) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -464,13 +492,13 @@ pub(crate) fn with_chat_deadline<T>(
     let started = Instant::now();
     thread::scope(|scope| {
         let watchdog = scope.spawn(move || {
-            let mut deadline = started + limit;
+            let mut deadline = started + first_limit;
             let mut error = FIRST_DELTA_TIMEOUT;
             loop {
                 match progress.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(at) if at < deadline => {
                         error = NEXT_DELTA_TIMEOUT;
-                        deadline = at + limit;
+                        deadline = at + next_limit;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return None,
                     _ => {
@@ -516,8 +544,7 @@ impl ChatTrace {
 
 struct Chat {
     account: Account,
-    model: String,
-    room_id: Option<String>,
+    target: Target,
     architecture: Option<String>,
     model_help: String,
     debug: bool,
@@ -554,19 +581,31 @@ impl Chat {
         messages: &[Message],
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<String>, String> {
-        let body = request_body(&self.model, self.room_id.as_deref(), messages);
-        if body.len() > MAX_CHAT_HISTORY {
+        if request_body(self.target.id(), messages).len() > MAX_CHAT_HISTORY {
             return Err("the question exceeds the 1 MiB chat request limit".into());
         }
         self.account.session.check_expiry()?;
+        self.target.recheck(&self.account, agent, None).map_err(room_error)?;
         let mut trace = ChatTrace::new(self.debug);
         trace.log("send", "-");
         trace.log("wait", "-");
         let local_cancel = AtomicBool::new(false);
         let stop = cancel.unwrap_or(&local_cancel);
-        let result = with_chat_deadline(agent, CHAT_IDLE, stop, |progress| {
-            self.stream_answer(agent, &body, stop, cancel.is_some(), &mut trace, progress)
-        });
+        let result = match &self.target {
+            Target::Public(id) => {
+                let body = request_body(id, messages);
+                with_chat_deadline(agent, CHAT_IDLE, CHAT_IDLE, stop, |progress| {
+                    self.stream_answer(agent, &body, stop, cancel.is_some(), &mut trace, progress)
+                })
+            }
+            Target::Room(selection) => {
+                let reserved = room_chat::Reserved::new(&self.account, agent, selection, stop)
+                    .map_err(room_error)?;
+                with_chat_deadline(agent, ROOM_FIRST_DELTA, CHAT_IDLE, stop, |progress| {
+                    self.stream_room(reserved, agent, messages, stop, cancel.is_some(), progress)
+                })
+            }
+        };
         match result.as_ref().err().map(String::as_str) {
             Some(FIRST_DELTA_TIMEOUT) => trace.log("timeout", "first_delta"),
             Some(NEXT_DELTA_TIMEOUT) => trace.log("timeout", "next_delta"),
@@ -593,7 +632,7 @@ impl Chat {
         let mut stdout = AnswerOutput::open(cancel).map_err(|e| format!("cannot open chat output: {e}"))?;
         let mut answer = save_answer.then(String::new);
         let mut printed = false;
-        let completion = stream::consume(reply.into_body().into_reader(), &self.model, self.architecture.as_deref(), &self.account.session, |text| {
+        let completion = stream::consume(reply.into_body().into_reader(), self.target.id(), self.architecture.as_deref(), &self.account.session, |text| {
             stdout.write(text)?;
             printed = true;
             if let Some(saved) = &mut answer {
@@ -623,6 +662,89 @@ impl Chat {
         Ok(answer)
     }
 
+    fn stream_room(
+        &self,
+        reserved: room_chat::Reserved<'_>,
+        agent: &Agent,
+        messages: &[Message],
+        cancel: &AtomicBool,
+        save_answer: bool,
+        progress: &mpsc::Sender<Instant>,
+    ) -> Result<Option<String>, String> {
+        let request = room::ChatRequest {
+            messages: messages.iter().map(|message| room::Message {
+                role: if message.role == "user" { Role::User } else { Role::Assistant },
+                content: message.content.clone(),
+            }).collect(),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            max_tokens: None,
+            stop: None,
+        };
+        let mut stream = reserved.upload(agent, &request, cancel).map_err(room_error)?;
+        let mut stdout = AnswerOutput::open(cancel).map_err(|e| format!("cannot open chat output: {e}"))?;
+        let mut reasoning = stream::Reasoning::new(self.target.id(), self.architecture.as_deref());
+        let mut thinking = stream::Thinking { terminal: io::stderr().is_terminal(), shown: false };
+        let mut answer = save_answer.then(String::new);
+        let mut printed = false;
+        let mut pending = String::new();
+        let mut emit = |text: &str, done: bool| {
+            pending.push_str(text);
+            let token = self.account.session.token();
+            let partial = if done { 0 } else {
+                stream::partial_suffix(pending.split(token).last().unwrap_or_default(), token)
+            };
+            let tail = pending.split_off(pending.len() - partial);
+            let ready = std::mem::replace(&mut pending, tail);
+            let visible = self.account.session.redact(&ready);
+            if !visible.is_empty() {
+                stdout.write(&visible).map_err(|e| format!("cannot write chat response: {e}"))?;
+                printed = true;
+                if let Some(saved) = &mut answer {
+                    if saved.len() + visible.len() <= MAX_CHAT_HISTORY {
+                        saved.push_str(&visible);
+                    } else {
+                        answer = None;
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        };
+        let result = loop {
+            if cancel.load(Ordering::Relaxed) {
+                break Err("answer stopped".into());
+            }
+            match stream.next() {
+                Ok(room_chat::Event::Keepalive) => {}
+                Ok(room_chat::Event::Delta(text)) => {
+                    let _ = progress.send(Instant::now());
+                    let visible = reasoning.push(&text);
+                    if !visible.is_empty() {
+                        thinking.update(false);
+                    }
+                    if let Err(error) = emit(&visible, false) {
+                        break Err(error);
+                    }
+                    thinking.update(reasoning.hidden());
+                }
+                Ok(room_chat::Event::Final(reason, _)) => {
+                    if reasoning.hidden() {
+                        break Err(stream::reasoning_error(Some(reason == FinishReason::Length)));
+                    }
+                    break emit(&reasoning.finish(), true);
+                }
+                Err(error) => break Err(room_error(error)),
+            }
+        };
+        thinking.update(false);
+        if printed && stdout.terminal {
+            eprintln!();
+        }
+        result?;
+        Ok(answer)
+    }
+
     fn conversation(&self) -> Result<(), String> {
         let interrupt = Interrupt::install().map_err(|e| format!("cannot handle Ctrl-C: {e}"))?;
         let stdin = io::stdin();
@@ -634,7 +756,7 @@ impl Chat {
         let mut stdin = stdin.lock();
         let mut history = Vec::new();
         let mut first_prompt = true;
-        let safe_model = self.account.text(&self.model);
+        let safe_model = self.account.text(self.target.id());
         loop {
             let model = first_prompt.then_some(safe_model.as_str());
             let input = prompt(&mut tty, &mut stdin, &interrupt, model).map_err(|e| format!("cannot read question: {e}"))?;
@@ -647,13 +769,13 @@ impl Chat {
                 Input::Interrupted => continue,
             };
             let user = Message::user(question);
-            if request_body(&self.model, self.room_id.as_deref(), std::slice::from_ref(&user)).len() > MAX_CHAT_HISTORY {
+            if request_body(self.target.id(), std::slice::from_ref(&user)).len() > MAX_CHAT_HISTORY {
                 eprintln!("! the question exceeds the 1 MiB chat request limit");
                 continue;
             }
             let mut candidate = history.clone();
             candidate.push(user);
-            let trimmed = trim_history(&self.model, self.room_id.as_deref(), &mut candidate);
+            let trimmed = trim_history(self.target.id(), &mut candidate);
             let notice = match self.interruptible_answer(&candidate, &interrupt) {
                 Some(Ok(Some(content))) if content.trim().is_empty() => continue,
                 Some(Ok(Some(content))) => {
@@ -661,7 +783,7 @@ impl Chat {
                         role: "assistant",
                         content,
                     });
-                    let trimmed_after_answer = trim_history(&self.model, self.room_id.as_deref(), &mut candidate);
+                    let trimmed_after_answer = trim_history(self.target.id(), &mut candidate);
                     if !candidate.is_empty() {
                         history = candidate;
                         if trimmed || trimmed_after_answer {
@@ -753,8 +875,7 @@ mod tests {
             let session = Session::from_headers(&headers, &api).unwrap();
             let chat = Chat {
                 account: Account { api, session, http: http() },
-                model: "qwen3.6".into(),
-                room_id: None,
+                target: Target::Public("qwen3.6".into()),
                 architecture: None,
                 model_help: String::new(),
                 debug: false,
@@ -785,7 +906,7 @@ mod tests {
             let agent = chat_http();
             let mut trace = ChatTrace::new(false);
             let cancel = AtomicBool::new(false);
-            let result = with_chat_deadline(&agent, Duration::from_millis(250), &cancel, |progress| {
+            let result = with_chat_deadline(&agent, Duration::from_millis(250), Duration::from_millis(250), &cancel, |progress| {
                 chat.stream_answer(&agent, b"", &cancel, false, &mut trace, progress)
             });
             assert_eq!(result.unwrap_err(), expected);
@@ -801,9 +922,9 @@ mod tests {
             history.push(Message::user(n.to_string()));
             history.push(assistant("reply"));
         }
-        assert!(!trim_history(MODEL, None, &mut history));
+        assert!(!trim_history(MODEL, &mut history));
         history.push(Message::user("latest".into()));
-        assert!(trim_history(MODEL, None, &mut history));
+        assert!(trim_history(MODEL, &mut history));
         assert_eq!(history.len(), 199);
         assert_eq!(history[0].content, "1");
         assert_eq!(history.last().unwrap().content, "latest");
@@ -816,17 +937,17 @@ mod tests {
             assistant(&"\"".repeat(MAX_CHAT_HISTORY / 2)),
             Message::user("latest".into()),
         ];
-        assert!(trim_history(MODEL, None, &mut history));
+        assert!(trim_history(MODEL, &mut history));
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "latest");
 
-        let overhead = request_body(MODEL, None, &[Message::user(String::new()), assistant("")]).len();
+        let overhead = request_body(MODEL, &[Message::user(String::new()), assistant("")]).len();
         let mut boundary = vec![Message::user("a".repeat(MAX_CHAT_HISTORY - overhead)), assistant("")];
-        assert_eq!(request_body(MODEL, None, &boundary).len(), MAX_CHAT_HISTORY);
-        assert!(!trim_history(MODEL, None, &mut boundary));
-        assert!(trim_history("longer-model-id", None, &mut boundary.clone()));
+        assert_eq!(request_body(MODEL, &boundary).len(), MAX_CHAT_HISTORY);
+        assert!(!trim_history(MODEL, &mut boundary));
+        assert!(trim_history("longer-model-id", &mut boundary.clone()));
         boundary[0].content.push('b');
-        assert!(trim_history(MODEL, None, &mut boundary));
+        assert!(trim_history(MODEL, &mut boundary));
         assert!(boundary.is_empty());
     }
 }

@@ -125,7 +125,7 @@ fn prepare(
                 let thinking = message.reasoning_content.as_deref();
                 let fingerprint = assistant_fingerprint(&content, &calls);
                 let replay = cache.lock().unwrap().replay(
-                    history.context,
+                    history.context.clone(),
                     &content,
                     &calls,
                     Thinking {
@@ -189,9 +189,10 @@ pub(super) fn complete(
     body: &[u8],
     response: &mut Response<'_>,
 ) -> Result<(), Error> {
+    super::http::check_target(body)?;
     let input: Input = serde_json::from_slice(body)
         .map_err(|_| Error::invalid("Invalid chat request JSON or field types."))?;
-    let model = state.model(input.model.as_deref())?;
+    let model = state.chat_model(input.model.as_deref(), agent)?;
     let tools = Tools::from_request(&input.tools, &input.tool_choice).map_err(Error::invalid)?;
     let prompt = prepare(&input, &model, &tools, &state.cache, state.strip_thinking)?;
     let identifier = getrandom::u64()
@@ -203,7 +204,7 @@ pub(super) fn complete(
             .stream_options
             .is_some_and(|options| options.include_usage),
         id: format!("chatcmpl-{identifier:016x}"),
-        model: model.id.clone(),
+        model: model.id().to_owned(),
         created: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -337,7 +338,9 @@ impl completion::Output for Output<'_, '_> {
 mod tests {
     use super::super::completion::{read_completion, Redactor};
     use super::*;
-    use crate::chat::stream::Segment;
+    use crate::{chat::stream::Segment, room_chat::Target};
+    use publicompute_proto::room::Selection;
+    use super::super::prompt::Request;
     use std::{
         net::{TcpListener, TcpStream},
         sync::mpsc,
@@ -345,9 +348,9 @@ mod tests {
 
     fn model() -> Model {
         Model {
-            id: "qwen4-35b-a3b".into(),
-            room_id: None,
+            target: Target::Public("qwen4-35b-a3b".into()),
             architecture: None,
+            scope: Default::default(),
         }
     }
 
@@ -364,7 +367,10 @@ mod tests {
     #[test]
     fn normalizes_history_and_applies_coordinator_limits() {
         let model = Model {
-            room_id: Some("private".into()),
+            target: Target::Room(Selection {
+                room_id: "private".into(), model_id: model().id().into(),
+                quantization: "Q4".into(), weights_sha256: [1; 32],
+            }),
             ..model()
         };
         let request = json!({
@@ -381,9 +387,11 @@ mod tests {
         });
         let input: Input = serde_json::from_value(request.clone()).unwrap();
         let prompt = prepare(&input, &model, &tools(), &Mutex::default(), true).unwrap();
-        let body: Value = serde_json::from_slice(&prompt.body).unwrap();
-        assert_eq!(body["room_id"], "private");
-        assert_eq!(body["stream"], true);
+        let Request::Room(sealed_input) = prompt.request else { panic!("expected a room request"); };
+        let body = serde_json::to_value(sealed_input).unwrap();
+        assert!(body.get("room_id").is_none());
+        assert!(body.get("model").is_none());
+        assert!(body.get("stream").is_none());
         assert_eq!(body["max_tokens"], 23);
         assert_eq!(body["stop"], json!(["a", "b", "c", "d"]));
         assert_eq!(body["messages"][0]["role"], "system");
@@ -418,7 +426,7 @@ mod tests {
 
     #[test]
     fn splits_reasoning_without_losing_whitespace_at_any_tag_boundary() {
-        for (model, implicit) in [(model().id, true), ("other".to_owned(), false)] {
+        for (model, implicit) in [(model().id().to_owned(), true), ("other".to_owned(), false)] {
             let mut splitter = ReasoningSplitter::new(&model, None);
             let mut reasoning = String::new();
             let mut answer = String::new();
@@ -459,7 +467,7 @@ mod tests {
             stream: false,
             include_usage: false,
             id: "test".into(),
-            model: model().id,
+            model: model().id().to_owned(),
             created: 0,
         };
         let (progress, _) = mpsc::channel();

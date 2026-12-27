@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
 const MAX_HEADER: usize = 64 * 1024;
@@ -53,6 +54,27 @@ impl From<io::Error> for Error {
             _ => Self::invalid("Could not read the complete HTTP request."),
         }
     }
+}
+
+pub(super) fn check_target(body: &[u8]) -> Result<(), Error> {
+    fn reject<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+        Err(serde::de::Error::custom("destination override"))
+    }
+
+    #[derive(Deserialize)]
+    struct TargetFields {
+        #[serde(rename = "room_id", default, deserialize_with = "reject")]
+        _room_id: (),
+        #[serde(rename = "mode", default, deserialize_with = "reject")]
+        _mode: (),
+        #[serde(rename = "quantization", default, deserialize_with = "reject")]
+        _quantization: (),
+        #[serde(rename = "weights_sha256", default, deserialize_with = "reject")]
+        _weights_sha256: (),
+    }
+
+    serde_json::from_slice::<TargetFields>(body).map(|_| ())
+        .map_err(|_| Error::invalid("Invalid JSON or unsupported destination override."))
 }
 
 pub(super) struct Request {
@@ -206,6 +228,7 @@ fn chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, Error> {
                         | "content-length"
                         | "transfer-encoding"
                         | "expect"
+                        | "x-chat-mode"
                 ) {
                     return Err(Error::new(
                         403,
@@ -270,6 +293,9 @@ pub(super) fn read_request(
                 "forbidden",
                 "Origin headers are forbidden.",
             ));
+        }
+        if name == "x-chat-mode" {
+            return Err(Error::invalid("Set the chat mode when starting the local server."));
         }
         if name == "host" && !loopback_host(&value) {
             return Err(invalid_host());

@@ -20,7 +20,7 @@
 //! stage when relaying a confirmation and stamp it with the upstream link
 //! epoch so the head can recognize retired links.
 
-use crate::sampling::{campiona_tagli, Tagli};
+use crate::sampling::{campiona_tagli, SamplingParams, Tagli};
 use crate::experts::{self, RecEsperti};
 use crate::draft::{effective_rewind_cap, piano_mtp, MtpPlan};
 use crate::engine::{Engine, Row, MtpRow};
@@ -403,7 +403,8 @@ struct Stage {
     last_round: HashMap<u32, u64>,
     chain_epoch: u64,
     ctx_per_slot: u32,
-    campion: HashMap<u64, (f32, u64, Tagli)>,
+    eog_ids: Vec<usize>,
+    campion: HashMap<u64, SamplingParams>,
     conferme: Option<Writer>,
     upstream: Arc<Mutex<Upstream>>,
     /// Predecessor's control stream epoch (from `Hello`), stamped on outgoing `Confirmation` messages.
@@ -510,6 +511,7 @@ fn accept_streams(
 
 impl Stage {
     fn new(m: Engine, o: &StageOptions, tx: EventTx) -> Self {
+        let eog_ids = m.eog_ids();
         Self {
             m,
             role: o.role,
@@ -520,6 +522,7 @@ impl Stage {
             last_round: HashMap::new(),
             chain_epoch: 0,
             ctx_per_slot: o.ctx_per_slot,
+            eog_ids,
             campion: HashMap::new(),
             conferme: None,
             upstream: Arc::new(Mutex::new(Upstream { downstream_epoch: 1, ..Default::default() })),
@@ -913,13 +916,13 @@ impl Stage {
             }
             (Role::Tail, None) => {
                 if b.last {
-                    let (temp, seed, tagli) = *self.campion.get(&b.conversation_id).ok_or("unknown sampling mode")?;
-                    let (mut t, mut lp) = campiona_tagli(self.m.logits(n - 1)?, temp, seed, b.first_token_step, tagli)?;
+                    let params = *self.campion.get(&b.conversation_id).ok_or("unknown sampling mode")?;
+                    let masked = crate::sampling::apply_eog_mask(self.m.logits(n - 1)?, params.ignore_eos, &self.eog_ids);
+                    let (mut t, mut lp) = campiona_tagli(&masked, params.temperature, params.root_seed, b.first_token_step, params.cutoffs)?;
                     if let Some(f) = self.prova_pilota {
-                        let l = self.m.logits(n - 1)?;
-                        if let Some(alt) = crate::sampling::pilota(l, t, seed, b.first_token_step, f, 0) {
+                        if let Some(alt) = crate::sampling::pilota(&masked, t, params.root_seed, b.first_token_step, f, 0) {
                             t = alt;
-                            lp = crate::sampling::logprob(l, alt);
+                            lp = crate::sampling::logprob(&masked, alt);
                         }
                     }
                     if self.registra_top {
@@ -1114,6 +1117,14 @@ impl Stage {
         Ok(())
     }
 
+    fn ignore_eos(&self, conv: u64) -> bool {
+        self.campion.get(&conv).is_some_and(|s| s.ignore_eos)
+    }
+
+    fn is_eog_stop(&self, conv: u64, token: i32) -> bool {
+        !self.ignore_eos(conv) && self.m.e_eog(token)
+    }
+
     /// Sample step rows: collect all logits, sample in parallel (`--sampling-threads`,
     /// bit-identical to sequential), then build tokens. A row error (unknown
     /// sampling settings, null logits) fails only that conversation.
@@ -1122,10 +1133,10 @@ impl Stage {
         let mut row_errors: Vec<(usize, String)> = Vec::new();
         let mut params = Vec::with_capacity(kept.len());
         let mut tagli = Vec::with_capacity(kept.len());
-        let mut rows: Vec<&[f32]> = Vec::with_capacity(kept.len());
+        let mut masked_rows: Vec<std::borrow::Cow<'_, [f32]>> = Vec::with_capacity(kept.len());
         for (j, r) in kept.iter().enumerate() {
-            let (p, tg) = match self.campion.get(&r.conversation_id) {
-                Some(&(temp, seed, tg)) => ((temp, seed, r.conversation_step), tg),
+            let sp = match self.campion.get(&r.conversation_id) {
+                Some(&sp) => sp,
                 None => {
                     row_errors.push((j, "unknown sampling mode".into()));
                     continue;
@@ -1134,13 +1145,14 @@ impl Stage {
             match self.m.logits(j) {
                 Ok(l) => {
                     idx.push(j);
-                    params.push(p);
-                    tagli.push(tg);
-                    rows.push(l);
+                    params.push((sp.temperature, sp.root_seed, r.conversation_step));
+                    tagli.push(sp.cutoffs);
+                    masked_rows.push(crate::sampling::apply_eog_mask(l, sp.ignore_eos, &self.eog_ids));
                 }
                 Err(e) => row_errors.push((j, e)),
             }
         }
+        let rows: Vec<&[f32]> = masked_rows.iter().map(|r| r.as_ref()).collect();
         let th = crate::sampling::thread_effettivi(self.thread_campiona, rows.len());
         let mut ris = crate::sampling::campiona_righe_tagli(&rows, &params, &tagli, th);
         if let Some(f) = self.prova_pilota {
@@ -1182,7 +1194,9 @@ impl Stage {
             } else {
                 let campionati: Vec<i32> = (0..valide).map(|i| per_riga[j + i].unwrap().0 as i32).collect();
                 let ingressi: Vec<i32> = (0..valide).map(|i| kept[j + i].draft_token).collect();
-                crate::draft::accepted_rows(&campionati, &ingressi, |t| self.m.e_eog(t))
+                let conv_id = kept[j].conversation_id;
+                let ignore_eos = self.ignore_eos(conv_id);
+                crate::draft::accepted_rows(&campionati, &ingressi, |t| !ignore_eos && self.m.e_eog(t))
             };
             for i in 0..n {
                 accettate[j + i] = true;
@@ -1273,7 +1287,7 @@ impl Stage {
             stati.extend_from_slice(self.m.mtp_state(i)?);
         }
         let mut rows: Vec<MtpRow> = (0..n).map(|i| MtpRow { token: b.token[i], pos: (p0 as usize + i) as i32, seq: seq as i32, logits: false }).collect();
-        let primo = primo.filter(|&t| !self.m.e_eog(t) && p0 + (n as u32) < self.ctx_per_slot);
+        let primo = primo.filter(|&t| !self.is_eog_stop(conv, t) && p0 + (n as u32) < self.ctx_per_slot);
         if let Some(t) = primo {
             rows.push(MtpRow { token: t, pos: (p0 as usize + n) as i32, seq: seq as i32, logits: true });
         }
@@ -1284,7 +1298,7 @@ impl Stage {
         if let Some(t) = primo {
             let l = self.m.mtp_logits(n)?;
             // The proposal follows the first sample, so the tail checks it one step later.
-            let d = draft_token(self.campion.get(&conv), l, b.first_token_step + 1)?;
+            let d = draft_token(self.campion.get(&conv), l, b.first_token_step + 1, &self.eog_ids)?;
             if let Some(r) = &mut self.registro_mtp {
                 r.write(conv, b.first_token_step, t, d, 0, 0, l);
             }
@@ -1320,7 +1334,7 @@ impl Stage {
             let mut scelte: Vec<usize> = Vec::new();
             for (i, c) in catene.iter().enumerate() {
                 let Some(&ultima) = c.draft.last() else { continue };
-                if c.draft.len() != prof - 1 || c.draft.len() >= c.k || self.m.e_eog(ultima) || c.pos >= self.ctx_per_slot {
+                if c.draft.len() != prof - 1 || c.draft.len() >= c.k || self.is_eog_stop(c.conv, ultima) || c.pos >= self.ctx_per_slot {
                     continue;
                 }
                 if ultima < 0 || ultima as usize >= self.m.n_vocab {
@@ -1347,7 +1361,7 @@ impl Stage {
             for (r, &i) in scelte.iter().enumerate() {
                 let c = &mut catene[i];
                 // The proposal at depth `prof` is checked that many steps after `c.step`.
-                let drawn = self.m.mtp_logits(r).and_then(|l| Ok((draft_token(self.campion.get(&c.conv), l, c.step + prof as u32)?, l)));
+                let drawn = self.m.mtp_logits(r).and_then(|l| Ok((draft_token(self.campion.get(&c.conv), l, c.step + prof as u32, &self.eog_ids)?, l)));
                 match drawn {
                     Ok((d, l)) => {
                         if let Some(reg) = &mut self.registro_mtp {
@@ -1393,7 +1407,7 @@ impl Stage {
             };
             // Stop drafting after the last sample while retaining the saved prefix.
             let pos0 = kept[j].position + 1;
-            if self.m.e_eog(campionati[n - 1]) || pos0 + n as u32 > self.ctx_per_slot {
+            if self.is_eog_stop(conv, campionati[n - 1]) || pos0 + n as u32 > self.ctx_per_slot {
                 self.mtp.remove(&conv);
                 continue;
             }
@@ -1446,7 +1460,7 @@ impl Stage {
                 st.prossima = done;
             }
             let step = kept[ultima].conversation_step;
-            let drawn = self.m.mtp_logits(riga_mtp).and_then(|l| Ok((draft_token(self.campion.get(&conv), l, step + 1)?, l)));
+            let drawn = self.m.mtp_logits(riga_mtp).and_then(|l| Ok((draft_token(self.campion.get(&conv), l, step + 1, &self.eog_ids)?, l)));
             match drawn {
                 Ok((d, l)) => {
                     if let Some(r) = &mut self.registro_mtp {
@@ -1808,16 +1822,18 @@ pub fn run(m: Engine, o: &StageOptions) -> Result<(), String> {
 /// check it. A sampled conversation draws with the cutoffs, seed and step of
 /// that check, so the two distributions see the same noise and agree as often
 /// as they overlap. Greedy and unknown conversations take the maximum.
-fn draft_token(sampling: Option<&(f32, u64, Tagli)>, logits: &[f32], step: u32) -> Result<i32, String> {
-    match sampling {
-        Some(&(temp, seed, tagli)) if temp > 0.0 => campiona_tagli(logits, temp, seed, step, tagli).map(|(t, _)| t as i32),
-        _ => Ok(crate::sampling::argmax(logits) as i32),
-    }
+fn draft_token(sampling: Option<&SamplingParams>, logits: &[f32], step: u32, eog_ids: &[usize]) -> Result<i32, String> {
+    crate::sampling::select_draft_token(sampling, logits, step, eog_ids)
 }
 
-/// Conversation sampling as declared by `Open`: temperature, root seed and cutoffs (0 = no cutoff).
-fn sampling_from_open(c: &pb::Sampling) -> (f32, u64, Tagli) {
-    (c.temperature, c.root_seed, Tagli { top_p: c.top_p, top_k: c.top_k })
+/// Conversation sampling as declared by `Open`: temperature, root seed, cutoffs (0 = no cutoff), and EOG masking.
+fn sampling_from_open(c: &pb::Sampling) -> SamplingParams {
+    SamplingParams {
+        temperature: c.temperature,
+        root_seed: c.root_seed,
+        cutoffs: Tagli { top_p: c.top_p, top_k: c.top_k },
+        ignore_eos: c.ignore_eos,
+    }
 }
 
 #[cfg(test)]
@@ -1958,9 +1974,10 @@ mod test {
     #[test]
     fn tail_reads_sampling_cutoffs_from_open() {
         use prost::Message;
-        let open = pb::Open { sampling: Some(pb::Sampling { temperature: 1.5, root_seed: 9, top_p: 0.0, top_k: 1 }), ..Default::default() };
+        let open = pb::Open { sampling: Some(pb::Sampling { temperature: 1.5, root_seed: 9, top_p: 0.0, top_k: 1, ignore_eos: false }), ..Default::default() };
         let letto = pb::Open::decode(open.encode_to_vec().as_slice()).unwrap();
-        let (temp, seed, tagli) = sampling_from_open(&letto.sampling.unwrap());
+        let params = sampling_from_open(&letto.sampling.unwrap());
+        let (temp, seed, tagli) = (params.temperature, params.root_seed, params.cutoffs);
         assert_eq!(tagli, Tagli { top_p: 0.0, top_k: 1 });
         let l: Vec<f32> = (0..64).map(|i| ((i * 37 % 64) as f32) * 0.1).collect();
         let am = crate::sampling::argmax(&l);
@@ -1969,7 +1986,9 @@ mod test {
         }
         // With cutoffs absent, seeded sampling uses the full distribution.
         let vecchio = pb::Sampling { temperature: 1.5, root_seed: 9, ..Default::default() };
-        let (t2, s2, tg2) = sampling_from_open(&vecchio);
+        let params2 = sampling_from_open(&vecchio);
+        let (t2, s2, tg2) = (params2.temperature, params2.root_seed, params2.cutoffs);
+        assert!(!params2.ignore_eos);
         assert!(tg2.nessuno());
         for step in 0..50u32 {
             assert_eq!(campiona_tagli(&l, t2, s2, step, tg2).unwrap(), crate::sampling::sampling(&l, 1.5, 9, step).unwrap());
@@ -1990,16 +2009,16 @@ mod test {
             (state >> 40) as f32 / (1u64 << 24) as f32
         };
         for tagli in [Tagli::default(), Tagli { top_p: 0.9, top_k: 0 }] {
-            let sampling = (0.7f32, 41u64, tagli);
+            let sampling = SamplingParams { temperature: 0.7f32, root_seed: 41u64, cutoffs: tagli, ignore_eos: false };
             let (mut shared, mut greedy) = (0, 0);
             for step in 0..STEPS {
                 // A few plausible tokens above a low tail, and a draft block
                 // whose logits are a noisy copy of the model's.
                 let main: Vec<f32> = (0..VOCAB).map(|i| if i % 50 == 0 { unit() * 3.0 + 6.0 } else { unit() * 2.0 - 4.0 }).collect();
                 let draft: Vec<f32> = main.iter().map(|&v| v + (unit() - 0.5) * 0.6).collect();
-                let verified = campiona_tagli(&main, sampling.0, sampling.1, step, tagli).unwrap().0 as i32;
-                shared += u32::from(draft_token(Some(&sampling), &draft, step).unwrap() == verified);
-                greedy += u32::from(draft_token(None, &draft, step).unwrap() == verified);
+                let verified = campiona_tagli(&main, sampling.temperature, sampling.root_seed, step, tagli).unwrap().0 as i32;
+                shared += u32::from(draft_token(Some(&sampling), &draft, step, &[]).unwrap() == verified);
+                greedy += u32::from(draft_token(None, &draft, step, &[]).unwrap() == verified);
             }
             let rate = |hits: u32| hits as f64 / STEPS as f64 * 100.0;
             println!("{tagli:?}: shared noise {shared}/{STEPS} ({:.3}%), greedy {greedy}/{STEPS} ({:.3}%), gain {:.3} points",
@@ -2067,7 +2086,7 @@ mod test {
         let path = dir.path().join("drafts.bin");
         stage.registro_mtp = Some(MtpTrace::open(path.to_str().unwrap(), n_vocab).unwrap());
         stage.reset(pb::Reset { chain_epoch: 1 }).unwrap();
-        let sampling = pb::Sampling { temperature: 0.7, root_seed: 23, top_p: 0.95, top_k: 0 };
+        let sampling = pb::Sampling { temperature: 0.7, root_seed: 23, top_p: 0.95, top_k: 0, ignore_eos: false };
         stage.open(pb::Open {
             conversation_id: 1,
             attempt_id: 1,
@@ -2121,9 +2140,11 @@ mod test {
     #[test]
     fn greedy_drafts_take_the_maximum() {
         let logits = [0.0f32, 3.0, 3.0, 1.0];
-        assert_eq!(draft_token(None, &logits, 4).unwrap(), 1);
-        assert_eq!(draft_token(Some(&(0.0, 9, Tagli::default())), &logits, 4).unwrap(), 1);
-        assert!(draft_token(Some(&(0.7, 9, Tagli::default())), &[f32::NAN; 4], 4).is_err());
+        let greedy = SamplingParams { temperature: 0.0, root_seed: 9, cutoffs: Tagli::default(), ignore_eos: false };
+        let sampled = SamplingParams { temperature: 0.7, root_seed: 9, cutoffs: Tagli::default(), ignore_eos: false };
+        assert_eq!(draft_token(None, &logits, 4, &[]).unwrap(), 1);
+        assert_eq!(draft_token(Some(&greedy), &logits, 4, &[]).unwrap(), 1);
+        assert!(draft_token(Some(&sampled), &[f32::NAN; 4], 4, &[]).is_err());
     }
 
     #[test]

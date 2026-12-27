@@ -7,19 +7,23 @@ use std::{
     time::Instant,
 };
 
+use publicompute_proto::room::FinishReason;
 use serde::Serialize;
 use serde_json::Value;
 use ureq::Agent;
 
-use crate::chat::{
-    stream::{partial_suffix, ReasoningSplitter, Segment, Sse},
-    with_chat_deadline, ChatTrace, HttpError, CHAT_IDLE, NOT_LOGGED_IN,
+use crate::{
+    chat::{
+        stream::{partial_suffix, ReasoningSplitter, Segment, Sse},
+        with_chat_deadline, ChatTrace, HttpError, CHAT_IDLE, NOT_LOGGED_IN, ROOM_FIRST_DELTA,
+    },
+    room_chat::{self, Target},
 };
 
 use super::{
     cache::Transcript,
     http::Error,
-    prompt::Prompt,
+    prompt::{Prompt, Request},
     tools::{self, ToolCall, ToolCallParser, Tools},
     Model, ReasoningMode, State,
 };
@@ -81,67 +85,71 @@ pub(super) fn generate(
         prompt,
         mode,
     } = generation;
-    let original = state.account.lock().unwrap().clone();
-    let result = with_chat_deadline(agent, CHAT_IDLE, cancel, |progress| {
-        let mut trace = ChatTrace::new(false);
-        let mut account = original.clone();
-        let reply = (|| {
-            let reply = account
-                .post_chat(agent, &prompt.body, &mut trace)
-                .map_err(upstream_failed)?;
-            if reply.status().as_u16() != 401 {
-                return Ok(reply);
+    let account = &state.account;
+    let room_failure = |error: room_chat::Failure| Error::new(error.0, error.1, error.2);
+    let reserved = match &model.target {
+        Target::Public(_) => None,
+        Target::Room(selection) => Some(room_chat::Reserved::new(account, agent, selection, cancel)
+            .map_err(room_failure)?),
+    };
+    let first_limit = if reserved.is_some() { ROOM_FIRST_DELTA } else { CHAT_IDLE };
+    let result = with_chat_deadline(agent, first_limit, CHAT_IDLE, cancel, |progress| {
+        let mut redactor = Redactor::new(account.session_token(), account.session_token());
+        output.redact_model(|model| redactor.text(model));
+        let result = (|| match (&prompt.request, reserved) {
+            (Request::Room(request), Some(reserved)) => {
+                let mut stream = reserved.upload(agent, request, cancel).map_err(room_failure)?;
+                output.start().map_err(write_failed)?;
+                collect_completion(model, mode, tools, &mut redactor, output, progress, |emit| loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Error::new(502, "client_disconnected", "The local client disconnected."));
+                    }
+                    match stream.next().map_err(room_failure)? {
+                        room_chat::Event::Keepalive => emit(Chunk::Keepalive)?,
+                        room_chat::Event::Delta(text) => emit(Chunk::Text(&text))?,
+                        room_chat::Event::Final(reason, usage) => {
+                            let prompt_tokens = u64::from(usage.prompt_tokens);
+                            let completion_tokens = u64::from(usage.completion_tokens);
+                            return Ok(End {
+                                reason: match reason {
+                                    FinishReason::Stop => "stop",
+                                    FinishReason::Length => "length",
+                                }.into(),
+                                usage: Usage {
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    total_tokens: prompt_tokens + completion_tokens,
+                                    prompt_tokens_details: PromptUsage { cached_tokens: u64::from(usage.cached_tokens) },
+                                },
+                                seat: "-".into(),
+                            });
+                        }
+                    }
+                })
             }
-            drop(reply);
-            {
-                let mut shared = state.account.lock().unwrap();
-                shared
-                    .reload_session()
-                    .map_err(|message| Error::new(401, "unauthorized", message))?;
-                account = shared.clone();
-            }
-            account
-                .post_chat(agent, &prompt.body, &mut trace)
-                .map_err(upstream_failed)
-        })();
-        let result = reply.and_then(|reply| {
-            let mut redactor = Redactor::new(original.session_token(), account.session_token());
-            output.redact_model(|model| redactor.text(model));
-            if !reply.status().is_success() {
-                let HttpError::Response {
-                    status,
-                    code,
-                    message,
-                } = account.response_error(reply)
-                else {
-                    unreachable!("an HTTP response has a status");
-                };
-                if status == 401 {
-                    return Err(Error::new(status, "unauthorized", NOT_LOGGED_IN));
+            (Request::Public(body), None) => {
+                account.check_current().map_err(|message| Error::new(401, "unauthorized", message))?;
+                let mut trace = ChatTrace::new(false);
+                let reply = account.post_chat(agent, body, &mut trace).map_err(upstream_failed)?;
+                if !reply.status().is_success() {
+                    let HttpError::Response { status, code, message } = account.response_error(reply)
+                        else { unreachable!("an HTTP response has a status"); };
+                    if status == 401 {
+                        return Err(Error::new(status, "unauthorized", NOT_LOGGED_IN));
+                    }
+                    let code = if code.is_empty() { "upstream_error".into() } else { redactor.text(&code) };
+                    let message = if message.is_empty() {
+                        format!("The coordinator returned HTTP {status}.")
+                    } else {
+                        redactor.text(&message)
+                    };
+                    return Err(Error::new(status, code, message));
                 }
-                let code = if code.is_empty() {
-                    "upstream_error".into()
-                } else {
-                    redactor.text(&code)
-                };
-                let message = if message.is_empty() {
-                    format!("The coordinator returned HTTP {status}.")
-                } else {
-                    redactor.text(&message)
-                };
-                return Err(Error::new(status, code, message));
+                output.start().map_err(write_failed)?;
+                read_completion(reply.into_body().into_reader(), model, mode, tools, &mut redactor, output, progress)
             }
-            output.start().map_err(write_failed)?;
-            read_completion(
-                reply.into_body().into_reader(),
-                model,
-                mode,
-                tools,
-                &mut redactor,
-                output,
-                progress,
-            )
-        });
+            _ => Err(upstream_failed("The prompt and destination do not match.")),
+        })();
         Ok(result)
     })
     .map_err(|message| Error::new(504, "timeout", message))?;
@@ -153,7 +161,7 @@ pub(super) fn generate(
         ));
     }
     let completion = result?;
-    if state.verbose {
+    if state.verbose && matches!(model.target, Target::Public(_)) {
         eprintln!(
             "conv={:016x} turn={} prompt={} cached={} seat={}",
             prompt.conversation,
@@ -164,7 +172,7 @@ pub(super) fn generate(
         );
     }
     state.cache.lock().unwrap().remember(
-        prompt.context,
+        prompt.context.clone(),
         completion.transcript.clone(),
         Instant::now(),
     );
@@ -424,6 +432,17 @@ impl Answer<'_, '_> {
     }
 }
 
+enum Chunk<'a> {
+    Keepalive,
+    Text(&'a str),
+}
+
+struct End {
+    reason: String,
+    usage: Usage,
+    seat: String,
+}
+
 pub(super) fn read_completion(
     stream: impl io::Read,
     model: &Model,
@@ -433,8 +452,22 @@ pub(super) fn read_completion(
     output: &mut impl Output,
     progress: &mpsc::Sender<Instant>,
 ) -> Result<Completion, Error> {
-    let mut reader = Sse::new(BufReader::new(stream));
-    let mut splitter = ReasoningSplitter::new(&model.id, model.architecture.as_deref());
+    let metadata = redactor.fork();
+    collect_completion(model, mode, tools, redactor, output, progress, |emit| {
+        read_public(stream, &metadata, emit)
+    })
+}
+
+fn collect_completion(
+    model: &Model,
+    mode: ReasoningMode,
+    tools: &Tools,
+    redactor: &mut Redactor<'_>,
+    output: &mut impl Output,
+    progress: &mpsc::Sender<Instant>,
+    feed: impl FnOnce(&mut dyn FnMut(Chunk<'_>) -> Result<(), Error>) -> Result<End, Error>,
+) -> Result<Completion, Error> {
+    let mut splitter = ReasoningSplitter::new(model.id(), model.architecture.as_deref());
     let implicit = splitter.hidden();
     let mut answer = Answer {
         mode,
@@ -449,67 +482,15 @@ pub(super) fn read_completion(
         thinking_filter: redactor.fork(),
     };
     let mut raw = String::new();
-    let mut finish = None;
-    let mut usage = Usage::default();
-    let mut seat = "-".to_owned();
-    loop {
-        let mut write_error = false;
-        let next = reader.next_with_comments(|comment| {
-            if comment == "keepalive" {
-                output.keepalive().inspect_err(|_| write_error = true)
-            } else {
-                Ok(())
-            }
-        });
-        let (event, data) = match next {
-            Ok(Some(event)) => event,
-            Ok(None) => {
-                return Err(upstream_failed(
-                    "The coordinator stream ended before [DONE].",
-                ))
-            }
-            Err(error) if write_error => return Err(write_failed(error)),
-            Err(_) => return Err(upstream_failed("Could not read the coordinator stream.")),
-        };
-        if event == "publicompute.route" {
-            continue;
-        }
-        if data == "[DONE]" && event != "error" {
-            break;
-        }
-        let value: Value = serde_json::from_str(&data)
-            .map_err(|_| upstream_failed("Invalid JSON in the coordinator stream."))?;
-        if event == "error" || !value["error"].is_null() {
-            return Err(stream_error(&value["error"], redactor));
-        }
-        let choice = &value["choices"][0];
-        if let Some(text) = choice["delta"]["content"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-        {
+    let End { mut reason, usage, seat } = feed(&mut |chunk| match chunk {
+        Chunk::Keepalive => output.keepalive().map_err(write_failed),
+        Chunk::Text(text) => {
             let _ = progress.send(Instant::now());
             let text = redactor.push(text, false);
             raw.push_str(&text);
-            answer.push(&text, &mut splitter, redactor, output)?;
+            answer.push(&text, &mut splitter, redactor, output)
         }
-        if let Some(reason) = choice["finish_reason"]
-            .as_str()
-            .filter(|reason| !reason.is_empty())
-        {
-            finish = Some(redactor.text(reason));
-        }
-        if value["usage"].is_object() {
-            usage = Usage::read(&value["usage"]);
-        }
-        let info = &value["publicompute"];
-        if let Some(kind) = info["seat_kind"].as_str() {
-            seat = crate::chat::terminal::single_line(&redactor.text(kind)).into_owned();
-        } else if let Some(free) = info["free_seat"].as_bool() {
-            seat = if free { "member" } else { "public" }.into();
-        }
-    }
-    let mut reason = finish
-        .ok_or_else(|| upstream_failed("The coordinator stream is missing its finish reason."))?;
+    })?;
     let tail = redactor.push("", true);
     raw.push_str(&tail);
     answer.push(&tail, &mut splitter, redactor, output)?;
@@ -570,6 +551,76 @@ pub(super) fn read_completion(
         seat,
         mode,
     })
+}
+
+fn read_public(
+    stream: impl io::Read,
+    redactor: &Redactor<'_>,
+    emit: &mut dyn FnMut(Chunk<'_>) -> Result<(), Error>,
+) -> Result<End, Error> {
+    let mut reader = Sse::new(BufReader::new(stream));
+    let mut finish = None;
+    let mut usage = Usage::default();
+    let mut seat = "-".to_owned();
+    loop {
+        let mut write_error = None;
+        let next = reader.next_with_comments(|comment| {
+            if comment == "keepalive" {
+                if let Err(error) = emit(Chunk::Keepalive) {
+                    write_error = Some(error);
+                    return Err(io::Error::other("could not write keepalive"));
+                }
+                Ok(())
+            } else {
+                Ok(())
+            }
+        });
+        let (event, data) = match next {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                return Err(upstream_failed(
+                    "The coordinator stream ended before [DONE].",
+                ))
+            }
+            Err(_) if write_error.is_some() => return Err(write_error.unwrap()),
+            Err(_) => return Err(upstream_failed("Could not read the coordinator stream.")),
+        };
+        if event == "publicompute.route" {
+            continue;
+        }
+        if data == "[DONE]" && event != "error" {
+            break;
+        }
+        let value: Value = serde_json::from_str(&data)
+            .map_err(|_| upstream_failed("Invalid JSON in the coordinator stream."))?;
+        if event == "error" || !value["error"].is_null() {
+            return Err(stream_error(&value["error"], redactor));
+        }
+        let choice = &value["choices"][0];
+        if let Some(text) = choice["delta"]["content"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+        {
+            emit(Chunk::Text(text))?;
+        }
+        if let Some(reason) = choice["finish_reason"]
+            .as_str()
+            .filter(|reason| !reason.is_empty())
+        {
+            finish = Some(redactor.text(reason));
+        }
+        if value["usage"].is_object() {
+            usage = Usage::read(&value["usage"]);
+        }
+        let info = &value["publicompute"];
+        if let Some(kind) = info["seat_kind"].as_str() {
+            seat = crate::chat::terminal::single_line(&redactor.text(kind)).into_owned();
+        } else if let Some(free) = info["free_seat"].as_bool() {
+            seat = if free { "member" } else { "public" }.into();
+        }
+    }
+    let reason = finish.ok_or_else(|| upstream_failed("The coordinator stream is missing its finish reason."))?;
+    Ok(End { reason, usage, seat })
 }
 
 fn stream_error(value: &Value, redactor: &Redactor<'_>) -> Error {

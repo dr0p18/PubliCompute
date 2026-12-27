@@ -255,7 +255,8 @@ pub fn get_models(socket: &Socket) -> Result<Vec<LocalModel>, String> {
     serde_json::from_value(v["models"].clone()).map_err(|e| format!("unexpected model list: {e}"))
 }
 
-pub fn set_preference(socket: &Socket, model: Option<&str>, quant: Option<&str>, weights_sha256: Option<&str>) -> Result<Value, String> {
+/// `force` downloads the weights even when the line is below the network standard.
+pub fn set_preference(socket: &Socket, model: Option<&str>, quant: Option<&str>, weights_sha256: Option<&str>, force: bool) -> Result<Value, String> {
     let mut req = match model {
         Some(m) => json!({"op": "preference", "mode": "use", "model": m, "quant": quant}),
         None => json!({"op": "preference", "mode": "free"}),
@@ -263,11 +264,24 @@ pub fn set_preference(socket: &Socket, model: Option<&str>, quant: Option<&str>,
     if let Some(sha) = weights_sha256 {
         req["weights_sha256"] = json!(sha);
     }
+    if force {
+        req["force"] = json!(true);
+    }
     request(socket, &req)
 }
 
 pub fn set_pause(socket: &Socket, active: bool) -> Result<(), String> {
     request(socket, &json!({"op": "pause", "active": active})).map(|_| ())
+}
+
+/// Ask the agent to leave the network the way a stop does, then exit.
+pub fn drain(socket: &Socket) -> Result<(), String> {
+    request(socket, &json!({"op": "drain"})).map(|_| ())
+}
+
+/// True for the errors that mean the agent process has exited.
+pub fn agent_gone(error: &str) -> bool {
+    error == START || error == INSTALL
 }
 
 pub fn follow(socket: &Socket, silence: Duration, on_status: impl FnMut(Status) -> bool) -> Result<(), String> {

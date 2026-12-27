@@ -1,5 +1,6 @@
 use std::{
     fmt,
+    future::Future,
     io::SeekFrom,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -8,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use publicompute_proto::node::{InstalledModel, ModelStatus};
 use reqwest::{header, StatusCode};
 use serde::Serialize;
@@ -22,6 +23,7 @@ use crate::{
     contribution::Contribution,
     control::Live,
     models::{self, Model, ModelFile, Store},
+    network::{self, Bandwidth},
 };
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
@@ -234,26 +236,37 @@ impl Changes {
         store: &Arc<Store>,
         model: &'static Model,
         reply: Option<tokio::sync::oneshot::Receiver<()>>,
+        force: bool,
     ) -> Result<(bool, u64)> {
-        self.request_with_origin(live, store, model, reply, false)
+        self.request_with(live, store, model, reply, false, force, models::download_client, network::measure)
     }
 
+    // A saved choice never skips the line check: only the host's own `use --force` does.
     pub fn request_saved(&self, live: &Arc<Live>, store: &Arc<Store>, model: &'static Model) -> Result<(bool, u64)> {
-        self.request_with_origin(live, store, model, None, true)
+        self.request_with(live, store, model, None, true, false, models::download_client, network::measure)
     }
 
-    fn request_with_origin(
+    // `client` and `probe` are the only ways out to the network, so tests can replace both.
+    #[allow(clippy::too_many_arguments)]
+    fn request_with<Fut>(
         &self, live: &Arc<Live>, store: &Arc<Store>, model: &'static Model,
-        reply: Option<tokio::sync::oneshot::Receiver<()>>, automatic: bool,
-    ) -> Result<(bool, u64)> {
+        reply: Option<tokio::sync::oneshot::Receiver<()>>, automatic: bool, force: bool,
+        client: impl Fn() -> Result<reqwest::Client> + Send + Sync + 'static,
+        probe: impl Fn() -> Fut + Send + Sync + 'static,
+    ) -> Result<(bool, u64)>
+    where
+        Fut: Future<Output = Bandwidth> + Send,
+    {
         let (ticket, installed, missing) = self.begin_with_origin(live, store, model, automatic)?;
+        // Weights already on disk need no line; only a real download is held to the standard.
+        let check_line = missing > 0 && !force && live.network.enabled();
         let (live, store) = (live.clone(), store.clone());
         tokio::spawn(async move {
             // A switch of already verified weights can otherwise close the socket first.
             if let Some(reply) = reply {
                 let _ = reply.await;
             }
-            prepare(live, store, ticket, model, models::download_client).await;
+            prepare(live, store, ticket, model, client, check_line, probe).await;
         });
         Ok((installed, missing))
     }
@@ -347,13 +360,44 @@ impl Changes {
     }
 }
 
-async fn prepare(
+// Why the host's line cannot take a big download, or None when it can or when we cannot tell.
+// A saved reading that already fails the standard is enough; otherwise a missing or stale
+// bandwidth measurement is taken now. A measurement that fails or is rate limited never blocks.
+async fn line_below_standard<Fut: Future<Output = Bandwidth>>(live: &Live, probe: impl Fn() -> Fut) -> Option<String> {
+    let now = network::unix_seconds();
+    if let Some(reason) = live.network.reading().and_then(|reading| reading.below_standard(now)) {
+        return Some(reason);
+    }
+    if live.network.fresh_bandwidth(now).is_some() {
+        return None;
+    }
+    live.network.record_bandwidth(probe().await, network::unix_seconds());
+    live.network.reading()?.below_standard(network::unix_seconds())
+}
+
+async fn prepare<Fut: Future<Output = Bandwidth>>(
     live: Arc<Live>,
     store: Arc<Store>,
     ticket: u64,
     model: &'static Model,
     client: impl Fn() -> Result<reqwest::Client>,
+    check_line: bool,
+    probe: impl Fn() -> Fut,
 ) {
+    if check_line {
+        // Stop here, before any request to the model server and before any file is reserved or written.
+        let mut state = live.changes.subscribe();
+        let reason = tokio::select! {
+            _ = state.wait_for(|s| s.as_ref().is_none_or(|c| c.ticket != ticket)) => return,
+            reason = line_below_standard(&live, probe) => reason,
+        };
+        if let Some(reason) = reason {
+            if live.changes.fail(ticket, anyhow!(reason)) {
+                live.notify();
+            }
+            return;
+        }
+    }
     // Wait for the previous worker to close its file before inspecting the partial again.
     let _worker = store.worker.lock().await;
     let mut state = live.changes.subscribe();
@@ -680,7 +724,7 @@ mod tests {
         let (ticket, _, _) = live.changes.begin(&live, &store, model).unwrap();
         timeout(
             Duration::from_secs(5),
-            prepare(live.clone(), store.clone(), ticket, model, || Ok(client.clone())),
+            prepare(live.clone(), store.clone(), ticket, model, || Ok(client.clone()), false, no_probe()),
         )
         .await
         .unwrap();
@@ -728,7 +772,7 @@ mod tests {
         let live = Live::new();
         let mut state = live.changes.subscribe();
         let (ticket, _, _) = live.changes.begin(&live, &store, model).unwrap();
-        let worker = tokio::spawn(prepare(live.clone(), store.clone(), ticket, model, move || Ok(client.clone())));
+        let worker = tokio::spawn(prepare(live.clone(), store.clone(), ticket, model, move || Ok(client.clone()), false, no_probe()));
         timeout(Duration::from_secs(5), state.wait_for(|state| {
             state.as_ref().is_some_and(|change| change.error.is_some())
         })).await.unwrap().unwrap();
@@ -759,7 +803,7 @@ mod tests {
         let live = Live::new();
         let mut state = live.changes.subscribe();
         let (ticket, _, _) = live.changes.begin(&live, &store, model).unwrap();
-        let worker = tokio::spawn(prepare(live.clone(), store.clone(), ticket, model, move || Ok(client.clone())));
+        let worker = tokio::spawn(prepare(live.clone(), store.clone(), ticket, model, move || Ok(client.clone()), false, no_probe()));
         timeout(Duration::from_secs(5), async {
             while live.changes.view().unwrap().bytes < 3 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -880,7 +924,7 @@ mod tests {
         assert_eq!(missing, 0);
         prepare(live.clone(), store.clone(), ticket, model, || {
             panic!("full partial contacted the network")
-        })
+        }, false, no_probe())
         .await;
         assert!(live.changes.switching().is_some());
         assert_eq!(fs::read(store.file_path(model.primary_file())).unwrap(), WEIGHTS);
@@ -912,7 +956,7 @@ mod tests {
             let live = Live::new();
             let (ticket, installed, missing) = live.changes.begin(&live, &store, model).unwrap();
             assert_eq!((installed, missing), (false, model.total_bytes()));
-            timeout(Duration::from_secs(5), prepare(live.clone(), store.clone(), ticket, model, || Ok(client.clone()))).await.unwrap();
+            timeout(Duration::from_secs(5), prepare(live.clone(), store.clone(), ticket, model, || Ok(client.clone()), false, no_probe())).await.unwrap();
             assert!(live.changes.switching().is_some());
             assert!(fs::symlink_metadata(&path).unwrap().is_file());
             assert_eq!(fs::read(path).unwrap(), WEIGHTS);
@@ -937,7 +981,7 @@ mod tests {
         let store = fixture_store("replace-transfer");
         let live = Live::new();
         let (ticket, _, _) = live.changes.begin(&live, &store, first).unwrap();
-        let old_worker = tokio::spawn(prepare(live.clone(), store.clone(), ticket, first, move || Ok(client.clone())));
+        let old_worker = tokio::spawn(prepare(live.clone(), store.clone(), ticket, first, move || Ok(client.clone()), false, no_probe()));
         timeout(Duration::from_secs(5), async {
             while fs::metadata(store.file_partial(first.primary_file())).map_or(0, |m| m.len()) < 3 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -947,7 +991,7 @@ mod tests {
         .unwrap();
 
         fs::write(store.file_path(second.primary_file()), WEIGHTS).unwrap();
-        assert_eq!(live.changes.request(&live, &store, second, None).unwrap(), (true, 0));
+        assert_eq!(live.changes.request(&live, &store, second, None, false).unwrap(), (true, 0));
         let ready = timeout(Duration::from_secs(5), live.changes.wait_switch())
             .await
             .unwrap();
@@ -988,7 +1032,7 @@ mod tests {
 
     async fn run(live: &Arc<Live>, store: &Arc<Store>, model: &'static Model, client: reqwest::Client) {
         let (ticket, _, _) = live.changes.begin(live, store, model).unwrap();
-        timeout(Duration::from_secs(5), prepare(live.clone(), store.clone(), ticket, model, move || Ok(client.clone())))
+        timeout(Duration::from_secs(5), prepare(live.clone(), store.clone(), ticket, model, move || Ok(client.clone()), false, no_probe()))
             .await
             .unwrap();
     }
@@ -1000,6 +1044,11 @@ mod tests {
 
     fn no_network() -> impl Fn() -> Result<reqwest::Client> {
         || panic!("the network was contacted")
+    }
+
+    // Tests that do not exercise the line check never measure it.
+    fn no_probe() -> impl Fn() -> std::future::Ready<Bandwidth> {
+        || panic!("the line was measured")
     }
 
     fn leak(reply: String) -> &'static str {
@@ -1140,7 +1189,7 @@ mod tests {
         let worker = tokio::spawn(prepare(live.clone(), store.clone(), first, model, {
             let client = client.clone();
             move || Ok(client.clone())
-        }));
+        }, false, no_probe()));
         timeout(Duration::from_secs(5), async {
             while live.changes.view().unwrap().bytes != 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1159,6 +1208,8 @@ mod tests {
             replacement,
             model,
             move || Ok(client.clone()),
+            false,
+            no_probe(),
         ));
         timeout(
             Duration::from_secs(5),
@@ -1207,7 +1258,7 @@ mod tests {
         let store = fixture_store("multi-cancel");
         let live = Live::new();
         let (ticket, _, _) = live.changes.begin(&live, &store, model).unwrap();
-        let worker = tokio::spawn(prepare(live.clone(), store.clone(), ticket, model, move || Ok(client.clone())));
+        let worker = tokio::spawn(prepare(live.clone(), store.clone(), ticket, model, move || Ok(client.clone()), false, no_probe()));
         timeout(Duration::from_secs(5), async {
             while fs::metadata(store.file_partial(&model.files[1])).map_or(0, |m| m.len()) < 4 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1242,7 +1293,7 @@ mod tests {
             let live = Live::new();
             let (ticket, plan, _) = live.changes.begin(&live, &store, model).unwrap();
             assert_eq!(plan, installed == model.files.len());
-            prepare(live.clone(), store.clone(), ticket, model, no_network()).await;
+            prepare(live.clone(), store.clone(), ticket, model, no_network(), false, no_probe()).await;
             assert!(live.changes.switching().is_some());
             assert!(store.installed(model).unwrap());
             assert!(model.files.iter().all(|f| !store.file_partial(f).exists()));
@@ -1250,5 +1301,206 @@ mod tests {
             store.save_active(model, None).unwrap();
             assert!(active_file(&store).exists());
         }
+    }
+
+    type Requests = Arc<std::sync::Mutex<Vec<String>>>;
+
+    const FULL_REPLY: &str = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcdefgh";
+
+    // A host with a network store that is saved to disk, as in production.
+    fn line_live(name: &str) -> Arc<Live> {
+        let dir = crate::stages::tests::tempdir(&format!("{name}-network"));
+        Live::with_network(network::Store::open(Arc::new(fs::File::open(dir).unwrap())))
+    }
+
+    fn measured(down: u64, up: u64) -> Bandwidth {
+        Bandwidth::Measured { down, up, complete: true }
+    }
+
+    // Stands in for the speed test and counts how often it ran.
+    fn probe(calls: &Arc<AtomicU64>, result: fn() -> Bandwidth) -> impl Fn() -> std::future::Ready<Bandwidth> + Send + Sync + 'static {
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(result())
+        }
+    }
+
+    struct Line {
+        live: Arc<Live>,
+        store: Arc<Store>,
+        model: &'static Model,
+        client: reqwest::Client,
+        requests: Requests,
+        server: JoinHandle<()>,
+        calls: Arc<AtomicU64>,
+    }
+
+    // A model server that answers `replies`, in front of an empty store.
+    async fn line(name: &str, replies: &[&'static str]) -> Line {
+        let (client, base, _, requests, server) = https_server(replies, false).await;
+        let mut model = fixture_model(name, WEIGHTS);
+        model.files[0].url = format!("{base}/weights");
+        Line {
+            live: line_live(name),
+            store: fixture_store(name),
+            model: Box::leak(Box::new(model)),
+            client,
+            requests,
+            server,
+            calls: Arc::default(),
+        }
+    }
+
+    impl Line {
+        fn request(&self, force: bool, result: fn() -> Bandwidth) -> Result<(bool, u64)> {
+            let client = self.client.clone();
+            self.live.changes.request_with(
+                &self.live, &self.store, self.model, None, false, force,
+                move || Ok(client.clone()), probe(&self.calls, result),
+            )
+        }
+
+        // Waits until the change either failed or is ready to switch.
+        async fn settle(&self) -> DownloadView {
+            let mut state = self.live.changes.subscribe();
+            timeout(Duration::from_secs(5), state.wait_for(|state| {
+                state.as_ref().is_some_and(|c| c.phase == Phase::Failed || c.deadline().is_some())
+            })).await.unwrap().unwrap();
+            self.live.changes.view().unwrap()
+        }
+
+        async fn finished(self) -> (usize, u64) {
+            self.server.await.unwrap();
+            (self.requests.lock().unwrap().len(), self.calls.load(Ordering::Relaxed))
+        }
+
+        fn weights_installed(&self) -> bool {
+            fs::read(self.store.file_path(self.model.primary_file())).is_ok_and(|bytes| bytes == WEIGHTS)
+        }
+    }
+
+    fn never_measured() -> Bandwidth {
+        panic!("the line was measured")
+    }
+
+    #[tokio::test]
+    async fn a_fresh_slow_reading_stops_the_download_before_any_request() {
+        let line = line("line-fresh-slow", &[]).await;
+        line.live.network.record_bandwidth(measured(60_000_000, 200_000_000), network::unix_seconds());
+        line.request(false, never_measured).unwrap();
+        let view = line.settle().await;
+        assert_eq!((view.state, view.bytes), ("failed", 0));
+        let error = view.error.unwrap();
+        assert!(error.contains("60.0 Mbit/s down") && error.contains("100 Mbit/s") && error.contains("--force"), "{error}");
+        assert!(!line.store.file_partial(line.model.primary_file()).exists());
+        assert_eq!(line.live.changes.inventory().unwrap().status(), publicompute_proto::node::ModelStatus::Failed);
+        assert_eq!(line.finished().await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_slow_round_trip_stops_the_download_without_measuring_again() {
+        let line = line("line-slow-rtt", &[]).await;
+        line.live.network.record_rtt(80_000, network::unix_seconds());
+        line.request(false, never_measured).unwrap();
+        let view = line.settle().await;
+        assert_eq!(view.state, "failed");
+        let error = view.error.unwrap();
+        assert!(error.contains("80 ms") && error.contains("60 ms") && error.contains("--force"), "{error}");
+        assert_eq!(line.finished().await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_line_is_measured_and_a_slow_one_stops_the_download() {
+        let line = line("line-unmeasured-slow", &[]).await;
+        assert!(line.live.network.reading().is_none());
+        line.request(false, || measured(300_000_000, 40_000_000)).unwrap();
+        let view = line.settle().await;
+        assert_eq!((view.state, view.bytes), ("failed", 0));
+        assert!(view.error.unwrap().contains("40.0 Mbit/s up"));
+        // The measurement is kept, so the next attempt does not repeat it.
+        let saved = line.live.network.fresh_bandwidth(network::unix_seconds()).unwrap();
+        assert_eq!((saved.download_bits_per_sec, saved.upload_bits_per_sec), (300_000_000, 40_000_000));
+        assert!(!line.store.file_partial(line.model.primary_file()).exists());
+        assert_eq!(line.finished().await, (0, 1));
+    }
+
+    #[tokio::test]
+    async fn an_unmeasured_line_above_the_standard_downloads_normally() {
+        let line = line("line-unmeasured-fast", &[FULL_REPLY]).await;
+        line.request(false, || measured(100_000_000, 100_000_000)).unwrap();
+        assert_eq!(line.settle().await.state, "switching");
+        assert!(line.weights_installed());
+        assert!(line.live.network.fresh_bandwidth(network::unix_seconds()).is_some());
+        assert_eq!(line.finished().await, (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_rate_limited_speed_test_never_blocks_the_download() {
+        let results: [fn() -> Bandwidth; 2] = [
+            || Bandwidth::Limited(3600),
+            || Bandwidth::Measured { down: 1, up: 1, complete: false },
+        ];
+        for (i, result) in results.into_iter().enumerate() {
+            let line = line(&format!("line-speed-test-fails-{i}"), &[FULL_REPLY]).await;
+            line.request(false, result).unwrap();
+            assert_eq!(line.settle().await.state, "switching");
+            assert!(line.weights_installed());
+            assert!(line.live.network.fresh_bandwidth(network::unix_seconds()).is_none());
+            assert_eq!(line.finished().await, (1, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn force_downloads_over_a_slow_line_without_measuring() {
+        let line = line("line-force", &[FULL_REPLY]).await;
+        line.live.network.record_bandwidth(measured(10_000_000, 10_000_000), network::unix_seconds());
+        line.live.network.record_rtt(200_000, network::unix_seconds());
+        line.request(true, never_measured).unwrap();
+        assert_eq!(line.settle().await.state, "switching");
+        assert!(line.weights_installed());
+        assert_eq!(line.finished().await, (1, 0));
+    }
+
+    #[tokio::test]
+    async fn weights_already_on_disk_switch_even_over_a_slow_line() {
+        let line = line("line-installed", &[]).await;
+        line.live.network.record_bandwidth(measured(10_000_000, 10_000_000), network::unix_seconds());
+        fs::write(line.store.file_path(line.model.primary_file()), WEIGHTS).unwrap();
+        assert_eq!(line.request(false, never_measured).unwrap(), (true, 0));
+        assert_eq!(line.settle().await.state, "switching");
+        assert_eq!(line.finished().await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_host_without_a_network_store_is_not_held_to_the_standard() {
+        let (client, base, _, requests, server) = https_server(&[FULL_REPLY], false).await;
+        let mut model = fixture_model("line-no-store", WEIGHTS);
+        model.files[0].url = format!("{base}/weights");
+        let model = Box::leak(Box::new(model));
+        let (live, store) = (Live::new(), fixture_store("line-no-store"));
+        assert!(!live.network.enabled());
+        let calls = Arc::new(AtomicU64::new(0));
+        live.changes.request_with(&live, &store, model, None, false, false, move || Ok(client.clone()), probe(&calls, never_measured)).unwrap();
+        timeout(Duration::from_secs(5), live.changes.wait_switch()).await.unwrap();
+        server.await.unwrap();
+        assert_eq!((requests.lock().unwrap().len(), calls.load(Ordering::Relaxed)), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_new_request_during_the_speed_test_ends_the_old_worker() {
+        let store = fixture_store("line-superseded");
+        let model = Box::leak(Box::new(fixture_model("line-superseded", WEIGHTS)));
+        let live = line_live("line-superseded");
+        let (ticket, _, _) = live.changes.begin(&live, &store, model).unwrap();
+        let worker = tokio::spawn(prepare(
+            live.clone(), store.clone(), ticket, model, no_network(), true,
+            || std::future::pending::<Bandwidth>(),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        live.changes.cancel();
+        timeout(Duration::from_secs(5), worker).await.unwrap().unwrap();
+        assert!(live.changes.view().is_none());
+        assert!(live.network.reading().is_none());
     }
 }
