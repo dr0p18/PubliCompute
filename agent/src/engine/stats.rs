@@ -1,11 +1,10 @@
-//! Engine counters track both process-lifetime and cumulative totals.
+//! Request counters track both process-lifetime and cumulative totals for heartbeats.
 //! Write the cumulative snapshot by rename so readers only see complete JSON.
 
 use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::Mutex,
-    time::Duration,
 };
 
 use publicompute_proto::node::EngineHealth;
@@ -16,22 +15,8 @@ use tracing::warn;
 pub struct Counters {
     pub requests_completed: u64,
     pub requests_failed: u64,
-    /// Failures grouped by request error code or engine fault.
     pub failed_by_cause: BTreeMap<String, u64>,
     pub requests_cancelled: u64,
-    pub engine_restarts: u64,
-    pub probes_ok: u64,
-    pub probes_failed: u64,
-    /// Duration sum and count for calculating mean generation time.
-    pub inference_ms_total: u64,
-    pub inference_count: u64,
-}
-
-impl Counters {
-    #[allow(dead_code)] // Used by callers that open the process-lifetime snapshot directly.
-    pub fn mean_inference_ms(&self) -> Option<f64> {
-        (self.inference_count > 0).then(|| self.inference_ms_total as f64 / self.inference_count as f64)
-    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -41,7 +26,7 @@ struct FileFormat {
 
 pub struct Stats {
     path: Option<PathBuf>,
-    inner: Mutex<(Counters, Counters)>, // The tuple holds process-lifetime counters first and persistent totals second.
+    inner: Mutex<(Counters, Counters)>, // Process-lifetime counters first, persistent totals second.
 }
 
 impl Stats {
@@ -68,12 +53,8 @@ impl Stats {
         }
     }
 
-    pub fn request_completed(&self, inference: Duration) {
-        self.update(|c| {
-            c.requests_completed += 1;
-            c.inference_count += 1;
-            c.inference_ms_total += inference.as_millis() as u64;
-        });
+    pub fn request_completed(&self) {
+        self.update(|c| c.requests_completed += 1);
     }
 
     pub fn request_failed(&self, cause: &str) {
@@ -87,31 +68,14 @@ impl Stats {
         self.update(|c| c.requests_cancelled += 1);
     }
 
-    pub fn engine_restart(&self) {
-        self.update(|c| c.engine_restarts += 1);
-    }
-
-    pub fn probe(&self, ok: bool) {
-        self.update(|c| if ok { c.probes_ok += 1 } else { c.probes_failed += 1 });
-    }
-
-    pub fn run(&self) -> Counters {
-        self.inner.lock().unwrap().0.clone()
-    }
-
-    #[allow(dead_code)] // Operators can read cumulative totals from the on-disk snapshot.
-    pub fn cumulative(&self) -> Counters {
-        self.inner.lock().unwrap().1.clone()
-    }
-
     pub fn health(&self, seconds_since_progress: u32) -> EngineHealth {
-        let c = self.run();
+        let c = self.inner.lock().unwrap().0.clone();
         EngineHealth {
             requests_completed: c.requests_completed,
             requests_failed: c.requests_failed,
             requests_cancelled: c.requests_cancelled,
-            engine_restarts: c.engine_restarts,
-            probe_failures: c.probes_failed,
+            engine_restarts: 0,
+            probe_failures: 0,
             seconds_since_progress,
         }
     }
@@ -135,16 +99,20 @@ mod tests {
         let _ = std::fs::remove_file(dir.join("engine-stats.json"));
         {
             let s = Stats::new(Some(&dir));
-            s.request_completed(Duration::from_millis(100));
-            s.request_completed(Duration::from_millis(300));
-            s.request_failed("watchdog");
-            s.probe(false);
-            assert_eq!(s.run().mean_inference_ms(), Some(200.0));
+            s.request_completed();
+            s.request_completed();
+            s.request_failed("room_error");
+            s.request_cancelled();
+            let h = s.health(0);
+            assert_eq!((h.requests_completed, h.requests_failed, h.requests_cancelled), (2, 1, 1));
         }
         let s = Stats::new(Some(&dir));
-        assert_eq!(s.run(), Counters::default());
-        assert_eq!(s.cumulative().requests_completed, 2);
-        assert_eq!(s.cumulative().failed_by_cause["watchdog"], 1);
+        let h = s.health(0);
+        assert_eq!((h.requests_completed, h.requests_failed, h.requests_cancelled), (0, 0, 0));
+        let cumulative = s.inner.lock().unwrap().1.clone();
+        assert_eq!(cumulative.requests_completed, 2);
+        assert_eq!(cumulative.requests_cancelled, 1);
+        assert_eq!(cumulative.failed_by_cause["room_error"], 1);
         assert!(!dir.join("engine-stats.json.tmp").exists());
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -2,7 +2,7 @@
 Description=PubliCompute agent
 After=network-online.target
 Wants=network-online.target
-# At most 10 starts in 10 minutes: model switches are rare, a crash loop stops.
+# At most 10 starts in 10 minutes: a crash loop stops cleanly.
 StartLimitIntervalSec=10min
 StartLimitBurst=10
 
@@ -14,17 +14,11 @@ RuntimeDirectory=publicompute-agent
 RuntimeDirectoryMode=0750
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib
 EnvironmentFile=/etc/publicompute-agent/agent.conf
-LoadCredential=owner-token:/etc/publicompute-agent/owner-token
 ExecStart=/opt/publicompute-agent/bin/publicompute-agent \
-    --engine stages \
     --stage-bin /opt/publicompute-agent/bin/publicompute-stage \
     --coordinator ${COORDINATOR} --server-name ${SERVER_NAME} --ca /etc/publicompute-agent/ca.pem \
-    --data-dir /var/lib/publicompute-agent --control-socket /run/publicompute-agent/agent.sock \
-    --owner-token-file ${CREDENTIALS_DIRECTORY}/owner-token
-# Exit 75 applies a verified model switch; any other failure is retried too,
-# because nobody watches the card while it serves the network.
+    --data-dir /var/lib/publicompute-agent --control-socket /run/publicompute-agent/agent.sock
 Restart=on-failure
-RestartForceExitStatus=75
 RestartSec=10s
 KillMode=mixed
 TimeoutStopSec=110s

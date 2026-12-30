@@ -16,10 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use publicompute_proto::{
-    common::ModelRef,
-    node::{ContributionStatus, ContributionSummary},
-};
+use publicompute_proto::node::ContributionStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -28,12 +25,18 @@ use tokio::sync::watch;
 use pause_file::PauseFile;
 
 use crate::{
-    contribution::{Contribution, ModelSelection, PreferenceMode},
+    contribution::{Contribution, DownloadPolicy, PreferenceMode},
     custom_cache::{CleanError, CustomCacheEntry, CustomCacheView, DiskReservations},
-    engine::supervisor::EngineState,
     gpu::Telemetria,
-    models::{ModelPaths, Store},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineState {
+    Starting,
+    #[allow(dead_code)]
+    Ready,
+    Parked,
+}
 
 /// Minimum interval between accepted preference changes.
 const PREFERENCE_GAP: Duration = Duration::from_secs(5);
@@ -55,23 +58,16 @@ pub struct Live {
     #[cfg(all(test, unix))]
     after_rename: Mutex<Option<Box<dyn FnOnce() -> Result<()> + Send>>>,
     tick: watch::Sender<u64>,
-    pub changes: crate::model_change::Changes,
     pub disk_reservations: Arc<DiskReservations>,
     reconnect: watch::Sender<u64>,
     update_available: Mutex<Option<String>>,
+    identity: Mutex<Option<Arc<crate::identity::Identity>>>,
 }
 
 impl Live {
     #[cfg(test)]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::with_pause(false))
-    }
-
-    #[cfg(test)]
-    pub fn with_network(network: crate::network::Store) -> Arc<Self> {
-        let mut live = Self::with_pause(false);
-        live.network = network;
-        Arc::new(live)
     }
 
     #[cfg(unix)]
@@ -106,11 +102,25 @@ impl Live {
             #[cfg(all(test, unix))]
             after_rename: Mutex::new(None),
             tick: watch::channel(0).0,
-            changes: Default::default(),
             disk_reservations: Arc::default(),
             reconnect: watch::channel(0).0,
             update_available: Mutex::new(None),
+            identity: Mutex::new(None),
         }
+    }
+
+    pub fn set_identity(&self, id: Option<Arc<crate::identity::Identity>>) {
+        let mut slot = self.identity.lock().unwrap();
+        let changed = slot.as_ref().map(|x| x.node_id.as_str()) != id.as_ref().map(|x| x.node_id.as_str());
+        *slot = id;
+        drop(slot);
+        if changed {
+            self.notify();
+        }
+    }
+
+    pub fn identity(&self) -> Option<Arc<crate::identity::Identity>> {
+        self.identity.lock().unwrap().clone()
     }
 
     /// Notify followers when a value stored outside this state changes.
@@ -177,18 +187,12 @@ impl Live {
     }
 
     #[cfg(unix)]
-    async fn save_pause(self: &Arc<Self>, v: bool, resume: impl FnOnce() + Send + 'static) -> Value {
+    async fn save_pause(self: &Arc<Self>, v: bool) -> Value {
         let Ok(lock) = self.pause_lock.clone().try_lock_owned() else {
             return json!({"ok": false, "error": "busy", "text": "a pause state change is in progress"});
         };
-        let commands = self.changes.commands.clone().lock_owned().await;
-        if v {
-            if let Err(err) = self.changes.can_cancel() {
-                return json!({"ok": false, "error": "model_change_failed", "text": err.to_string()});
-            }
-        }
         let live = self.clone();
-        // Keep both locks through publication even if the request is cancelled.
+        // Keep the lock through publication even if the request is cancelled.
         tokio::task::spawn_blocking(move || {
             let sync = if let Some(file) = &live.pause_file {
                 if let Err(err) = file.replace(v) {
@@ -206,13 +210,6 @@ impl Live {
             };
             // The new value is visible after rename, including when directory sync fails.
             live.publish_pause(v);
-            if v {
-                live.changes.cancel();
-                live.notify();
-            } else {
-                resume();
-            }
-            drop(commands);
             drop(lock);
             match sync {
                 Ok(()) => json!({"ok": true}),
@@ -331,16 +328,17 @@ enum Request {
     Follow,
     Preference {
         mode: String,
-        model: Option<String>,
-        quant: Option<String>,
-        weights_sha256: Option<String>,
-        // Download even when the line is below the network standard.
         #[serde(default)]
-        force: bool,
+        download_policy: Option<DownloadPolicy>,
     },
+    #[serde(rename = "download_policy")]
+    DownloadPolicy {
+        policy: DownloadPolicy,
+    },
+    #[serde(rename = "sign_api_token")]
+    SignApiToken,
     Pause { active: bool },
     Drain,
-    Models,
     #[serde(rename = "custom_clean")]
     CustomClean { action: String, model_fp: Option<String> },
 }
@@ -348,9 +346,6 @@ enum Request {
 #[derive(Serialize, Clone, PartialEq)]
 struct PreferenceView {
     mode: &'static str,
-    model: Option<String>,
-    quant: Option<String>,
-    weights_sha256: Option<String>,
     revision: u64,
 }
 
@@ -393,53 +388,32 @@ struct RoomLimitsView {
 }
 
 #[derive(Serialize, Clone, PartialEq)]
-struct SummaryView {
-    days: u32,
-    free_value_mc: i64,
-    free_chats: u32,
-    earned_mc: i64,
-    service_seconds: u64,
-    work_seconds: u64,
-    balance_mc: i64,
-}
-
-#[derive(Serialize, Clone, PartialEq)]
 struct Status {
     version: &'static str,
+    node_id: Option<String>,
     connected: bool,
     update_required: Option<String>,
     update_available: Option<String>,
     paused: bool,
     preference: PreferenceView,
+    download_policy: DownloadPolicy,
+    background_download: Option<crate::stages::BackgroundDownloadView>,
     engine: &'static str,
-    weights_model: Option<String>,
-    weights_quant: Option<String>,
-    weights_sha256: Option<String>,
     loaded_model: Option<String>,
     loaded_quant: Option<String>,
-    download: Option<crate::model_change::DownloadView>,
     custom_download: Option<crate::stages::CustomDownloadView>,
     pending_custom_cleanup: Vec<CustomCacheEntry>,
     custom_cache: Vec<CustomCacheView>,
-    model_error: Option<String>,
     active_leases: u32,
     chain_id: Option<String>,
     gpu: Option<GpuView>,
     gpu_lost: bool,
     gpu_lost_reason: Option<&'static str>,
+    nat_class: Option<&'static str>,
+    direct_p2p_blocked: bool,
+    direct_p2p_reason: Option<String>,
     contribution: Option<ContributionView>,
-    summary: Option<SummaryView>,
     network: Option<crate::network::Reading>,
-}
-
-#[derive(Serialize, Clone)]
-struct LocalModel {
-    id: String,
-    quant: String,
-    weights_sha256: Option<String>,
-    state: &'static str,
-    loaded: bool,
-    bytes: u64,
 }
 
 /// Replies carry a stable error code and a displayable message.
@@ -450,48 +424,19 @@ pub struct Control {
     pub gpu: Arc<Telemetria>,
     pub live: Arc<Live>,
     pub engine: watch::Receiver<EngineState>,
-    model: Mutex<ModelState>,
     last_change: Mutex<Option<Instant>>,
-    store: Option<Arc<Store>>,
-    stage_only: bool,
     stages: OnceLock<Arc<crate::stages::Stages>>,
+    bridge: OnceLock<Arc<crate::bridge::Bridge>>,
+    nat_class: Mutex<Option<crate::nat::NatClass>>,
     update_required: OnceLock<String>,
     shutdown: OnceLock<tokio::sync::mpsc::Sender<()>>,
     draining: AtomicBool,
 }
 
-struct ModelState {
-    reference: ModelRef,
-    paths: Option<ModelPaths>,
-    error: Option<String>,
-    verifying: bool,
-    needs_repair: bool,
-}
-
-fn status_download(
-    standard: Option<crate::model_change::DownloadView>,
-    custom: Option<&crate::stages::CustomDownloadView>,
-) -> Option<crate::model_change::DownloadView> {
-    if let Some(custom) = custom.filter(|_| {
-        !standard
-            .as_ref()
-            .is_some_and(|view| matches!(view.state, "downloading" | "verifying"))
-    }) {
-        return Some(crate::model_change::DownloadView {
-            id: custom.model_id.clone(),
-            state: "downloading",
-            bytes: custom.bytes,
-            total_bytes: custom.total_bytes,
-            error: None,
-        });
-    }
-    standard
-}
-
 fn mode_name(m: PreferenceMode) -> &'static str {
     match m {
-        PreferenceMode::Usage => "use",
-        PreferenceMode::Free => "free",
+        PreferenceMode::Idle => "idle",
+        PreferenceMode::Lucky => "lucky",
     }
 }
 
@@ -499,20 +444,25 @@ fn engine_name(s: EngineState) -> &'static str {
     match s {
         EngineState::Starting => "starting",
         EngineState::Ready => "ready",
-        EngineState::Busy => "working",
-        EngineState::Settling => "settling",
         EngineState::Parked => "parked",
-        EngineState::Recovering => "recovering",
-        EngineState::Quarantined => "quarantined",
+    }
+}
+
+fn nat_class_name(class: crate::nat::NatClass) -> &'static str {
+    match class {
+        crate::nat::NatClass::Facile => "easy",
+        crate::nat::NatClass::Simmetrico => "symmetric",
+        crate::nat::NatClass::Bloccato => "blocked",
+        crate::nat::NatClass::Sconosciuto => "unknown",
     }
 }
 
 fn contribution_view(s: &ContributionStatus) -> ContributionView {
     ContributionView {
         effective_mode: match s.effective_mode() {
-            publicompute_proto::node::ContributionMode::Free => "free",
             publicompute_proto::node::ContributionMode::Custom => "custom",
-            _ => "use",
+            publicompute_proto::node::ContributionMode::Lucky => "lucky",
+            _ => "idle",
         },
         serving: s.serving.as_ref().map(|m| m.model_id.clone()).filter(|id| !id.is_empty()),
         room_id: (!s.room_id.is_empty()).then(|| s.room_id.clone()),
@@ -536,46 +486,45 @@ fn contribution_view(s: &ContributionStatus) -> ContributionView {
     }
 }
 
-fn summary_view(r: &ContributionSummary) -> SummaryView {
-    SummaryView {
-        days: r.days,
-        free_value_mc: r.free_value_mc,
-        free_chats: r.free_chats,
-        earned_mc: r.earned_mc,
-        service_seconds: r.service_seconds,
-        work_seconds: r.work_seconds,
-        balance_mc: r.balance_mc,
-    }
-}
-
 impl Control {
     pub fn new(
         contribution: Arc<Contribution>,
         gpu: Arc<Telemetria>,
         live: Arc<Live>,
         engine: watch::Receiver<EngineState>,
-        model: ModelRef,
-        paths: Option<ModelPaths>,
-    ) -> Self {
-        Self {
-            contribution, gpu, live, engine, last_change: Mutex::new(None), store: None,
-            stage_only: false, stages: OnceLock::new(),
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            contribution,
+            gpu,
+            live,
+            engine,
+            last_change: Mutex::new(None),
+            stages: OnceLock::new(),
+            bridge: OnceLock::new(),
+            nat_class: Mutex::new(None),
             update_required: OnceLock::new(),
             shutdown: OnceLock::new(),
             draining: AtomicBool::new(false),
-            model: Mutex::new(ModelState {
-                reference: model, paths, error: None, verifying: false, needs_repair: false,
-            }),
-        }
-    }
-
-    pub fn stage_only(mut self, stage_only: bool) -> Self {
-        self.stage_only = stage_only;
-        self
+        })
     }
 
     pub fn attach_stages(&self, stages: Arc<crate::stages::Stages>) {
+        stages.set_download_policy(self.contribution.download_policy());
         let _ = self.stages.set(stages);
+    }
+
+    pub fn set_nat_class(&self, class: crate::nat::NatClass) {
+        let mut slot = self.nat_class.lock().unwrap();
+        if *slot != Some(class) {
+            *slot = Some(class);
+            drop(slot);
+            self.live.notify();
+        }
+    }
+
+    pub fn attach_bridge(&self, bridge: Arc<crate::bridge::Bridge>) {
+        let _ = self.bridge.set(bridge);
+        self.live.notify();
     }
 
     /// Share the channel that carries the stop signals, so a local client can ask for the same clean departure.
@@ -587,91 +536,11 @@ impl Control {
     pub fn require_update(&self, reason: String) {
         tracing::warn!("update required: {reason} — run publicompute update");
         let _ = self.update_required.set(reason);
-        // A blocked agent never serves, so a weights download already under way is wasted bandwidth.
-        self.live.changes.cancel();
         self.live.notify();
-    }
-
-    pub fn with_models(mut self, store: Option<Arc<Store>>, error: Option<String>) -> Arc<Self> {
-        self.store = store;
-        self.model.get_mut().unwrap().error = error;
-        Arc::new(self)
-    }
-
-    pub fn verifying_weights(&self, verifying: bool) {
-        self.model.lock().unwrap().verifying = verifying;
-        self.live.notify();
-    }
-
-    pub fn model_verified(&self, reference: ModelRef, paths: Option<ModelPaths>, error: Option<String>, needs_repair: bool) {
-        *self.model.lock().unwrap() = ModelState { reference, paths, error, verifying: false, needs_repair };
-        self.live.notify();
-    }
-
-    // The caller holds the command lock so a pause or a new choice cannot race this request.
-    pub fn resume_saved_model(&self) {
-        if self.live.is_paused() || self.live.changes.view().is_some() {
-            return;
-        }
-        {
-            let active = self.model.lock().unwrap();
-            if active.verifying || !active.reference.model_id.is_empty() {
-                return;
-            }
-        }
-        let preference = self.contribution.preference();
-        let Some(model) = preference.model.as_ref()
-            .filter(|_| preference.modo == PreferenceMode::Usage)
-            .and_then(ModelSelection::manifest_entry) else { return };
-        let download = self.store.as_ref().context("the model store is unavailable")
-            .and_then(|store| self.live.changes.request_saved(&self.live, store, model));
-        if let Err(err) = download {
-            tracing::warn!(model = %model.id, "cannot prepare selected weights: {err:#}");
-        }
-    }
-
-    fn models(&self) -> Vec<LocalModel> {
-        let engine = *self.engine.borrow();
-        let active = self.model.lock().unwrap();
-        let model = &active.reference;
-        let selected = ModelSelection::from(model);
-        let loaded = self.model_loaded(&active, engine, !self.gpu.unavailable());
-        let mut models = Vec::new();
-        if !model.model_id.is_empty() {
-            let bytes = active.paths.as_ref().map_or(0, ModelPaths::size_bytes);
-            let state = if loaded {
-                "ready"
-            } else if self.stage_only && active.weights_ready() {
-                "weights ready"
-            } else {
-                active.engine_name(engine)
-            };
-            models.push(LocalModel { id: selected.id.clone(), quant: selected.quant.clone(),
-                weights_sha256: selected.weights_sha256.clone(), state, loaded, bytes });
-        }
-        if self.store.is_some() {
-            models.extend(crate::models::MANIFEST.iter()
-                .filter_map(|m| {
-                    let weights_sha256 = Some(m.weights_sha256());
-                    (m.id != selected.id || m.quant != selected.quant || weights_sha256 != selected.weights_sha256)
-                        .then(|| LocalModel { id: m.id.clone(), quant: m.quant.clone(), weights_sha256,
-                            state: "available", loaded: false, bytes: m.total_bytes() })
-                }));
-        }
-        models
-    }
-
-    fn model_loaded(&self, model: &ModelState, engine: EngineState, gpu_available: bool) -> bool {
-        if !model.verified() || !gpu_available {
-            return false;
-        }
-        (!self.stage_only && matches!(engine, EngineState::Ready | EngineState::Busy | EngineState::Settling))
-            || self.stages.get().and_then(|stages| stages.active_model()).as_ref() == Some(&model.reference)
     }
 
     fn status(&self) -> Status {
         let engine = *self.engine.borrow();
-        let model = self.model.lock().unwrap();
         let p = self.contribution.preference();
         let gpu = self.gpu.letture().into_iter().next().map(|l| GpuView {
             name: l.name,
@@ -680,107 +549,101 @@ impl Control {
             temperature_celsius: l.temperature,
         });
         let gpu_loss = self.gpu.loss();
+        let nat_class = *self.nat_class.lock().unwrap();
+        let (direct_p2p_blocked, direct_p2p_reason) = if nat_class == Some(crate::nat::NatClass::Bloccato) {
+            (
+                true,
+                Some(
+                    "Direct P2P (UDP hole-punching) is blocked by your NAT/firewall; relay data-plane is disabled, so this node cannot join Chains."
+                        .to_string(),
+                ),
+            )
+        } else if let Some(bridge) = self.bridge.get() {
+            bridge.direct_p2p_status()
+        } else {
+            (false, None)
+        };
         let update_required = self.update_required.get();
         let stages = self.stages.get();
         let cache = stages.and_then(|stages| stages.custom_cache());
         let custom_download = stages.and_then(|stages| stages.custom_download());
         let loaded = if update_required.is_none() && !self.gpu.unavailable() {
             stages.and_then(|stages| stages.active_model())
-                .or_else(|| self.model_loaded(&model, engine, true).then(|| model.reference.clone()))
         } else {
             None
         };
-        let weights_ready = model.weights_ready();
         Status {
             version: env!("CARGO_PKG_VERSION"),
+            node_id: self.live.identity().map(|id| id.node_id.clone()),
             connected: update_required.is_none() && self.live.connected.load(Ordering::Relaxed),
             update_required: update_required.cloned(),
             update_available: self.live.update_available.lock().unwrap().clone(),
             paused: self.live.is_paused(),
             preference: PreferenceView {
                 mode: mode_name(p.modo),
-                model: p.model.as_ref().map(|m| m.id.clone()),
-                quant: p.model.as_ref().map(|m| m.quant.clone()),
-                weights_sha256: p.model.as_ref().and_then(|m| m.weights_sha256.clone()),
                 revision: p.revision,
             },
-            engine: if update_required.is_some() { "blocked" } else { model.engine_name(engine) },
-            weights_model: weights_ready.then(|| model.reference.model_id.clone()),
-            weights_quant: weights_ready.then(|| model.reference.quantization.clone()),
-            weights_sha256: weights_ready.then(|| hex::encode(&model.reference.weights_sha256)).filter(|h| !h.is_empty()),
+            download_policy: p.download_policy,
+            background_download: stages.and_then(|stages| stages.background_download()),
+            engine: if update_required.is_some() { "blocked" } else { engine_name(engine) },
             loaded_model: loaded.as_ref().map(|model| model.model_id.clone()),
             loaded_quant: loaded.map(|model| model.quantization),
-            download: status_download(self.live.changes.view(), custom_download.as_ref()),
             custom_download,
             pending_custom_cleanup: cache.map_or_else(Vec::new, |cache| cache.pending_entries()),
             custom_cache: cache.map_or_else(Vec::new, |cache| cache.entries()),
-            model_error: model.error.clone(),
             active_leases: self.live.leases.load(Ordering::Relaxed),
             chain_id: self.live.chain.lock().unwrap().clone(),
             gpu,
             gpu_lost: gpu_loss.is_some(),
             gpu_lost_reason: gpu_loss.map(crate::gpu::ReadFailure::reason),
+            nat_class: nat_class.map(nat_class_name),
+            direct_p2p_blocked,
+            direct_p2p_reason,
             contribution: self.contribution.state().as_ref().map(contribution_view),
-            summary: self.contribution.summary().as_ref().map(summary_view),
             network: self.live.network.enabled().then(|| self.live.network.reading().unwrap_or_default()),
         }
     }
 
-    async fn set_preference(&self, mode: &str, model: Option<String>, quant: Option<String>, weights_sha256: Option<String>, force: bool, reply: Option<tokio::sync::oneshot::Receiver<()>>) -> Result<Value, Refusal> {
-        let bad = |t: &str| Refusal("bad_request", t.to_string());
-        let internal = |e: anyhow::Error| Refusal("model_change_failed", format!("{e:#}"));
-        let _commands = self.live.changes.commands.lock().await;
+    async fn set_preference(
+        &self,
+        mode: &str,
+        download_policy: Option<DownloadPolicy>,
+    ) -> Result<Value, Refusal> {
+        let internal = |e: anyhow::Error| Refusal("internal", format!("{e:#}"));
         let mut last = self.last_change.lock().unwrap();
-        let (mode, selected) = match mode {
-            "free" => (PreferenceMode::Free, None),
-            "use" => {
-                let id = model.ok_or_else(|| bad("mode use needs a model"))?;
-                let (active, needs_repair) = {
-                    let active = self.model.lock().unwrap();
-                    (ModelSelection::from(&active.reference), active.needs_repair)
-                };
-                let requested = crate::models::select(&id, quant.as_deref(), weights_sha256.as_deref());
-                let sha = weights_sha256.or_else(|| self.store.as_ref().and(requested).map(|m| m.weights_sha256()));
-                let same_sha = sha.as_deref().is_none_or(|h| active.weights_sha256.as_deref().is_some_and(|a| h.eq_ignore_ascii_case(a)));
-                if needs_repair || id != active.id || quant.as_ref().is_some_and(|q| *q != active.quant) || !same_sha {
-                    let Some((store, model)) = self.store.as_ref().zip(requested) else {
-                        return Err(Refusal("not_installed", format!("model {id} is not installed on this machine")));
-                    };
-                    if self.live.is_paused() {
-                        return Err(Refusal("paused", "resume the agent before changing models".into()));
-                    }
-                    let (installed, missing) = self.live.changes.request(&self.live, store, model, reply, force).map_err(internal)?;
-                    return Ok(if installed {
-                        json!({"ok": true, "state": "switching", "text": format!("switching to {id}")})
-                    } else {
-                        let gib = crate::models::gib(missing);
-                        json!({"ok": true, "state": "downloading", "missing_bytes": missing,
-                            "text": format!("downloading {id} ({gib:.1} GiB remaining), see publicompute status")})
-                    });
-                }
-                (PreferenceMode::Usage, Some(active))
-            }
-            other => return Err(Refusal("bad_request", format!("unknown mode \"{other}\": use or free"))),
-        };
-        let pending = self.live.changes.can_cancel().map_err(internal)?;
-        // Allow the host to override a pending switch even during the preference cooldown.
-        if !pending && last.is_some_and(|t| t.elapsed() < PREFERENCE_GAP) {
+        let mode = PreferenceMode::parse(mode).map_err(|_| Refusal("bad_request", format!("unknown mode \"{mode}\": use idle or lucky")))?;
+        if last.is_some_and(|t| t.elapsed() < PREFERENCE_GAP) {
             return Err(Refusal("too_soon", "preference changed a moment ago: wait a few seconds".into()));
         }
-        let text = selected.as_ref().map_or_else(|| "FARM mode: set".into(), |m| format!("using {}", m.id));
-        let p = self.contribution.imposta(mode, selected).map_err(internal)?;
-        self.live.changes.cancel();
+        if let Some(policy) = download_policy {
+            self.contribution.set_download_policy(policy).map_err(internal)?;
+            if let Some(stages) = self.stages.get() {
+                stages.set_download_policy(policy);
+            }
+        }
+        let text = match mode {
+            PreferenceMode::Lucky => "I feel lucky mode: set",
+            PreferenceMode::Idle => "idle mode: set",
+        };
+        let p = self.contribution.imposta(mode).map_err(internal)?;
         *last = Some(Instant::now());
         self.live.notify();
         Ok(json!({"ok": true, "revision": p.revision, "text": text}))
     }
 
+    // Actions: list, keep, delete, complete. `complete` flips policy to Full only for an existing incomplete entry.
     #[cfg(unix)]
     async fn custom_clean(&self, action: &str, model_fp: Option<&str>) -> Result<Value, Refusal> {
-        if !matches!(action, "list" | "keep" | "delete") {
+        if !matches!(action, "list" | "keep" | "delete" | "complete") {
             return Err(Refusal(
                 "bad_request",
-                CleanError::InvalidAction.to_string(),
+                "expected list, keep, delete, or complete".into(),
+            ));
+        }
+        if action == "complete" && model_fp.is_none() {
+            return Err(Refusal(
+                "bad_request",
+                CleanError::InvalidFingerprint.to_string(),
             ));
         }
         if action != "list"
@@ -793,7 +656,11 @@ impl Control {
                 CleanError::InvalidFingerprint.to_string(),
             ));
         }
-        let Some(cache) = self.stages.get().and_then(|stages| stages.custom_cache()) else {
+        let Some((stages, cache)) = self
+            .stages
+            .get()
+            .and_then(|stages| stages.custom_cache().map(|cache| (stages, cache)))
+        else {
             return match (action, model_fp) {
                 ("list", _) => Ok(json!({"ok": true, "entries": []})),
                 ("keep", None) => Ok(json!({"ok": true, "kept": []})),
@@ -801,6 +668,46 @@ impl Control {
                 _ => Err(Refusal("not_found", "custom model cache entry not found".into())),
             };
         };
+        if action == "complete" {
+            let fp = model_fp.unwrap();
+            return match cache.is_complete(fp) {
+                Some(true) => Ok(json!({
+                    "ok": true,
+                    "status": "already_complete",
+                    "text": "Model is already fully downloaded.",
+                })),
+                None => Err(Refusal("not_found", "custom model cache entry not found".into())),
+                Some(false) => {
+                    self.contribution
+                        .set_download_policy(DownloadPolicy::Full)
+                        .map_err(|err| Refusal("internal", format!("{err:#}")))?;
+                    stages.set_download_policy_no_trigger(DownloadPolicy::Full);
+                    self.live.notify();
+                    match stages.trigger_complete_active(Some(fp)) {
+                        Ok(crate::stages::CompleteTrigger::Started) => Ok(json!({
+                            "ok": true,
+                            "status": "started",
+                            "text": "Completing full model download in background.",
+                        })),
+                        Ok(crate::stages::CompleteTrigger::AlreadyRunning) => Ok(json!({
+                            "ok": true,
+                            "status": "already_running",
+                            "text": "Full model download is already running in background.",
+                        })),
+                        Ok(crate::stages::CompleteTrigger::AlreadyComplete) => Ok(json!({
+                            "ok": true,
+                            "status": "already_complete",
+                            "text": "Model is already fully downloaded.",
+                        })),
+                        Err("stage_not_active") => Err(Refusal(
+                            "stage_not_active",
+                            "Join this room with full-model download to complete the remaining layers.".into(),
+                        )),
+                        Err(code) => Err(Refusal("internal", code.into())),
+                    }
+                }
+            };
+        }
         let result = cache.clean(action, model_fp).await.map_err(|error| {
             let code = match error {
                 CleanError::StageActive => "stage_active",
@@ -831,7 +738,7 @@ impl Control {
 
     /// Handle requests that complete with a single reply.
     #[cfg(unix)]
-    async fn handle(self: &Arc<Self>, req: Request, reply: Option<tokio::sync::oneshot::Receiver<()>>) -> Value {
+    async fn handle(self: &Arc<Self>, req: Request) -> Value {
         let refused = |r: Refusal| json!({"ok": false, "error": r.0, "text": r.1});
         if matches!(req, Request::Pause { .. } | Request::Preference { .. }) {
             if let Some(reason) = self.update_required.get() {
@@ -840,11 +747,7 @@ impl Control {
         }
         match req {
             Request::Status => json!({"ok": true, "status": self.status()}),
-            Request::Models => json!({"ok": true, "models": self.models()}),
-            Request::Pause { active } => {
-                let control = self.clone();
-                self.live.save_pause(active, move || control.resume_saved_model()).await
-            }
+            Request::Pause { active } => self.live.save_pause(active).await,
             // Pausing stops the stage at once and cuts the chats in progress. A stop signal announces the
             // departure and gives them time to finish; the process exits when the node is out of the chain.
             Request::Drain => match self.shutdown.get() {
@@ -856,31 +759,43 @@ impl Control {
                 }
                 None => refused(Refusal("unavailable", "the agent cannot stop itself here".into())),
             },
-            Request::Preference { mode, model, quant, weights_sha256, force } => {
-                self.set_preference(&mode, model, quant, weights_sha256, force, reply).await.unwrap_or_else(refused)
+            Request::Preference { mode, download_policy } => {
+                self.set_preference(&mode, download_policy).await.unwrap_or_else(refused)
             }
+            Request::DownloadPolicy { policy } => {
+                match self.contribution.set_download_policy(policy) {
+                    Ok(_) => {
+                        if let Some(stages) = self.stages.get() {
+                            stages.set_download_policy(policy);
+                        }
+                        self.live.notify();
+                        let name = match policy {
+                            DownloadPolicy::Slice => "slice",
+                            DownloadPolicy::Full => "full",
+                        };
+                        json!({"ok": true, "policy": name})
+                    }
+                    Err(err) => refused(Refusal("internal", format!("{err:#}"))),
+                }
+            }
+            // Local Unix socket only; issues a 300 s node-signed token without exposing the private key.
+            Request::SignApiToken => match self.live.identity() {
+                Some(id) => {
+                    let now = crate::network::unix_seconds();
+                    match id.sign_api_token(now, 300) {
+                        Ok((token, expires_at)) => json!({
+                            "ok": true,
+                            "token": token,
+                            "node_id": id.node_id,
+                            "expires_at": expires_at,
+                        }),
+                        Err(err) => refused(Refusal("internal", format!("{err:#}"))),
+                    }
+                }
+                None => refused(Refusal("not_enrolled", "node has not enrolled yet".into())),
+            },
             Request::CustomClean { action, model_fp } => self.custom_clean(&action, model_fp.as_deref()).await.unwrap_or_else(refused),
             Request::Follow => unreachable!("follow is served by `follow`"),
-        }
-    }
-}
-
-impl ModelState {
-    fn verified(&self) -> bool {
-        !self.reference.model_id.is_empty() && !self.verifying && !self.needs_repair
-    }
-
-    fn weights_ready(&self) -> bool {
-        self.paths.is_some() && self.verified()
-    }
-
-    fn engine_name(&self, engine: EngineState) -> &'static str {
-        if self.verifying {
-            "verifying weights"
-        } else if self.needs_repair {
-            "weights error"
-        } else {
-            engine_name(engine)
         }
     }
 }
@@ -1058,7 +973,6 @@ mod unix {
         let mut reader = BufReader::new(r);
         let mut line = Vec::with_capacity(MAX_REQUEST_LINE);
         while let Ok(Ok(true)) = time::timeout(IO_TIMEOUT, read_request(&mut reader, &mut line)).await {
-            let (sent, ready) = tokio::sync::oneshot::channel();
             let reply = match serde_json::from_slice::<Request>(&line) {
                 Ok(Request::Follow) => {
                     let Ok(_slot) = followers.try_acquire() else {
@@ -1074,12 +988,10 @@ mod unix {
                     }
                     return;
                 }
-                Ok(req) => control.handle(req, Some(ready)).await,
+                Ok(req) => control.handle(req).await,
                 Err(e) => json!({"ok": false, "error": "bad_request", "text": e.to_string()}),
             };
-            let result = send(&mut w, &reply).await;
-            let _ = sent.send(());
-            if result.is_err() {
+            if send(&mut w, &reply).await.is_err() {
                 return;
             }
         }
@@ -1141,45 +1053,11 @@ mod tests {
     }
 
     pub(super) fn test_control(dir: &Path) -> (Arc<Control>, watch::Sender<EngineState>) {
-        let pref = Preference { modo: PreferenceMode::Usage, model: Some(ModelSelection { id: "qwen".into(), quant: "Q4_K_M".into(), weights_sha256: None }), revision: 0 };
+        let pref = Preference { modo: PreferenceMode::Idle, revision: 0, download_policy: DownloadPolicy::Slice };
         let contribution = Contribution::open(dir, pref).unwrap();
         let (engine_tx, engine_rx) = watch::channel(EngineState::Ready);
-        let model = ModelRef { model_id: "qwen".into(), quantization: "Q4_K_M".into(), weights_sha256: vec![] };
-        let control = Arc::new(Control::new(contribution, Arc::new(Telemetria::default()), Live::new(), engine_rx, model, Some(ModelPaths::single(dir.join("model.gguf")))));
+        let control = Control::new(contribution, Arc::new(Telemetria::default()), Live::new(), engine_rx);
         (control, engine_tx)
-    }
-
-    #[test]
-    fn status_prefers_custom_download_over_failed_and_deferred_standard_changes() {
-        let custom = crate::stages::CustomDownloadView {
-            model_id: "custom".into(),
-            repo: "owner/model".into(),
-            room_id: "room".into(),
-            layer_start: 0,
-            layer_end: Some(12),
-            bytes: 42,
-            total_bytes: 100,
-        };
-        for state in ["downloading", "verifying", "failed", "switching"] {
-            let standard = crate::model_change::DownloadView {
-                id: "qwen4".into(),
-                state,
-                bytes: 1,
-                total_bytes: 123,
-                error: (state == "failed").then(|| "disk space".into()),
-            };
-            assert!(status_download(Some(standard.clone()), None).unwrap() == standard);
-            let visible = status_download(Some(standard), Some(&custom)).unwrap();
-            let standard_busy = matches!(state, "downloading" | "verifying");
-            assert_eq!(
-                (visible.id.as_str(), visible.state, visible.bytes),
-                if standard_busy {
-                    ("qwen4", state, 1)
-                } else {
-                    ("custom", "downloading", 42)
-                },
-            );
-        }
     }
 
     #[test]
@@ -1194,7 +1072,7 @@ mod tests {
             move || {
                 start.wait();
                 for _ in 0..10_000 {
-                    engine.send_replace(EngineState::Quarantined);
+                    engine.send_replace(EngineState::Parked);
                     engine.send_replace(EngineState::Ready);
                 }
             }
@@ -1204,7 +1082,7 @@ mod tests {
             start.wait();
             for _ in 0..10_000 {
                 let status = control.status();
-                assert_eq!(status.loaded_model.as_deref(), (status.engine == "ready").then_some("qwen"));
+                assert!(matches!(status.engine, "ready" | "parked"));
             }
             done.send(()).unwrap();
         });
@@ -1359,24 +1237,19 @@ mod tests {
         assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(s["connected"], false);
         assert_eq!(s["engine"], "ready");
-        assert_eq!(s["preference"]["mode"], "use");
-        assert_eq!(s["preference"]["model"], "qwen");
-        assert_eq!(s["loaded_model"], "qwen");
+        assert_eq!(s["preference"]["mode"], "idle");
         assert_eq!(s["active_leases"], 0);
         assert!(s["summary"].is_null());
         let rev = r.control.contribution.preference().revision;
         r.control.contribution.receive_status(ContributionStatus { free_seat: true, in_chain: true, revision: rev, ..Default::default() });
-        r.control.contribution.receive_summary(ContributionSummary { days: 30, balance_mc: 777, ..Default::default() });
         r.control.live.set_connected(true);
         r.control.live.set_chain(Some("c1".into()));
         let s = &c.ask(r#"{"op":"status"}"#).await["status"];
         assert_eq!(s["connected"], true);
         assert_eq!(s["chain_id"], "c1");
         assert_eq!(s["contribution"]["free_seat"], true);
-        assert_eq!(s["summary"]["balance_mc"], 777);
-        let m = c.ask(r#"{"op":"models"}"#).await;
-        assert_eq!(m["models"][0]["id"], "qwen");
-        assert_eq!(m["models"][0]["loaded"], true);
+        let bad = c.ask(r#"{"op":"models"}"#).await;
+        assert_eq!((bad["ok"].clone(), bad["error"].clone()), (json!(false), json!("bad_request")));
         let bad = c.ask("not json").await;
         assert_eq!((bad["ok"].clone(), bad["error"].clone()), (json!(false), json!("bad_request")));
     }
@@ -1387,8 +1260,8 @@ mod tests {
         let mut c = Client::connect(&r.sock).await;
         c.write(r#"{"op":"follow"}"#).await;
         assert_eq!(c.read().await["status"]["engine"], "ready");
-        r.engine.send_replace(EngineState::Busy);
-        assert_eq!(c.read().await["status"]["engine"], "working");
+        r.engine.send_replace(EngineState::Parked);
+        assert_eq!(c.read().await["status"]["engine"], "parked");
         r.control.live.set_leases(2);
         assert_eq!(c.read().await["status"]["active_leases"], 2);
         r.control.live.set_paused(true);
@@ -1396,89 +1269,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preference_rejects_not_installed() {
+    async fn preference_accepts_only_idle_and_lucky() {
         let r = rig("pref");
         let mut c = Client::connect(&r.sock).await;
-        let v = c.ask(r#"{"op":"preference","mode":"use","model":"gemma","quant":"Q4_K_M"}"#).await;
-        assert_eq!((v["ok"].clone(), v["error"].clone()), (json!(false), json!("not_installed")));
-        let v = c.ask(r#"{"op":"preference","mode":"use"}"#).await;
-        assert_eq!(v["error"], "bad_request");
-        assert_eq!(r.control.contribution.preference().modo, PreferenceMode::Usage, "refusals change nothing");
+        for invalid in ["use", "free", "bogus"] {
+            let v = c.ask(&format!(r#"{{"op":"preference","mode":"{invalid}"}}"#)).await;
+            assert_eq!((v["ok"].clone(), v["error"].clone()), (json!(false), json!("bad_request")));
+        }
+        assert_eq!(r.control.contribution.preference().modo, PreferenceMode::Idle, "refusals change nothing");
         // Validation failures leave the next valid change eligible for the cooldown.
-        let v = c.ask(r#"{"op":"preference","mode":"free"}"#).await;
+        let v = c.ask(r#"{"op":"preference","mode":"lucky","download_policy":"full"}"#).await;
         assert_eq!(v["ok"], true);
         assert!(v["revision"].as_u64().unwrap() > 0);
-        assert_eq!(r.control.contribution.preference().modo, PreferenceMode::Free);
-        let v = c.ask(r#"{"op":"preference","mode":"use","model":"qwen","quant":"Q4_K_M"}"#).await;
+        assert_eq!(r.control.contribution.preference().modo, PreferenceMode::Lucky);
+        assert_eq!(r.control.contribution.download_policy(), DownloadPolicy::Full);
+        let v = c.ask(r#"{"op":"preference","mode":"idle"}"#).await;
         assert_eq!(v["error"], "too_soon");
-    }
-
-    #[tokio::test]
-    async fn pause_and_farm_cancel_a_pending_download() {
-        let store = crate::models::tests::fixture_store("control-model-cancel");
-        let model = crate::models::find("qwen4-35b-a3b", None).unwrap();
-        crate::models::tests::partial_weights(&store, model, 1);
-        let dir = super::pause_tests::data_dir("control-model-cancel");
-        let (test, _) = test_control(&dir);
-        let control = Control::new(test.contribution.clone(), test.gpu.clone(), test.live.clone(),
-            test.engine.clone(), test.model.lock().unwrap().reference.clone(), None).with_models(Some(store), None);
-        for command in [
-            Request::Preference { mode: "free".into(), model: None, quant: None, weights_sha256: None, force: false },
-            Request::Pause { active: true },
-        ] {
-            let (sent, ready) = tokio::sync::oneshot::channel();
-            let response = control.handle(Request::Preference {
-                mode: "use".into(), model: Some("qwen4-35b-a3b".into()), quant: None, weights_sha256: None, force: false,
-            }, Some(ready)).await;
-            assert_eq!(response["state"], "downloading");
-            assert_eq!(control.live.changes.inventory().unwrap().status(), publicompute_proto::node::ModelStatus::Downloading);
-            assert_eq!(control.handle(command, None).await["ok"], true);
-            assert!(control.status().download.is_none());
-            let _ = sent.send(());
-        }
-        assert!(control.live.is_paused());
-        assert_eq!(control.contribution.preference().modo, PreferenceMode::Free);
-    }
-
-    #[test]
-    fn preference_requests_force_only_when_asked() {
-        let parse = |json: &str| match serde_json::from_str::<Request>(json).unwrap() {
-            Request::Preference { force, .. } => force,
-            _ => panic!("not a preference"),
-        };
-        assert!(!parse(r#"{"op":"preference","mode":"use","model":"qwen","quant":"Q4_K_M"}"#));
-        assert!(!parse(r#"{"op":"preference","mode":"use","model":"qwen","force":false}"#));
-        assert!(parse(r#"{"op":"preference","mode":"use","model":"qwen","force":true}"#));
-    }
-
-    #[tokio::test]
-    async fn use_over_a_slow_line_fails_before_downloading() {
-        let store = crate::models::tests::fixture_store("control-slow-line");
-        let model = crate::models::find("qwen4-35b-a3b", None).unwrap();
-        crate::models::tests::partial_weights(&store, model, 1);
-        let dir = super::pause_tests::data_dir("control-slow-line");
-        let (test, _) = test_control(&dir);
-        let network = fs::File::open(super::pause_tests::data_dir("control-slow-line-network")).unwrap();
-        let live = Live::with_network(crate::network::Store::open(Arc::new(network)));
-        let now = crate::network::unix_seconds();
-        live.network.record_bandwidth(crate::network::Bandwidth::Measured { down: 20_000_000, up: 20_000_000, complete: true }, now);
-        let control = Control::new(test.contribution.clone(), test.gpu.clone(), live.clone(),
-            test.engine.clone(), test.model.lock().unwrap().reference.clone(), None).with_models(Some(store), None);
-        let (sent, ready) = tokio::sync::oneshot::channel();
-        let request = Request::Preference {
-            mode: "use".into(), model: Some(model.id.clone()), quant: None, weights_sha256: None, force: false,
-        };
-        assert_eq!(control.handle(request, Some(ready)).await["state"], "downloading");
-        sent.send(()).unwrap();
-        timeout(Duration::from_secs(5), async {
-            while live.changes.view().is_none_or(|view| view.state != "failed") {
-                sleep(Duration::from_millis(10)).await;
-            }
-        }).await.unwrap();
-        let view = live.changes.view().unwrap();
-        assert_eq!(view.state, "failed");
-        assert!(view.error.unwrap().contains("--force"));
-        assert_eq!(view.bytes, model.total_bytes() - 1);
     }
 
     #[tokio::test]
@@ -1517,6 +1323,30 @@ mod tests {
         assert!(c.ask(r#"{"op":"status"}"#).await["status"]["update_available"].is_null());
         r.control.live.set_update_available(Some("0.5.0".into()));
         assert_eq!(c.ask(r#"{"op":"status"}"#).await["status"]["update_available"], "0.5.0");
+    }
+
+    #[tokio::test]
+    async fn status_reports_nat_class_and_direct_p2p_block() {
+        let r = rig("nat-direct-p2p");
+        let mut c = Client::connect(&r.sock).await;
+
+        let s = &c.ask(r#"{"op":"status"}"#).await["status"];
+        assert!(s["nat_class"].is_null());
+        assert_eq!(s["direct_p2p_blocked"], false);
+        assert!(s["direct_p2p_reason"].is_null());
+
+        r.control.set_nat_class(crate::nat::NatClass::Facile);
+        let s = &c.ask(r#"{"op":"status"}"#).await["status"];
+        assert_eq!(s["nat_class"], "easy");
+        assert_eq!(s["direct_p2p_blocked"], false);
+        assert!(s["direct_p2p_reason"].is_null());
+
+        r.control.set_nat_class(crate::nat::NatClass::Bloccato);
+        let s = &c.ask(r#"{"op":"status"}"#).await["status"];
+        assert_eq!(s["nat_class"], "blocked");
+        assert_eq!(s["direct_p2p_blocked"], true);
+        let reason = s["direct_p2p_reason"].as_str().unwrap();
+        assert!(reason.contains("blocked by your NAT/firewall"), "{reason}");
     }
 
     #[tokio::test]
@@ -1564,85 +1394,16 @@ mod pause_tests {
         let dir = data_dir("reopen");
         let live = Live::open(&dir).unwrap();
         assert!(!live.is_paused());
-        assert_eq!(live.save_pause(true, || {}).await["ok"], true);
+        assert_eq!(live.save_pause(true).await["ok"], true);
         drop(live);
 
         let live = Live::open(&dir).unwrap();
         assert!(live.is_paused());
         assert!(*live.pause_rx().borrow());
-        assert_eq!(live.save_pause(false, || {}).await["ok"], true);
+        assert_eq!(live.save_pause(false).await["ok"], true);
         drop(live);
 
         assert!(!Live::open(&dir).unwrap().is_paused());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn persisted_pause_defers_the_saved_download_until_resume() {
-        let dir = data_dir("paused-download");
-        let store = Arc::new(crate::models::Store::new(&dir));
-        store.prepare().unwrap();
-        let model = crate::models::find("qwen4-35b-a3b", None).unwrap();
-        let preference = Preference {
-            modo: PreferenceMode::Usage,
-            model: Some(model.into()),
-            revision: 0,
-        };
-        let saved = Contribution::open(&dir, preference).unwrap().preference();
-        crate::models::tests::partial_weights(&store, model, 1);
-        let live = Live::open(&dir).unwrap();
-        assert_eq!(live.save_pause(true, || {}).await["ok"], true);
-        drop(live);
-
-        let live = Live::open(&dir).unwrap();
-        let contribution = Contribution::open(&dir, Preference { modo: PreferenceMode::Free, model: None, revision: 0 }).unwrap();
-        let (_engine, engine_rx) = watch::channel(EngineState::Parked);
-        let control = Control::new(contribution.clone(), Arc::new(Telemetria::default()), live.clone(), engine_rx, ModelRef::default(), None)
-            .with_models(Some(store.clone()), None);
-        let _worker = store.worker.lock().await;
-        {
-            let _commands = live.changes.commands.lock().await;
-            control.model_verified(ModelRef::default(), None, None, false);
-            control.resume_saved_model();
-        }
-        assert!(control.status().paused);
-        assert!(control.status().download.is_none());
-        assert_eq!(control.handle(Request::Pause { active: false }, None).await["ok"], true);
-        let download = live.changes.inventory().unwrap();
-        assert_eq!(download.status(), publicompute_proto::node::ModelStatus::Downloading);
-        assert_eq!(download.model, Some(model.reference()));
-        assert_eq!(download.downloaded_bytes, model.total_bytes() - 1);
-        assert_eq!(contribution.preference(), saved);
-        assert_eq!(control.handle(Request::Pause { active: true }, None).await["ok"], true);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn use_switches_weights_when_only_the_sha256_changes() {
-        let dir = data_dir("switch-weights");
-        let store = Arc::new(crate::models::Store::new(&dir));
-        store.prepare().unwrap();
-        let model = crate::models::find("qwen4-35b-a3b", None).unwrap();
-        let mut active = model.reference();
-        active.weights_sha256 = vec![0xaa; 32];
-        let contribution = Contribution::open(&dir, Preference {
-            modo: PreferenceMode::Usage, model: Some((&active).into()), revision: 0,
-        }).unwrap();
-        crate::models::tests::partial_weights(&store, model, 1);
-        let live = Live::open(&dir).unwrap();
-        let (_engine, engine_rx) = watch::channel(EngineState::Parked);
-        let control = Control::new(contribution, Arc::new(Telemetria::default()), live.clone(), engine_rx,
-            active, Some(ModelPaths::single(dir.join("active.gguf")))).with_models(Some(store.clone()), None);
-        let _worker = store.worker.lock().await;
-        let response = control.handle(Request::Preference {
-            mode: "use".into(), model: Some(model.id.clone()), quant: Some(model.quant.clone()),
-            weights_sha256: Some(model.weights_sha256()), force: false,
-        }, None).await;
-        assert_eq!(response["state"], "downloading");
-        let download = live.changes.inventory().unwrap();
-        assert_eq!(download.model, Some(model.reference()));
-        assert_eq!(download.downloaded_bytes, model.total_bytes() - 1);
-        assert_eq!(control.handle(Request::Pause { active: true }, None).await["ok"], true);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1651,10 +1412,10 @@ mod pause_tests {
         let dir = data_dir("write-error");
         let live = Live::open(&dir).unwrap();
         assert!(!live.is_paused());
-        let contribution = Contribution::open(&dir, Preference { modo: PreferenceMode::Free, model: None, revision: 0 }).unwrap();
+        let contribution = Contribution::open(&dir, Preference { modo: PreferenceMode::Idle, revision: 0, download_policy: DownloadPolicy::Slice }).unwrap();
         let (_engine, engine_rx) = watch::channel(EngineState::Ready);
-        let control = Arc::new(Control::new(contribution, Arc::new(Telemetria::default()), live.clone(), engine_rx, ModelRef::default(), None));
-        assert_eq!(control.handle(Request::Pause { active: true }, None).await["ok"], true);
+        let control = Control::new(contribution, Arc::new(Telemetria::default()), live.clone(), engine_rx);
+        assert_eq!(control.handle(Request::Pause { active: true }).await["ok"], true);
 
         let rx = live.pause_rx();
         let tick = live.tick.subscribe();
@@ -1662,7 +1423,7 @@ mod pause_tests {
         let backup = dir.join("paused.bak");
         fs::rename(&path, &backup).unwrap();
         fs::create_dir(&path).unwrap();
-        let reply = control.handle(Request::Pause { active: false }, None).await;
+        let reply = control.handle(Request::Pause { active: false }).await;
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["error"], "internal");
         assert!(live.is_paused());
@@ -1678,49 +1439,14 @@ mod pause_tests {
     }
 
     #[tokio::test]
-    async fn failed_pause_and_farm_writes_preserve_a_pending_download() {
-        let dir = data_dir("model-cancel-write-failure");
-        let live = Live::open(&dir).unwrap();
-        let contribution = Contribution::open(&dir, Preference {
-            modo: PreferenceMode::Usage, model: None, revision: 0,
-        }).unwrap();
-        let (_engine, engine_rx) = watch::channel(EngineState::Ready);
-        let store = crate::models::tests::fixture_store("model-cancel-write-failure");
-        let model = crate::models::find("qwen4-35b-a3b", None).unwrap();
-        crate::models::tests::partial_weights(&store, model, 1);
-        let control = Control::new(contribution.clone(), Arc::new(Telemetria::default()), live.clone(), engine_rx, ModelRef::default(), None)
-            .with_models(Some(store), None);
-        let (sent, ready) = tokio::sync::oneshot::channel();
-        let reply = control.handle(Request::Preference { mode: "use".into(), model: Some(model.id.clone()), quant: None, weights_sha256: None, force: false }, Some(ready)).await;
-        assert_eq!(reply["state"], "downloading");
-        let download = live.changes.inventory();
-
-        fs::create_dir(dir.join("paused.json")).unwrap();
-        assert_eq!(control.handle(Request::Pause { active: true }, None).await["error"], "internal");
-        assert!(!live.is_paused());
-        assert_eq!(live.changes.inventory(), download);
-
-        fs::create_dir(dir.join("contributo.json.tmp")).unwrap();
-        let farm = Request::Preference { mode: "free".into(), model: None, quant: None, weights_sha256: None, force: false };
-        assert_eq!(control.handle(farm, None).await["error"], "model_change_failed");
-        assert_eq!(contribution.preference().modo, PreferenceMode::Usage);
-        assert_eq!(live.changes.inventory(), download);
-
-        fs::remove_dir(dir.join("paused.json")).unwrap();
-        assert_eq!(control.handle(Request::Pause { active: true }, None).await["ok"], true);
-        assert!(live.changes.inventory().is_none());
-        let _ = sent.send(());
-    }
-
-    #[tokio::test]
     async fn cancelled_pause_keeps_worker_lock_until_publication() {
         use tokio::{sync::oneshot, time::timeout};
 
         let dir = data_dir("concurrent");
         let live = Live::open(&dir).unwrap();
-        let contribution = Contribution::open(&dir, Preference { modo: PreferenceMode::Free, model: None, revision: 0 }).unwrap();
+        let contribution = Contribution::open(&dir, Preference { modo: PreferenceMode::Idle, revision: 0, download_policy: DownloadPolicy::Slice }).unwrap();
         let (_engine, engine_rx) = watch::channel(EngineState::Ready);
-        let control = Arc::new(Control::new(contribution, Arc::new(Telemetria::default()), live.clone(), engine_rx, ModelRef::default(), None));
+        let control = Control::new(contribution, Arc::new(Telemetria::default()), live.clone(), engine_rx);
         let (renamed, wait) = oneshot::channel();
         let (resume, gate) = std::sync::mpsc::channel();
         *live.after_rename.lock().unwrap() = Some(Box::new(move || {
@@ -1731,26 +1457,26 @@ mod pause_tests {
         let mut rx = live.pause_rx();
         let pause = tokio::spawn({
             let control = control.clone();
-            async move { control.handle(Request::Pause { active: true }, None).await }
+            async move { control.handle(Request::Pause { active: true }).await }
         });
         timeout(Duration::from_secs(2), wait).await.unwrap().unwrap();
-        let reply = timeout(Duration::from_secs(2), control.handle(Request::Pause { active: false }, None)).await.unwrap();
+        let reply = timeout(Duration::from_secs(2), control.handle(Request::Pause { active: false })).await.unwrap();
         assert_eq!(reply["error"], "busy");
         assert_eq!(fs::read_to_string(dir.join("paused.json")).unwrap(), "true\n");
-        let status = control.handle(Request::Status, None).await;
+        let status = control.handle(Request::Status).await;
         assert_eq!(status["status"]["paused"], false);
         assert!(!rx.has_changed().unwrap());
 
         pause.abort();
         assert!(pause.await.unwrap_err().is_cancelled());
-        let reply = timeout(Duration::from_secs(2), control.handle(Request::Pause { active: false }, None)).await.unwrap();
+        let reply = timeout(Duration::from_secs(2), control.handle(Request::Pause { active: false })).await.unwrap();
         assert_eq!(reply["error"], "busy");
         resume.send(()).unwrap();
         drop(timeout(Duration::from_secs(2), live.pause_lock.lock()).await.unwrap());
         assert!(rx.has_changed().unwrap());
         assert!(*rx.borrow_and_update());
-        assert_eq!(control.handle(Request::Status, None).await["status"]["paused"], true);
-        assert_eq!(control.handle(Request::Pause { active: false }, None).await["ok"], true);
+        assert_eq!(control.handle(Request::Status).await["status"]["paused"], true);
+        assert_eq!(control.handle(Request::Pause { active: false }).await["ok"], true);
         assert!(rx.has_changed().unwrap());
         assert!(!*rx.borrow());
         assert_eq!(fs::read_to_string(dir.join("paused.json")).unwrap(), "false\n");
@@ -1773,7 +1499,7 @@ mod pause_tests {
         fs::set_permissions(dir.join("paused.json"), fs::Permissions::from_mode(0o666)).unwrap();
         fs::rename(&dir, &moved).unwrap();
         fs::create_dir(&dir).unwrap();
-        assert_eq!(live.save_pause(true, || {}).await["ok"], true);
+        assert_eq!(live.save_pause(true).await["ok"], true);
         let path = moved.join("paused.json");
         assert_eq!(fs::read_to_string(&path).unwrap(), "true\n");
         assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
@@ -1832,13 +1558,13 @@ mod pause_tests {
     async fn sync_error_after_rename_reports_the_published_pause_state() {
         let dir = data_dir("sync-error");
         let live = Live::open(&dir).unwrap();
-        let contribution = Contribution::open(&dir, Preference { modo: PreferenceMode::Free, model: None, revision: 0 }).unwrap();
+        let contribution = Contribution::open(&dir, Preference { modo: PreferenceMode::Idle, revision: 0, download_policy: DownloadPolicy::Slice }).unwrap();
         let (_engine, engine_rx) = watch::channel(EngineState::Ready);
-        let control = Arc::new(Control::new(contribution, Arc::new(Telemetria::default()), live.clone(), engine_rx, ModelRef::default(), None));
+        let control = Control::new(contribution, Arc::new(Telemetria::default()), live.clone(), engine_rx);
         let mut rx = live.pause_rx();
         for active in [true, false] {
             *live.after_rename.lock().unwrap() = Some(Box::new(|| anyhow::bail!("sync data-dir failed")));
-            let reply = control.handle(Request::Pause { active }, None).await;
+            let reply = control.handle(Request::Pause { active }).await;
             assert_eq!(reply["ok"], false);
             assert_eq!(reply["error"], "durability_uncertain");
             assert_eq!(reply["text"], "pause state applied but durability is uncertain");
@@ -1866,5 +1592,234 @@ mod pause_tests {
         assert_eq!(value["room_active_chains"], 2);
         assert_eq!(value["room_queue_position"], 3);
         assert_eq!(value["room_queue_size"], 4);
+    }
+
+    #[tokio::test]
+    async fn sign_api_token_requires_enrollment_then_signs_and_exposes_node_id() {
+        use rcgen::KeyPair;
+        use ring::signature::{KeyPair as _, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
+
+        let dir = data_dir("sign-api-token");
+        let contribution = Contribution::open(&dir, Preference {
+            modo: PreferenceMode::Idle, revision: 0, download_policy: DownloadPolicy::Slice,
+        }).unwrap();
+        let (_engine, engine_rx) = watch::channel(EngineState::Ready);
+        let live = Live::new();
+        let control = Control::new(contribution, Arc::new(Telemetria::default()), live.clone(), engine_rx);
+
+        let reply = control.handle(Request::SignApiToken).await;
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "not_enrolled");
+        assert!(control.status().node_id.is_none());
+
+        let key = KeyPair::generate().unwrap();
+        let pkcs8 = key.serialize_der();
+        let id = Arc::new(crate::identity::Identity::for_test("node-abc", vec![], pkcs8.clone()));
+        live.set_identity(Some(id));
+
+        assert_eq!(control.status().node_id.as_deref(), Some("node-abc"));
+        let reply = control.handle(Request::SignApiToken).await;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["node_id"], "node-abc");
+        let token = reply["token"].as_str().unwrap();
+        let exp = reply["expires_at"].as_u64().unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "pcn1");
+        assert_eq!(parts[1], "node-abc");
+        assert_eq!(parts[2], exp.to_string());
+        let sig = publicompute_proto::room::from_base64url(parts[3]).unwrap();
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"PUBLICOMPUTE_API_V1\0");
+        msg.extend_from_slice(b"node-abc");
+        msg.push(0);
+        msg.extend_from_slice(&exp.to_be_bytes());
+        let kp = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &pkcs8,
+            &ring::rand::SystemRandom::new(),
+        ).unwrap();
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, kp.public_key().as_ref()).verify(&msg, &sig).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_policy_and_lucky_mode_propagate_to_stages() {
+        let dir = data_dir("lucky-policy");
+        let contribution = Contribution::open(&dir, Preference {
+            modo: PreferenceMode::Idle, revision: 0, download_policy: DownloadPolicy::Slice,
+        }).unwrap();
+        let (_engine, engine_rx) = watch::channel(EngineState::Parked);
+        let live = Live::new();
+        let control = Control::new(contribution.clone(), Arc::new(Telemetria::default()), live.clone(), engine_rx);
+
+        let reply = control.handle(Request::DownloadPolicy { policy: DownloadPolicy::Full }).await;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["policy"], "full");
+        assert_eq!(control.status().download_policy, DownloadPolicy::Full);
+
+        let lucky = control.handle(Request::Preference {
+            mode: "lucky".into(),
+            download_policy: None,
+        }).await;
+        assert_eq!(lucky["ok"], true);
+        assert_eq!(contribution.preference().modo, PreferenceMode::Lucky);
+        assert_eq!(control.status().preference.mode, "lucky");
+
+        let status = contribution_view(&ContributionStatus {
+            effective_mode: publicompute_proto::node::ContributionMode::Lucky as i32,
+            ..Default::default()
+        });
+        assert_eq!(status.effective_mode, "lucky");
+
+        let stage_dir = data_dir("lucky-policy-stages");
+        let cache = crate::custom_cache::CustomCache::empty_for_test(&stage_dir.join("models"));
+        let stages = crate::stages::Stages::new(crate::stages::StagesConfig {
+            stage_bin: stage_dir.join("fake-stage"),
+            model: None,
+            models_dir: stage_dir.join("models"),
+            custom_cache: Some(cache),
+            disk_reservations: live.disk_reservations.clone(),
+            live_notify: Some(live.clone()),
+            custom_load_timeout: Duration::from_secs(5),
+            gpu_device: None,
+            http_client: None,
+            space_checker: Arc::new(crate::gguf_partial::DiskSpace),
+            vram_probe: None,
+            ram_probe: None,
+            weights_sha256: Vec::new(),
+            log_dir: stage_dir.join("logs"),
+            threads: 1,
+            ngl: 999,
+            extra_args: Vec::new(),
+            env: Vec::new(),
+            load_timeout: Duration::from_secs(5),
+            stop_grace: Duration::from_secs(1),
+            kill_wait: Duration::from_secs(1),
+            ca_path: None,
+            tls_dir: stage_dir.join("tls"),
+            in_chiaro: true,
+        });
+        control.attach_stages(stages.clone());
+        assert_eq!(stages.download_policy(), DownloadPolicy::Full);
+
+        let reply = control.handle(Request::DownloadPolicy { policy: DownloadPolicy::Slice }).await;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(contribution.download_policy(), DownloadPolicy::Slice);
+        assert_eq!(stages.download_policy(), DownloadPolicy::Slice);
+
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(stage_dir);
+    }
+
+    #[tokio::test]
+    async fn custom_clean_complete_handles_missing_complete_and_inactive_entries() {
+        use std::collections::BTreeMap;
+
+        let dir = data_dir("custom-clean-complete");
+        let models_dir = dir.join("models");
+        let fp = "0123456789abcdef".repeat(4);
+        let stage_dir = models_dir.join("custom").join(&fp[..16]);
+        fs::create_dir_all(&stage_dir).unwrap();
+        let stage_path = stage_dir.join(crate::gguf_partial::stage_cache_filename(0, 10, true, false, false));
+        fs::write(&stage_path, "stage-bytes").unwrap();
+        let sidecar = crate::custom_cache::StageSidecar {
+            report: crate::gguf_partial::RecomposeReport {
+                tensor_bytes: 0,
+                output_bytes: 11,
+                output_sha256: "f".repeat(64),
+                tensor_sha256: BTreeMap::new(),
+                bytes_downloaded: 11,
+                range_requests: 1,
+                n_layer: 20,
+                architecture: "qwen4exp".into(),
+            },
+            model_fp: fp.clone(),
+            model_id: "custom-model".into(),
+            repo: "owner/repo".into(),
+            room_id: "room-one".into(),
+            commit_sha: "a".repeat(40),
+            header_sha256: "b".repeat(64),
+            layer_start: 0,
+            layer_end: 10,
+            is_head: true,
+            is_tail: false,
+            include_mtp: false,
+            file_stamp: crate::models::FileStamp::read(&fs::metadata(&stage_path).unwrap()).unwrap(),
+            split_count: None,
+            ple_file: None,
+            mtp_file: None,
+        };
+        sidecar.save(&stage_path).unwrap();
+
+        let contribution = Contribution::open(&dir, Preference {
+            modo: PreferenceMode::Idle,
+            revision: 0,
+            download_policy: DownloadPolicy::Slice,
+        })
+        .unwrap();
+        let (_engine, engine_rx) = watch::channel(EngineState::Parked);
+        let live = Live::new();
+        let control = Control::new(contribution.clone(), Arc::new(Telemetria::default()), live.clone(), engine_rx);
+        let cache = crate::custom_cache::CustomCache::open(&dir, &models_dir, Duration::from_secs(1), || {})
+            .await
+            .unwrap();
+        let stages = crate::stages::Stages::new(crate::stages::StagesConfig {
+            stage_bin: dir.join("fake-stage"),
+            model: None,
+            models_dir,
+            custom_cache: Some(cache.clone()),
+            disk_reservations: live.disk_reservations.clone(),
+            live_notify: Some(live),
+            custom_load_timeout: Duration::from_secs(5),
+            gpu_device: None,
+            http_client: None,
+            space_checker: Arc::new(crate::gguf_partial::DiskSpace),
+            vram_probe: None,
+            ram_probe: None,
+            weights_sha256: Vec::new(),
+            log_dir: dir.join("logs"),
+            threads: 1,
+            ngl: 999,
+            extra_args: Vec::new(),
+            env: Vec::new(),
+            load_timeout: Duration::from_secs(5),
+            stop_grace: Duration::from_secs(1),
+            kill_wait: Duration::from_secs(1),
+            ca_path: None,
+            tls_dir: dir.join("tls"),
+            in_chiaro: true,
+        });
+        control.attach_stages(stages.clone());
+
+        // Missing or invalid fingerprint is rejected.
+        let reply = control
+            .handle(Request::CustomClean { action: "complete".into(), model_fp: None })
+            .await;
+        assert_eq!((reply["ok"].clone(), reply["error"].clone()), (json!(false), json!("bad_request")));
+
+        // Unknown entry returns not_found.
+        let reply = control
+            .handle(Request::CustomClean { action: "complete".into(), model_fp: Some("e".repeat(64)) })
+            .await;
+        assert_eq!((reply["ok"].clone(), reply["error"].clone()), (json!(false), json!("not_found")));
+
+        // Incomplete entry with no active stage switches policy to Full and returns stage_not_active.
+        let reply = control
+            .handle(Request::CustomClean { action: "complete".into(), model_fp: Some(fp[..16].to_string()) })
+            .await;
+        assert_eq!((reply["ok"].clone(), reply["error"].clone()), (json!(false), json!("stage_not_active")));
+        assert_eq!(contribution.download_policy(), DownloadPolicy::Full);
+        assert_eq!(stages.download_policy(), DownloadPolicy::Full);
+
+        // Once seedable, complete reports already_complete.
+        cache.set_seedable(&fp, true);
+        let reply = control
+            .handle(Request::CustomClean { action: "complete".into(), model_fp: Some(fp.clone()) })
+            .await;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["status"], "already_complete");
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

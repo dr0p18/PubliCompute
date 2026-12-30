@@ -1,4 +1,5 @@
-//! The head retains one token prefix and recurrent checkpoint per parked slot.
+//! Head-side parked KV prefix cache. Reuse requires exact owner and token-ID prefix match;
+//! member slots are shielded from public eviction for `grace`.
 
 use crate::slot::SlotKey;
 use publicompute_proto::stage::{AckKind, Confirmation};
@@ -51,6 +52,7 @@ pub struct AdmissionRequest<'a> {
     pub save_at: Option<u32>,
 }
 
+// Eviction priority: longest owner-verified Reuse > Virgin (least-loaded group) > Public LRU > Member LRU (post-grace).
 pub fn choose(
     parked: &HashMap<u32, Parked>,
     free: &[VecDeque<u32>],

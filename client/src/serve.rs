@@ -1,3 +1,5 @@
+//! Loopback HTTP server bridging OpenAI/Anthropic APIs and Web UI to E2E room inference.
+
 mod anthropic;
 mod cache;
 mod completion;
@@ -5,6 +7,7 @@ mod http;
 mod openai;
 mod prompt;
 mod tools;
+mod ui;
 
 use std::{
     collections::HashMap,
@@ -34,9 +37,8 @@ use ureq::Agent;
 
 use crate::{
     chat::{chat_http, Account},
-    custom,
     room_chat::{self, Catalog, Target},
-    sock::{self, Socket},
+    sock::Socket,
 };
 
 use self::{
@@ -44,7 +46,6 @@ use self::{
     http::{Error, Response},
 };
 
-const DEFAULT_MODEL: &str = "qwen4-35b-a3b";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8421";
 const MAX_CONNECTIONS: usize = 32;
 const USAGE: &str = "usage: publicompute serve [--listen 127.0.0.1:8421] [--model ID] [--room ROOM_ID] [--strict-model] [--reasoning separate|hide|inline] [--strip-history-thinking] [--api URL] [-v]";
@@ -99,6 +100,7 @@ impl<'a> Options<'a> {
                     .ok_or_else(|| format!("{flag} needs a value"))
             };
             match flag {
+                // Keep bind strictly on loopback so local room access is never exposed to the LAN.
                 "--listen" => {
                     let listen = value()?.parse::<SocketAddr>().map_err(|_| {
                         "--listen needs a loopback IP and port, such as 127.0.0.1:8421 or [::1]:8421"
@@ -108,7 +110,7 @@ impl<'a> Options<'a> {
                     }
                     options.listen = listen;
                 }
-                "--model" => options.model = Some(custom::normalize_model(value()?)),
+                "--model" => options.model = Some(value()?),
                 "--room" => options.room = Some(value()?),
                 "--api" => options.api = Some(value()?),
                 "--strict-model" => options.strict = true,
@@ -137,21 +139,14 @@ struct Model {
 }
 
 impl Model {
-    fn new(account: &Account, catalog: &Catalog, target: Target, architecture: Option<String>) -> Self {
-        let (quantization, weights_sha256) = match &target {
-            Target::Public(id) => catalog.models.iter().find(|entry| &entry.id == id)
-                .map_or((None, None), |entry| (entry.quantization.clone(), entry.weights_sha256.clone())),
-            Target::Room(room) => (
-                Some(room.quantization.clone()),
-                Some(to_base64url(&room.weights_sha256)),
-            ),
-        };
+    fn new(account: &Account, target: Target, architecture: Option<String>) -> Self {
+        let room = target.selection();
         let scope = Arc::new(Scope {
-            account: cache::hash(account.session_token()),
-            room: target.room_id().map(str::to_owned),
-            model: target.id().to_owned(),
-            quantization,
-            weights_sha256,
+            account: cache::hash(&account.cache_scope_key()),
+            room: Some(room.room_id.clone()),
+            model: room.model_id.clone(),
+            quantization: Some(room.quantization.clone()),
+            weights_sha256: Some(to_base64url(&room.weights_sha256)),
         });
         Self { target, architecture, scope }
     }
@@ -165,33 +160,21 @@ struct State {
     account: Account,
     catalog: Catalog,
     default: Model,
-    model_override: bool,
     strict: bool,
     reasoning: ReasoningMode,
     strip_thinking: bool,
-    verbose: bool,
     cache: Mutex<TranscriptCache>,
 }
 
 impl State {
     fn model(&self, requested: Option<&str>) -> Result<Model, Error> {
-        let Some(id) = requested.map(custom::normalize_model) else {
+        let Some(id) = requested else {
             return Ok(self.default.clone());
         };
         if id == self.default.id() {
             return Ok(self.default.clone());
         }
-        if matches!(self.default.target, Target::Public(_)) {
-            // A request for a room model must never go to an open chain.
-            if let Ok((Target::Public(id), architecture)) = self.catalog.select(Some(id), None) {
-                return if self.model_override {
-                    Ok(self.default.clone())
-                } else {
-                    Ok(Model::new(&self.account, &self.catalog, Target::Public(id), architecture))
-                };
-            }
-        }
-        // Coding tools send their own model names. Those stay on the default destination.
+        // Unrecognized non-custom model names stay on the active room unless --strict-model.
         if !self.strict && !id.starts_with("custom-")
             && !self.catalog.models.iter().any(|entry| entry.id == id)
         {
@@ -202,21 +185,20 @@ impl State {
 
     fn chat_model(&self, requested: Option<&str>, agent: &Agent) -> Result<Model, Error> {
         let model = self.model(requested)?;
-        // The server stays bound to the login it started with.
-        self.account.check_current().map_err(|_| Error::new(401, "unauthorized",
-            "The login changed or is missing. Run publicompute login, then restart publicompute serve."))?;
-        model.target.recheck(&self.account, agent, requested.map(custom::normalize_model))
+        self.account.ensure_auth().map_err(|_| Error::new(401, "unauthorized",
+            "Node authentication failed. Restart publicompute-agent, then retry."))?;
+        model.target.recheck(&self.account, agent)
             .map_err(|error| Error::new(error.0, error.1, error.2))?;
         Ok(model)
     }
 
     fn model_list(&self) -> Value {
-        let data: Vec<_> = self.catalog.models.iter().filter(|model| match &self.default.target {
-            Target::Room(room) => model.room_id.as_deref() == Some(&room.room_id) && model.id == room.model_id,
-            Target::Public(_) => model.public() && self.catalog.room_model() != Some(&model.id),
+        let room = self.default.target.selection();
+        let data: Vec<_> = self.catalog.models.iter().filter(|model| {
+            model.room_id.as_deref() == Some(&room.room_id) && model.id == room.model_id
         }).map(|model| json!({
             "id": self.account.text(&model.id), "object": "model", "created": 0,
-            "owned_by": if model.room_id.is_some() { "custom" } else { "publicompute" },
+            "owned_by": "custom",
         })).collect();
         json!({"object": "list", "data": data})
     }
@@ -234,30 +216,16 @@ pub(crate) fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
         Err(env::VarError::NotPresent) => None,
         Err(_) => return Err("invalid PUBLICOMPUTE_SERVE_KEY".into()),
     };
-    let account = Account::open(options.api)?;
+    let account = Account::open_with_socket(options.api, Some(socket))?;
     let catalog = Catalog::load(&account).map_err(|error| error.to_string())?;
-    let serving;
-    let model_id = if options.model.is_none() && options.room.is_none() && catalog.room_model().is_none() {
-        serving = sock::get_status(socket)
-            .ok()
-            .and_then(|status| status.contribution)
-            .filter(|contribution| contribution.room_id.is_none())
-            .and_then(|contribution| contribution.serving)
-            .filter(|id| !id.is_empty());
-        Some(serving.as_deref().unwrap_or(DEFAULT_MODEL))
-    } else {
-        options.model
-    };
     if options.room.is_some()
         && options.model.zip(catalog.room_model()).is_some_and(|(asked, room)| asked != room)
     {
         return Err("--model does not match the model in --room".into());
     }
-    let (target, architecture) = catalog.select(model_id, options.room).map_err(|error| error.to_string())?;
-    if matches!(target, Target::Room(_)) {
-        room_chat::pin(&account).map_err(|error| error.to_string())?;
-    }
-    let default = Model::new(&account, &catalog, target, architecture);
+    let (target, architecture) = catalog.select(options.model, options.room).map_err(|error| error.to_string())?;
+    room_chat::pin(&account).map_err(|error| error.to_string())?;
+    let default = Model::new(&account, target, architecture);
     let listener = TcpListener::bind(options.listen)
         .map_err(|error| format!("cannot listen on {}: {error}", options.listen))?;
     listener
@@ -265,33 +233,27 @@ pub(crate) fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let signals =
         Signals::install().map_err(|error| format!("cannot handle shutdown signals: {error}"))?;
-    if default.target.room_id().is_none() {
-        eprintln!("privacy: OPEN chain (head and tail hosts can read prompts; use a custom room for private code)");
-    }
     let address = listener.local_addr().map_err(|error| error.to_string())?;
-    let chain = default.target.room_id().map_or_else(
-        || "OPEN chain".into(),
-        |room| format!("room {}", account.text(room)),
-    );
+    let chain = format!("room {}", account.text(default.target.room_id()));
     eprintln!(
-        "OpenAI: POST /v1/chat/completions\nAnthropic: POST /v1/messages and /v1/messages/count_tokens\nlistening on http://{address} (model {}, {chain})",
+        "Web UI: http://{address}/ui\nOpenAI: POST /v1/chat/completions\nAnthropic: POST /v1/messages and /v1/messages/count_tokens\nlistening on http://{address} (model {}, {chain})",
         account.text(default.id()),
     );
+    let _ = options.verbose;
     let state = State {
         account,
         catalog,
         default,
-        model_override: options.model.is_some(),
         strict: options.strict,
         reasoning: options.reasoning,
         strip_thinking: options.strip_thinking,
-        verbose: options.verbose,
         cache: Mutex::new(TranscriptCache::default()),
     };
     serve(listener, signals, &state, key.as_deref())
         .map_err(|error| format!("serve failed: {error}"))
 }
 
+// Async-signal-safe self-pipe: SIGINT/SIGTERM wake the accept loop's poll().
 struct Signals {
     read: UnixStream,
     registered: Vec<SigId>,
@@ -328,6 +290,7 @@ struct Active {
 
 type Connections = Mutex<HashMap<usize, Active>>;
 
+// Removes the connection slot and cancels its upstream agent on any exit or panic.
 struct Registration<'a>(&'a Connections, usize);
 
 impl Drop for Registration<'_> {
@@ -411,6 +374,7 @@ fn serve(
                 })?;
             }
         })();
+        // Stop accepting, then abort active agents/sockets so workers unblock and join.
         drop(listener);
         for (_, active) in connections.lock().unwrap().drain() {
             active.agent.shutdown();
@@ -427,13 +391,33 @@ fn handle(stream: &TcpStream, agent: &Agent, state: &State, key: Option<&str>) {
         anthropic_request = matches!(path, anthropic::MESSAGES | anthropic::COUNT_TOKENS);
     })
     .and_then(|request| {
-        if matches!(state.default.target, Target::Room(_)) {
-            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        }
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         Ok(request)
     })
     .and_then(
         |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/ui/config.json") => ui::serve_config(state, &mut response),
+            (_, "/ui/config.json") => Err(Error::new(
+                405,
+                "method_not_allowed",
+                "This method is not supported on the endpoint.",
+            )),
+            ("GET", path) if ui::is_ui_path(path) => ui::serve_ui(path, &mut response),
+            (_, path) if ui::is_ui_path(path) => Err(Error::new(
+                405,
+                "method_not_allowed",
+                "This method is not supported on the endpoint.",
+            )),
+            (_, path) if ui::is_proxy_path(path) => {
+                let cancel = AtomicBool::new(false);
+                if path.ends_with("/stream") {
+                    with_disconnect(stream, agent, &cancel, || {
+                        ui::proxy(state, agent, &request, &mut response)
+                    })?
+                } else {
+                    ui::proxy(state, agent, &request, &mut response)
+                }
+            }
             ("GET", "/health") => {
                 let model = state.account.text(state.default.id());
                 response
@@ -487,6 +471,7 @@ fn handle(stream: &TcpStream, agent: &Agent, state: &State, key: Option<&str>) {
     }
 }
 
+// Cancels upstream work if the local socket closes; dropping `done` stops the watcher.
 fn with_disconnect<T>(
     stream: &TcpStream,
     agent: &Agent,

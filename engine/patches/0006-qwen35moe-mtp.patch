@@ -1,8 +1,8 @@
 diff --git a/include/llama.h b/include/llama.h
-index 051f03df4f5ee0833b4509887ec77028d1d9157c..3bfd687ff7364d20d3e8f95c139826a297449c93 100644
+index 6038fd3..1b45d44 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -361,6 +361,7 @@ extern "C" {
+@@ -362,6 +362,7 @@ extern "C" {
          // Load the half-open layer range [layer_start, layer_end). (0, -1) loads the whole model.
          // A non-head stage takes residual rows in llama_batch.embd.
          // A non-tail stage returns residual rows through llama_get_embeddings_ith().
@@ -11,10 +11,10 @@ index 051f03df4f5ee0833b4509887ec77028d1d9157c..3bfd687ff7364d20d3e8f95c139826a2
          int32_t layer_end;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index c6abce487c572b1cc321ede518ab0d1143cbe052..32414040f94ecb0081ded63245eb3397daa753a7 100644
+index 32aa9df..4af8ec8 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2518,8 +2518,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2589,8 +2589,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                                 tn.tensor == LLM_TENSOR_HC_HEAD_SCALE ||
                                 (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & TENSOR_DUPLICATED));
  
@@ -27,7 +27,7 @@ index c6abce487c572b1cc321ede518ab0d1143cbe052..32414040f94ecb0081ded63245eb3397
          }
      }
 diff --git a/src/llama.cpp b/src/llama.cpp
-index 6fd60c0bf0df3daf662b97469e8832b2ce5d939f..db58d04d99e2bfbbb86f61644d4f585caa8e4782 100644
+index 6fd60c0..db58d04 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
 @@ -366,7 +366,13 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
@@ -46,10 +46,10 @@ index 6fd60c0bf0df3daf662b97469e8832b2ce5d939f..db58d04d99e2bfbbb86f61644d4f585c
                  if (model->arch == LLM_ARCH_DEEPSEEK4) {
                      const uint32_t n_hash = model->hparams.dsv4_hash_layer_count;
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index 5a7860b3fedafa221d5648b2215d1b9408cd6ce4..69e301ff9e9ee67a2705b8cea229b1fe45608a9e 100644
+index e768686..e8d4508 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
-@@ -162,7 +162,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+@@ -190,7 +190,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
      ggml_tensor * cur;
      ggml_tensor * inpL;
  
@@ -58,7 +58,7 @@ index 5a7860b3fedafa221d5648b2215d1b9408cd6ce4..69e301ff9e9ee67a2705b8cea229b1fe
  
      cb(inpL, "model.input_embed", -1);
  
-@@ -711,12 +711,23 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
+@@ -791,12 +791,23 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
              ? layer.nextn.shared_head_norm
              : model.output_norm;
      GGML_ASSERT(head_norm_w && "QWEN35MOE MTP: missing both nextn.shared_head_norm and output_norm");
@@ -84,7 +84,7 @@ index 5a7860b3fedafa221d5648b2215d1b9408cd6ce4..69e301ff9e9ee67a2705b8cea229b1fe
  
      ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
 diff --git a/tools/publicompute-stage-test/stage-test.cpp b/tools/publicompute-stage-test/stage-test.cpp
-index 09cbf24b5f2b94ecf7f799dd50a0535fdac31cb8..a3a8af8ea3885fd93a073bd9e39cb10245d30d3b 100644
+index 09cbf24..a3a8af8 100644
 --- a/tools/publicompute-stage-test/stage-test.cpp
 +++ b/tools/publicompute-stage-test/stage-test.cpp
 @@ -613,7 +613,10 @@ static int invalid_ranges_suite(const char * path, int n_layer, int n_nextn, int

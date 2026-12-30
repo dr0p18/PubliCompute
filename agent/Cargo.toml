@@ -1,6 +1,6 @@
 [package]
 name = "publicompute-agent"
-version = "0.5.0"
+version = "0.6.0"
 description = "Registers a node and runs inference assignments"
 edition.workspace = true
 license.workspace = true
@@ -14,11 +14,6 @@ path = "src/main.rs"
 [[bin]]
 name = "gguf-slice"
 path = "src/bin/gguf_slice.rs"
-
-# Standalone engine fixture for managed-mode tests. Keep it out of release packages.
-[[bin]]
-name = "fake-llama-server"
-path = "src/bin/fake_llama_server.rs"
 
 # Standalone stage fixture for process supervision tests. Keep it out of release packages.
 [[bin]]

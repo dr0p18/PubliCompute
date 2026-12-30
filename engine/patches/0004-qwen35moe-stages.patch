@@ -1,16 +1,16 @@
 diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
-index a93e256b05a72012d032597425ecbbbe49384b97..d03fe3037edde12d0be2dfdb54db65f9538fa41f 100644
+index b594a2e..842407b 100644
 --- a/src/llama-memory-hybrid.cpp
 +++ b/src/llama-memory-hybrid.cpp
-@@ -32,6 +32,7 @@ llama_memory_hybrid::llama_memory_hybrid(
-     const layer_filter_cb & filter_attn,
-     const layer_filter_cb & filter_recr) :
+@@ -34,6 +34,7 @@ llama_memory_hybrid::llama_memory_hybrid(
+                const char * attn_mmap_dir,
+     const layer_filter_cb & filter_attn_mmap) :
      hparams(model.hparams),
 +    n_rs_seq(n_rs_seq),
      mem_attn(new llama_kv_cache(
          model,
          no_alloc,
-@@ -87,8 +88,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
+@@ -93,8 +94,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                  // [TAG_RECURRENT_ROLLBACK_SPLITS]
                  // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                  //   so that the rollback snapshots remain valid
@@ -21,10 +21,10 @@ index a93e256b05a72012d032597425ecbbbe49384b97..d03fe3037edde12d0be2dfdb54db65f9
              }
  
 diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
-index b4df21f1515508a37de76f254af14e0c59f5beea..adff4468e62a173519e065a891e03688bbf2f431 100644
+index 305e252..51bb5ad 100644
 --- a/src/llama-memory-hybrid.h
 +++ b/src/llama-memory-hybrid.h
-@@ -86,6 +86,7 @@ public:
+@@ -91,6 +91,7 @@ public:
  
  private:
      const llama_hparams & hparams;
@@ -33,10 +33,10 @@ index b4df21f1515508a37de76f254af14e0c59f5beea..adff4468e62a173519e065a891e03688
      const std::unique_ptr<llama_kv_cache> mem_attn;
      const std::unique_ptr<llama_memory_recurrent> mem_recr;
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 0af05571cc1a2b646612e9eea3019e385dc74816..84055518d9bdac33131a843008cacddebb8e16e4 100644
+index cb00a9f..9f48a7b 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
-@@ -156,9 +156,9 @@ llama_memory_recurrent::llama_memory_recurrent(
+@@ -161,9 +161,9 @@ llama_memory_recurrent::llama_memory_recurrent(
      }
  
      if (is_empty()) {
@@ -49,7 +49,7 @@ index 0af05571cc1a2b646612e9eea3019e385dc74816..84055518d9bdac33131a843008cacdde
              LLAMA_LOG_INFO("%s: disabling rollback snapshots because the memory module is empty\n", __func__);
          }
      }
-@@ -169,7 +169,7 @@ llama_memory_recurrent::llama_memory_recurrent(
+@@ -174,7 +174,7 @@ llama_memory_recurrent::llama_memory_recurrent(
          const size_t memory_size_p = size_p_bytes();
  
          LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u seqs %2u rs_seq%s), R (%s): %7.2f MiB, S (%s): %7.2f MiB, P (%s): %7.2f MiB\n", __func__,
@@ -59,10 +59,10 @@ index 0af05571cc1a2b646612e9eea3019e385dc74816..84055518d9bdac33131a843008cacdde
                  ggml_type_name(type_s), (float)memory_size_s / (1024.0f * 1024.0f),
                  ggml_type_name(type_r), (float)memory_size_p / (1024.0f * 1024.0f));
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index cf6dd9e747219ec86e11f791092eb65dc94ec8c2..5a7860b3fedafa221d5648b2215d1b9408cd6ce4 100644
+index 1f528ed..e768686 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
-@@ -171,8 +171,28 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+@@ -199,8 +199,28 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
      ggml_tensor * inp_pos     = build_inp_pos();
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
@@ -93,16 +93,7 @@ index cf6dd9e747219ec86e11f791092eb65dc94ec8c2..5a7860b3fedafa221d5648b2215d1b94
          res->t_layer_inp[il] = inpL;
  
          ggml_tensor * inpSA = inpL;
-@@ -191,7 +211,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
-             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
-         }
- 
--        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
-+        if (il == il_end - 1 && model.stage_tail() && crop_before_nextn(inp_out_ids)) {
-             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
-             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
-         }
-@@ -223,6 +243,16 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+@@ -255,6 +275,16 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
      }
      cur = inpL;
  

@@ -13,7 +13,7 @@ use publicompute_proto::room::{
 };
 use ureq::{http::Response, Agent, Body};
 
-use crate::{chat::{self, stream::Sse, Account, CatalogModel, NOT_LOGGED_IN}, custom};
+use crate::{chat::{self, stream::Sse, Account, CatalogModel, UNAUTHORIZED}, custom};
 
 const TURNS: &str = "/v1/custom/turns";
 const RESERVATION_TIMEOUT: Duration = Duration::from_secs(115);
@@ -26,8 +26,9 @@ const EXPIRED: Failure = Failure(504, "room_turn_expired", "The private turn exp
 const REVOKED: Failure = Failure(403, "room_access_revoked", "Access to this room changed.");
 const CATALOG: Failure = Failure(502, "catalog_unavailable", "Could not verify the model catalog and room membership.");
 const NOT_FOUND: Failure = Failure(404, "model_not_found", "The requested model is unavailable.");
+const NO_ROOM: Failure = Failure(404, "not_in_room", "Not in a room. Browse the lobby or run publicompute custom join.");
 const BLOCKED: Failure = Failure(403, "model_blocked", "The room model is unavailable in the catalog.");
-const UNAUTHORIZED: Failure = Failure(401, "unauthorized", NOT_LOGGED_IN);
+const UNAUTH: Failure = Failure(401, "unauthorized", UNAUTHORIZED);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Failure(pub u16, pub &'static str, pub &'static str);
@@ -39,33 +40,25 @@ impl std::fmt::Display for Failure {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum Target {
-    Public(String),
-    Room(Selection),
-}
+pub(crate) struct Target(pub Selection);
 
 impl Target {
+    pub(crate) fn selection(&self) -> &Selection {
+        &self.0
+    }
+
     pub(crate) fn id(&self) -> &str {
-        match self {
-            Self::Public(id) => id,
-            Self::Room(selection) => &selection.model_id,
-        }
+        &self.0.model_id
     }
 
-    pub(crate) fn room_id(&self) -> Option<&str> {
-        match self {
-            Self::Public(_) => None,
-            Self::Room(selection) => Some(&selection.room_id),
-        }
+    pub(crate) fn room_id(&self) -> &str {
+        &self.0.room_id
     }
 
-    pub(crate) fn recheck(&self, account: &Account, agent: &Agent, requested: Option<&str>) -> Result<(), Failure> {
-        account.check_current().map_err(|_| UNAUTHORIZED)?;
+    pub(crate) fn recheck(&self, account: &Account, agent: &Agent) -> Result<(), Failure> {
+        account.ensure_auth().map_err(|_| UNAUTH)?;
         let catalog = Catalog::load(&account.using(agent))?;
-        if matches!(self, Self::Public(_)) && requested.is_some_and(|id| catalog.room_model() == Some(id)) {
-            return Err(REVOKED);
-        }
-        let (current, _) = catalog.select(Some(self.id()), self.room_id())?;
+        let (current, _) = catalog.select(Some(self.id()), Some(self.room_id()))?;
         if *self == current {
             Ok(())
         } else {
@@ -82,13 +75,11 @@ pub(crate) struct Catalog {
 impl Catalog {
     pub(crate) fn load(account: &Account) -> Result<Self, Failure> {
         let models = account.models().map_err(|message| {
-            if message == NOT_LOGGED_IN { UNAUTHORIZED } else { CATALOG }
+            if message == UNAUTHORIZED { UNAUTH } else { CATALOG }
         })?;
         let membership = match custom::room(account) {
             Ok(room) => room,
-            Err(error) if error.is(409, "owner_required") => None,
-            Err(error) if error.unauthorized() => return Err(UNAUTHORIZED),
-            Err(error) if error.is(403, "model_blocked") => return Err(BLOCKED),
+            Err(error) if error.unauthorized() => return Err(UNAUTH),
             Err(_) => return Err(CATALOG),
         };
         let mut private = models.iter().filter(|model| {
@@ -132,31 +123,45 @@ impl Catalog {
     }
 
     pub(crate) fn select(&self, model: Option<&str>, room_id: Option<&str>) -> Result<(Target, Option<String>), Failure> {
-        if let Some(room) = &self.room {
-            if room_id.is_some_and(|id| id != room.room_id) {
-                return Err(REVOKED);
-            }
-            if model.is_none_or(|id| id == room.model_id) {
-                let architecture = self.models.iter().find(|entry| entry.room_id.as_deref() == Some(&room.room_id))
-                    .and_then(|entry| entry.architecture.clone());
-                return Ok((Target::Room(room.clone()), architecture));
-            }
-        }
-        if room_id.is_some() {
+        let Some(room) = &self.room else {
+            return Err(if room_id.is_some() { REVOKED } else { NO_ROOM });
+        };
+        if room_id.is_some_and(|id| id != room.room_id) {
             return Err(REVOKED);
         }
-        let model = model.ok_or(NOT_FOUND)?;
-        let mut candidates = self.models.iter().filter(|entry| entry.id == model);
-        let entry = candidates.next().ok_or(NOT_FOUND)?;
-        if candidates.next().is_some() || !entry.public() || model.starts_with("custom-") {
-            return Err(CATALOG);
+        if model.is_some_and(|id| id != room.model_id) {
+            return Err(NOT_FOUND);
         }
-        Ok((Target::Public(model.into()), entry.architecture.clone()))
+        let architecture = self.models.iter()
+            .find(|entry| entry.room_id.as_deref() == Some(&room.room_id))
+            .and_then(|entry| entry.architecture.clone());
+        Ok((Target(room.clone()), architecture))
     }
 }
 
 pub(crate) fn pin(account: &Account) -> Result<Pin, Failure> {
     pin_for(&account.url(""), env::var("PUBLICOMPUTE_ROOM_DEV_PIN").ok().as_deref())
+}
+
+pub(crate) fn coordinator_pubkey(account: &Account) -> Result<String, Failure> {
+    let origin = account.url("");
+    let value = env::var("PUBLICOMPUTE_ROOM_DEV_PIN").ok();
+    let dev_key = value
+        .as_deref()
+        .and_then(|text| room::from_base64url(text.trim()).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+    let pin = Pin::for_origin(&origin, dev_key).map_err(|_| {
+        Failure(503, "room_disabled", "Private chat needs a trusted coordinator key for this origin.")
+    })?;
+    if pin.matches(&room::PRODUCTION_KEY) {
+        return Ok(room::to_base64url(&room::PRODUCTION_KEY));
+    }
+    if let Some(key) = dev_key {
+        if pin.matches(&key) {
+            return Ok(room::to_base64url(&key));
+        }
+    }
+    Err(Failure(503, "room_disabled", "Private chat needs a trusted coordinator key for this origin."))
 }
 
 // Production uses its built-in key; development keys only come from local
@@ -180,11 +185,13 @@ impl Drop for CancelTurn<'_> {
     fn drop(&mut self) {
         if self.armed {
             // The request agent may already be shut down by Ctrl-C or a disconnected caller.
-            let _ = chat::http_with_timeout(Some(IO_TIMEOUT))
-                .delete(self.account.url(&self.path))
-                .header("Cookie", self.account.cookie())
-                .header("Cache-Control", "no-store")
-                .call();
+            if let Ok((name, value)) = self.account.auth_header() {
+                let _ = chat::http_with_timeout(Some(IO_TIMEOUT))
+                    .delete(self.account.url(&self.path))
+                    .header(name, value)
+                    .header("Cache-Control", "no-store")
+                    .call();
+            }
         }
     }
 }
@@ -206,9 +213,10 @@ impl<'a> Reserved<'a> {
             path: format!("{TURNS}/{}", room::to_base64url(turn.turn_id())),
             armed: true,
         };
+        let (auth_name, auth_value) = account.auth_header().map_err(|_| UNAUTH)?;
         let mut response = agent.post(account.url(TURNS))
             .config().timeout_global(Some(RESERVATION_TIMEOUT)).build()
-            .header("Cookie", account.cookie())
+            .header(auth_name, auth_value)
             .header("Cache-Control", "no-store")
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
@@ -224,7 +232,7 @@ impl<'a> Reserved<'a> {
 
     pub(crate) fn upload(self, agent: &Agent, request: &ChatRequest, cancel: &AtomicBool) -> Result<Stream<'a>, Failure> {
         let account = self.cancel.account;
-        account.check_current().map_err(|_| UNAUTHORIZED)?;
+        account.ensure_auth().map_err(|_| UNAUTH)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(INTERRUPTED);
         }
@@ -246,6 +254,7 @@ impl<'a> Reserved<'a> {
         if cancel.load(Ordering::Relaxed) {
             return Err(INTERRUPTED);
         }
+        let (auth_name, auth_value) = account.auth_header().map_err(|_| UNAUTH)?;
         let mut response = agent.post(account.url(&format!("{}/stream", self.cancel.path)))
             .config()
             .timeout_global(Some(end.saturating_duration_since(Instant::now())))
@@ -253,7 +262,7 @@ impl<'a> Reserved<'a> {
             .timeout_send_body(Some(start_budget))
             .timeout_per_write(Some(IO_TIMEOUT))
             .build()
-            .header("Cookie", account.cookie())
+            .header(auth_name, auth_value)
             .header("Cache-Control", "no-store")
             .header("Content-Type", "application/octet-stream")
             .header("Accept", "text/event-stream")
@@ -281,7 +290,7 @@ fn check_response(response: &mut Response<Body>, content_type: &str) -> Result<(
         let body: serde_json::Value = response.body_mut().with_config().limit(MAX_OFFER).read_json().unwrap_or_default();
         let code = body["error"]["code"].as_str().unwrap_or_default();
         return Err(match (status, code) {
-            (401, _) => UNAUTHORIZED,
+            (401, _) => UNAUTH,
             (403, "room_access_revoked") => REVOKED,
             (403, "model_blocked") => BLOCKED,
             (503, "room_chain_not_ready") => Failure(503, "room_chain_not_ready", "The room chain is not ready yet."),

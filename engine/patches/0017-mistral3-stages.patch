@@ -1,5 +1,5 @@
 diff --git a/src/llama.cpp b/src/llama.cpp
-index 5ecce00109d721ccc72f77194053ba1032b46340..95e488b12313f33e027ec733f25e57dc45bdd4be 100644
+index 5ecce00..95e488b 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
 @@ -365,9 +365,10 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
@@ -26,7 +26,7 @@ index 5ecce00109d721ccc72f77194053ba1032b46340..95e488b12313f33e027ec733f25e57dc
                  if (params.load_mtp) {
                      if (!model->stage_tail()) {
 diff --git a/src/models/mistral3.cpp b/src/models/mistral3.cpp
-index 83ac7581fdf59c1f0a6a40d78180240246383e6a..af573f672646b4d1cd11b6e048f3cfecb58ef017 100644
+index 83ac758..af573f6 100644
 --- a/src/models/mistral3.cpp
 +++ b/src/models/mistral3.cpp
 @@ -53,6 +53,13 @@ void llama_model_mistral3::load_arch_tensors(llama_model_loader & ml) {

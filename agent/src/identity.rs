@@ -11,6 +11,7 @@ use publicompute_proto::node::EnrollResult;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 
+#[derive(Clone)]
 pub struct Identity {
     pub node_id: String,
     pub chain: Vec<Vec<u8>>,
@@ -18,6 +19,34 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Sign a short-lived local API token (`pcn1.<node_id>.<exp_unix>.<sig_b64url>`)
+    /// using the node's P-256 key (or Ed25519 PKCS#8 key in tests).
+    pub fn sign_api_token(&self, now_unix: u64, ttl_secs: u64) -> Result<(String, u64)> {
+        let exp_unix = now_unix.saturating_add(ttl_secs);
+        let mut msg = Vec::with_capacity(b"PUBLICOMPUTE_API_V1\0".len() + self.node_id.len() + 1 + 8);
+        msg.extend_from_slice(b"PUBLICOMPUTE_API_V1\0");
+        msg.extend_from_slice(self.node_id.as_bytes());
+        msg.push(0);
+        msg.extend_from_slice(&exp_unix.to_be_bytes());
+
+        let rng = ring::rand::SystemRandom::new();
+        let sig_bytes: Vec<u8> = if let Ok(kp) = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &self.key_pkcs8,
+            &rng,
+        ) {
+            kp.sign(&rng, &msg)
+                .map_err(|_| anyhow::anyhow!("ECDSA signing failed"))?
+                .as_ref()
+                .to_vec()
+        } else {
+            let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&self.key_pkcs8)
+                .map_err(|_| anyhow::anyhow!("signing key is neither P-256 nor Ed25519 PKCS#8"))?;
+            kp.sign(&msg).as_ref().to_vec()
+        };
+        let sig_b64url = publicompute_proto::room::to_base64url(&sig_bytes);
+        Ok((format!("pcn1.{}.{}.{}", self.node_id, exp_unix, sig_b64url), exp_unix))
+    }
     pub fn cert_chain(&self) -> Vec<CertificateDer<'static>> {
         self.chain.iter().map(|c| CertificateDer::from(c.clone())).collect()
     }
@@ -280,5 +309,64 @@ mod tests {
         let ed_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
         let ed_cert = make_cert(&ed_key, vec!["publicompute:node:node-1".into()]);
         assert!(Identity::for_test("node-1", vec![ed_cert], ed_key.serialize_der()).room_signer().is_err());
+    }
+
+    #[test]
+    fn sign_api_token_p256_and_ed25519_verify() {
+        use rcgen::{KeyPair, PKCS_ED25519};
+        use ring::signature::{KeyPair as _, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED, ED25519};
+
+        let expected_msg = |node_id: &str, exp: u64| {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(b"PUBLICOMPUTE_API_V1\0");
+            msg.extend_from_slice(node_id.as_bytes());
+            msg.push(0);
+            msg.extend_from_slice(&exp.to_be_bytes());
+            msg
+        };
+
+        // P-256 key
+        let p256_key = KeyPair::generate().unwrap();
+        let p256_pkcs8 = p256_key.serialize_der();
+        let p256_id = Identity::for_test("node-p256", vec![], p256_pkcs8.clone());
+        let (token, exp) = p256_id.sign_api_token(1_700_000_000, 300).unwrap();
+        assert_eq!(exp, 1_700_000_300);
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "pcn1");
+        assert_eq!(parts[1], "node-p256");
+        assert_eq!(parts[2], "1700000300");
+        assert!(!parts[3].contains('='));
+        assert!(!parts[3].contains('+') && !parts[3].contains('/'));
+        let sig = publicompute_proto::room::from_base64url(parts[3]).unwrap();
+        assert_eq!(sig.len(), 64);
+        let rng = ring::rand::SystemRandom::new();
+        let kp = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &p256_pkcs8,
+            &rng,
+        ).unwrap();
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, kp.public_key().as_ref())
+            .verify(&expected_msg("node-p256", exp), &sig)
+            .unwrap();
+
+        // Ed25519 key fallback
+        let ed_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let ed_pkcs8 = ed_key.serialize_der();
+        let ed_id = Identity::for_test("node-ed", vec![], ed_pkcs8.clone());
+        let (token, exp) = ed_id.sign_api_token(1_700_000_000, 60).unwrap();
+        assert_eq!(exp, 1_700_000_060);
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "pcn1");
+        assert_eq!(parts[1], "node-ed");
+        assert_eq!(parts[2], "1700000060");
+        assert!(!parts[3].contains('='));
+        let sig = publicompute_proto::room::from_base64url(parts[3]).unwrap();
+        assert_eq!(sig.len(), 64);
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&ed_pkcs8).unwrap();
+        UnparsedPublicKey::new(&ED25519, kp.public_key().as_ref())
+            .verify(&expected_msg("node-ed", exp), &sig)
+            .unwrap();
     }
 }

@@ -52,33 +52,6 @@ trap cleanup 0
 trap 'exit 130' HUP INT TERM
 
 # Probe credential delivery in the container. If the unit cannot read its
-# credential, install a fixture-only override that uses the runtime directory.
-if ! systemd-run --wait --collect -q -p LoadCredential=probe:/etc/hostname \
-        /bin/sh -c 'test -s "$CREDENTIALS_DIRECTORY/probe"' 2>/dev/null; then
-    echo "LoadCredential unavailable in this container: using the fixture drop-in"
-    mkdir -p /etc/systemd/system/publicompute-agent.service.d
-    cat > /etc/systemd/system/publicompute-agent.service.d/fixture-credential.conf <<'UNIT'
-[Service]
-LoadCredential=
-Environment=CREDENTIALS_DIRECTORY=/run/publicompute-agent/credential
-ExecStartPre=+/bin/sh -c 'install -d -m 0700 -o publicompute-agent -g publicompute-agent /run/publicompute-agent/credential && install -m 0400 -o publicompute-agent -g publicompute-agent /etc/publicompute-agent/owner-token /run/publicompute-agent/credential/owner-token'
-UNIT
-fi
-version=0.1.4
-older_version=0.1.3
-name=publicompute-linux-x86_64-$version
-older_name=publicompute-linux-x86_64-$older_version
-package=$work/$name
-mkdir -p "$package/bin" "$package/share" "$work/http"
-signing_key=$work/signer/.config/publicompute/firma/publicompute-release
-mkdir -p "$(dirname "$signing_key")"
-ssh-keygen -q -t ed25519 -N '' -f "$signing_key"
-public_key=$(awk '{ print $1, $2 }' "$signing_key.pub")
-installer=$work/http/install.sh
-sed "s|^release_pubkey=.*|release_pubkey='$public_key'|" /src/install.sh > "$installer"
-grep -Fxq "release_pubkey='$public_key'" "$installer"
-cp /src/tools/install/publicompute-agent.service /src/tools/install/uninstall.sh "$package/share/"
-
 # Stand-ins let the fixture exercise package installation without external services or GPU resources.
 cat > "$package/bin/publicompute-agent" <<'PY'
 #!/usr/bin/python3
@@ -109,45 +82,18 @@ if sys.argv[1] == "swap-install":
         staging.rename(installed)
     sys.exit(0)
 
-if sys.argv[1] == "--data-dir":
-    _, _, data_dir, command, choice = sys.argv
-    if command == "backup-preference":
-        assert choice in ("contributo.json", "active-model.json")
-        try:
-            fd = os.open(Path(data_dir, choice), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            sys.exit(3)
-        with os.fdopen(fd, "rb") as source:
-            sys.stdout.buffer.write(source.read())
-        sys.exit(0)
-    assert command == "install-preference"
-    path = Path(data_dir, "contributo.json")
-    revision = json.loads(path.read_text())["revisione"] + 1 if path.exists() else 1
-    id_quant = {
-        "qwen4": ("qwen4-35b-a3b", "Q4_K"),
-        "free": None,
-    }[choice]
-    model = dict(zip(("id", "quant"), id_quant)) if id_quant else None
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"modo": "uso" if model else "libera", "modello": model, "revisione": revision}))
-    tmp.replace(path)
-    sys.exit(0)
-
 parser = argparse.ArgumentParser()
-for arg in ("engine", "stage-bin", "coordinator", "server-name", "ca", "data-dir", "control-socket", "owner-token-file"):
+for arg in ("stage-bin", "coordinator", "server-name", "ca", "data-dir", "control-socket"):
     parser.add_argument("--" + arg, required=True)
 args = parser.parse_args()
-assert args.engine == "stages"
 assert args.stage_bin == "/opt/publicompute-agent/bin/publicompute-stage"
 assert os.environ["PUBLICOMPUTE_RELAY"] == "https://relay.publicompute.com:8443"
 
-token = Path(args.owner_token_file).read_text().strip()
-assert token and token not in sys.argv and token not in os.environ.values()
 identity = Path(args.data_dir, "identity.bin")
 if not identity.exists():
     identity.write_text("fixture identity " + str(os.getpid()))
     Path(args.data_dir, "key.pem").write_text("fixture key " + str(os.getpid()))
-if token == "fixture-rejected-code":
+if args.coordinator == "localhost:7777" and Path(args.ca).read_text().strip() == "candidate CA":
     sys.exit(1)
 
 def stop(_signum, _frame):
@@ -188,7 +134,6 @@ with socket.socket(socket.AF_UNIX) as stream:
     status = json.load(stream.makefile("rb"))["status"]
 print(json.dumps(status, separators=(",", ":")) if "--json" in args else "fixture agent ready")
 PY
-printf '#!/bin/sh\nexit 1\n' > "$package/bin/llama-server"
 printf '#!/bin/sh\nexit 1\n' > "$package/bin/publicompute-stage"
 chmod 0755 "$package/bin/"*
 printf 'original\n' > "$package/RELEASE"
@@ -226,10 +171,8 @@ printf 'processor\t: 0\nflags\t\t: ssse3 sse4_1 sse4_2 popcnt cx16 avx avx2 fma 
 PUBLICOMPUTE_CA_FILE=$work/ca.pem
 PUBLICOMPUTE_BASE_URL=$url
 PUBLICOMPUTE_VERSION=$version
-PUBLICOMPUTE_LINK_CODE=fixture-first-code
-unset PUBLICOMPUTE_MODEL
 export PUBLICOMPUTE_SKIP_GPU_CHECK PUBLICOMPUTE_TEST_CPUINFO PUBLICOMPUTE_CA_FILE \
-    PUBLICOMPUTE_BASE_URL PUBLICOMPUTE_VERSION PUBLICOMPUTE_LINK_CODE
+    PUBLICOMPUTE_BASE_URL PUBLICOMPUTE_VERSION
 expect_failure() {
     message=$1
     shift
@@ -359,28 +302,13 @@ cp "$work/rejected.tar.zst" "$work/http/$name.tar.zst"
 expect_rejected_release 'Package SHA-256 mismatch.'
 mv "$work/original.tar.zst" "$work/http/$name.tar.zst"
 expect_failure 'Invalid region.' sh "$installer" --region 'EU/IT'
-expect_failure 'PUBLICOMPUTE_MODEL must be qwen4 or free.' env PUBLICOMPUTE_MODEL=invalid sh "$installer"
 runuser -u fixture -- sh -c 'curl -fsSL "$PUBLICOMPUTE_BASE_URL/install.sh" | PUBLICOMPUTE_REGION=EU-DE sh -s -- --region EU-IT'
 grep -Fx 'PUBLICOMPUTE_REGION=EU-IT' "$conf/agent.conf"
 grep -Fx 'PUBLICOMPUTE_RELAY=https://relay.publicompute.com:8443' "$conf/agent.conf"
 test "$(stat -c %u "$legacy_lock")" = "$(id -u fixture)"
 runuser -u fixture -- rm -- "$legacy_lock"
 model=$state/models/retained-weights.gguf
-preference=$state/contributo.json
-expect_preference() {
-    python3 - "$preference" "$@" <<'PYFIX'
-import json
-from pathlib import Path
-import sys
-
-pref = json.loads(Path(sys.argv[1]).read_text())
-assert pref["modo"] == sys.argv[2], pref
-assert pref["modello"] == ({"id": sys.argv[3], "quant": sys.argv[4]} if len(sys.argv) == 5 else None), pref
-assert pref["revisione"] > 0
-PYFIX
-}
 test -z "$(ls -A "$state/models")"
-expect_preference libera
 # Retained weights must survive subsequent updates and uninstall --keep-models.
 printf 'retained weights\n' > "$model"
 chown publicompute-agent:publicompute-agent "$model"
@@ -388,7 +316,6 @@ socket=/run/publicompute-agent/agent.sock
 test "$(stat -c %a "$socket")" = 660
 test "$(stat -c %a "$(dirname "$socket")")" = 750
 test "$(stat -c %a "$state")" = 700
-test "$(stat -c %u:%g:%a "$conf/owner-token")" = 0:0:600
 test "$(stat -c %u:%g:%a "$(dirname "$lock")")" = 0:0:700
 test "$(stat -c %u:%g:%a "$lock")" = 0:0:600
 lock_inode=$(stat -c %i "$lock")
@@ -410,8 +337,6 @@ test "$(cat "$prefix/VERSION")" = "$version"
 test "$(cat "$state/identity.bin")" = "$identity"
 test "$(stat -c %i "$model")" = "$model_inode"
 
-PUBLICOMPUTE_LINK_CODE=ignored-second-code
-export PUBLICOMPUTE_LINK_CODE
 mkdir "$staging"
 touch "$staging/stale"
 test "$(stat -c %u:%g:%a "$legacy_lock")" = 0:0:600
@@ -426,7 +351,6 @@ flock -u 8
 exec 8<&-
 wait "$local_pid" || { cat "$work/local-install.log" >&2; exit 1; }
 test ! -e "$staging"
-test "$(cat "$conf/owner-token")" = fixture-first-code
 test "$(cat "$state/identity.bin")" = "$identity"
 test "$(stat -c %i "$model")" = "$model_inode"
 
@@ -439,24 +363,23 @@ sed -i 's|/bin/publicompute-agent |/bin/previous-agent |' "$unit_file"
 systemctl daemon-reload
 systemctl start publicompute-agent.service
 timeout 10 sh -c 'until publicompute status >/dev/null 2>&1; do sleep 1; done'
-sha256sum "$conf/agent.conf" "$conf/ca.pem" "$unit_file" "$preference" > "$work/before-upgrade"
+sha256sum "$conf/agent.conf" "$conf/ca.pem" "$unit_file" > "$work/before-upgrade"
 printf 'candidate CA\n' > "$work/candidate-ca.pem"
 expect_failure 'Restoring the previous PubliCompute installation.' env \
     PUBLICOMPUTE_PACKAGE="$work/rejected.tar.zst" PUBLICOMPUTE_PACKAGE_SHA256="$rejected_sha" \
     PUBLICOMPUTE_COORDINATOR=localhost:7777 PUBLICOMPUTE_CA_FILE="$work/candidate-ca.pem" \
-    PUBLICOMPUTE_LINK_CODE=fixture-rejected-code PUBLICOMPUTE_MODEL=qwen4 sh /src/install.sh --relink
+    sh /src/install.sh
 test "$(cat "$prefix/RELEASE")" = original
 test -x "$prefix/bin/previous-agent"
 test ! -e "$prefix/bin/publicompute-agent"
 sha256sum -c "$work/before-upgrade"
-test "$(cat "$conf/owner-token")" = fixture-first-code
 test "$(cat "$state/identity.bin")" = "$identity"
 test "$(cat "$state/key.pem")" = "$key"
 test ! -e "$staging"
 systemctl is-active --quiet publicompute-agent.service
 timeout 10 sh -c 'until publicompute status >/dev/null 2>&1; do sleep 1; done'
 
-PUBLICOMPUTE_LINK_CODE=fixture-wait-code sh "$installer" --relink > "$work/interrupted.log" 2>&1 &
+sh "$installer" > "$work/interrupted.log" 2>&1 &
 installer_pid=$!
 if ! timeout 20 sh -c 'until grep -q "Waiting for the coordinator session" "$1"; do sleep 1; done' sh "$work/interrupted.log"; then
     kill -TERM "$installer_pid" 2>/dev/null || :
@@ -467,7 +390,6 @@ fi
 kill -TERM "$installer_pid"
 if wait "$installer_pid"; then printf '%s\n' 'Expected the interrupted install to fail.' >&2; exit 1; fi
 grep -F 'Restoring the previous PubliCompute installation.' "$work/interrupted.log"
-test "$(cat "$conf/owner-token")" = fixture-first-code
 test "$(cat "$state/identity.bin")" = "$identity"
 test "$(cat "$state/key.pem")" = "$key"
 test ! -e "$staging"
@@ -487,14 +409,6 @@ else
     printf '%s\n' 'SKIP bind mount test: the container runtime denied the mount.' >&2
 fi
 rmdir "$state/models/mounted"
-
-PUBLICOMPUTE_LINK_CODE=fixture-relinked-code sh "$installer" --relink
-test "$(cat "$conf/owner-token")" = fixture-relinked-code
-test "$(cat "$state/identity.bin")" != "$identity"
-test "$(stat -c %i "$model")" = "$model_inode"
-identity=$(cat "$state/identity.bin")
-PUBLICOMPUTE_LINK_CODE=fixture-relinked-code sh "$installer" --relink
-test "$(cat "$state/identity.bin")" != "$identity"
 
 partial=$state/models/Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf.agent.part
 printf 'resumable service download\n' > "$partial"
@@ -519,63 +433,46 @@ for step in missing double-quoted single-quoted; do
             ;;
     esac
     sh "$installer" "$@"
-    expect_preference libera
     grep -Fx "PUBLICOMPUTE_REGION=$expected_region" "$conf/agent.conf"
     grep -Fx 'PUBLICOMPUTE_RELAY=https://relay.publicompute.com:8443' "$conf/agent.conf"
 done
 test "$(cat "$prefix/VERSION")" = "$version"
 test "$(stat -c %i "$model")" = "$model_inode"
-PUBLICOMPUTE_MODEL=qwen4 sh "$installer"
-expect_preference uso qwen4-35b-a3b Q4_K
-PUBLICOMPUTE_MODEL=free sh "$installer"
-expect_preference libera
 
 # Upgrade a node with a private coordinator by rerunning the installer without
 # overrides. Every choice of the member must survive byte for byte.
 printf 'private fixture CA\n' > "$work/private-ca.pem"
-PUBLICOMPUTE_VERSION=$older_version PUBLICOMPUTE_BASE_URL=$url/older PUBLICOMPUTE_MODEL=qwen4 \
+PUBLICOMPUTE_VERSION=$older_version PUBLICOMPUTE_BASE_URL=$url/older \
     PUBLICOMPUTE_COORDINATOR=localhost:7777 PUBLICOMPUTE_SERVER_NAME=private.example \
     PUBLICOMPUTE_CA_FILE=$work/private-ca.pem sh "$installer" --allow-downgrade
 test "$(cat "$prefix/VERSION")" = "$older_version"
-expect_preference uso qwen4-35b-a3b Q4_K
 grep -Fx 'COORDINATOR=localhost:7777' "$conf/agent.conf"
 grep -Fx 'SERVER_NAME=private.example' "$conf/agent.conf"
 cmp "$work/private-ca.pem" "$conf/ca.pem"
-# A layout the installer never writes, so that rewriting the preference cannot go unnoticed.
-printf '{ "modo": "uso", "modello": { "id": "qwen4-35b-a3b", "quant": "Q4_K" }, "revisione": 900 }\n' > "$preference"
-cp "$preference" "$work/preference-before"
 cp "$conf/agent.conf" "$work/agent.conf-before"
 identity=$(cat "$state/identity.bin")
-env -u PUBLICOMPUTE_MODEL -u PUBLICOMPUTE_COORDINATOR -u PUBLICOMPUTE_SERVER_NAME \
-    -u PUBLICOMPUTE_CA_FILE -u PUBLICOMPUTE_LINK_CODE sh "$installer"
+env -u PUBLICOMPUTE_COORDINATOR -u PUBLICOMPUTE_SERVER_NAME \
+    -u PUBLICOMPUTE_CA_FILE sh "$installer"
 test "$(cat "$prefix/VERSION")" = "$version"
-cmp "$work/preference-before" "$preference"
 cmp "$work/agent.conf-before" "$conf/agent.conf"
 cmp "$work/private-ca.pem" "$conf/ca.pem"
 test "$(cat "$state/identity.bin")" = "$identity"
 systemctl is-active --quiet publicompute-agent.service
 
-# Explicit values replace the saved ones and leave the preference alone.
+# Explicit values replace the saved ones.
 PUBLICOMPUTE_COORDINATOR=127.0.0.1:7778 sh "$installer"
 grep -Fx 'COORDINATOR=127.0.0.1:7778' "$conf/agent.conf"
 grep -Fx 'SERVER_NAME=127.0.0.1' "$conf/agent.conf"
 cmp "$work/ca.pem" "$conf/ca.pem"
-cmp "$work/preference-before" "$preference"
-PUBLICOMPUTE_MODEL=free sh "$installer"
-expect_preference libera
 sha256sum -c "$work/model-state-before"
-touch "$state/active-model.json"
-touch "$model.part" "$state/models/verified.json"
+touch "$model.part"
 runuser -u fixture -- publicompute uninstall --keep-models
-test ! -e "$state/active-model.json"
 test ! -e "$partial"
-test ! -e "$preference"
 test ! -e "$model.part"
-test ! -e "$state/models/verified.json"
 test -f "$model"
 test "$(stat -c %u "$model")" = 0
 test ! -e "$state/identity.bin"
-PUBLICOMPUTE_LINK_CODE=fixture-reinstall-code sh "$installer"
+sh "$installer"
 test "$(stat -c %i "$model")" = "$model_inode"
 # Verify that the CLI can remove an installation when no agent or coordinator is available.
 uid=$(id -u publicompute-agent)
@@ -594,4 +491,4 @@ if getent passwd publicompute-agent || getent group publicompute-agent || pgrep 
     printf '%s\n' 'Leftover account or process.' >&2
     exit 1
 fi
-printf '%s\n' 'Install, upgrade, relink and uninstall fixture passed.'
+printf '%s\n' 'Install, upgrade and uninstall fixture passed.'

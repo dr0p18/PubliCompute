@@ -1,5 +1,8 @@
+//! Shared streaming completion pipeline: room reservation, deadlines, redaction,
+//! reasoning split, tool parsing, and transcript caching.
+
 use std::{
-    io::{self, BufReader},
+    io,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -14,16 +17,16 @@ use ureq::Agent;
 
 use crate::{
     chat::{
-        stream::{partial_suffix, ReasoningSplitter, Segment, Sse},
-        with_chat_deadline, ChatTrace, HttpError, CHAT_IDLE, NOT_LOGGED_IN, ROOM_FIRST_DELTA,
+        stream::{partial_suffix, ReasoningSplitter, Segment},
+        with_chat_deadline, CHAT_IDLE, ROOM_FIRST_DELTA,
     },
-    room_chat::{self, Target},
+    room_chat,
 };
 
 use super::{
     cache::Transcript,
     http::Error,
-    prompt::{Prompt, Request},
+    prompt::Prompt,
     tools::{self, ToolCall, ToolCallParser, Tools},
     Model, ReasoningMode, State,
 };
@@ -87,68 +90,41 @@ pub(super) fn generate(
     } = generation;
     let account = &state.account;
     let room_failure = |error: room_chat::Failure| Error::new(error.0, error.1, error.2);
-    let reserved = match &model.target {
-        Target::Public(_) => None,
-        Target::Room(selection) => Some(room_chat::Reserved::new(account, agent, selection, cancel)
-            .map_err(room_failure)?),
-    };
-    let first_limit = if reserved.is_some() { ROOM_FIRST_DELTA } else { CHAT_IDLE };
-    let result = with_chat_deadline(agent, first_limit, CHAT_IDLE, cancel, |progress| {
-        let mut redactor = Redactor::new(account.session_token(), account.session_token());
+    let reserved = room_chat::Reserved::new(account, agent, model.target.selection(), cancel)
+        .map_err(room_failure)?;
+    let result = with_chat_deadline(agent, ROOM_FIRST_DELTA, CHAT_IDLE, cancel, |progress| {
+        let token = account.session_token();
+        let mut redactor = Redactor::new(&token, &token);
+        // Redact model label before starting SSE headers.
         output.redact_model(|model| redactor.text(model));
-        let result = (|| match (&prompt.request, reserved) {
-            (Request::Room(request), Some(reserved)) => {
-                let mut stream = reserved.upload(agent, request, cancel).map_err(room_failure)?;
-                output.start().map_err(write_failed)?;
-                collect_completion(model, mode, tools, &mut redactor, output, progress, |emit| loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err(Error::new(502, "client_disconnected", "The local client disconnected."));
-                    }
-                    match stream.next().map_err(room_failure)? {
-                        room_chat::Event::Keepalive => emit(Chunk::Keepalive)?,
-                        room_chat::Event::Delta(text) => emit(Chunk::Text(&text))?,
-                        room_chat::Event::Final(reason, usage) => {
-                            let prompt_tokens = u64::from(usage.prompt_tokens);
-                            let completion_tokens = u64::from(usage.completion_tokens);
-                            return Ok(End {
-                                reason: match reason {
-                                    FinishReason::Stop => "stop",
-                                    FinishReason::Length => "length",
-                                }.into(),
-                                usage: Usage {
-                                    prompt_tokens,
-                                    completion_tokens,
-                                    total_tokens: prompt_tokens + completion_tokens,
-                                    prompt_tokens_details: PromptUsage { cached_tokens: u64::from(usage.cached_tokens) },
-                                },
-                                seat: "-".into(),
-                            });
-                        }
-                    }
-                })
-            }
-            (Request::Public(body), None) => {
-                account.check_current().map_err(|message| Error::new(401, "unauthorized", message))?;
-                let mut trace = ChatTrace::new(false);
-                let reply = account.post_chat(agent, body, &mut trace).map_err(upstream_failed)?;
-                if !reply.status().is_success() {
-                    let HttpError::Response { status, code, message } = account.response_error(reply)
-                        else { unreachable!("an HTTP response has a status"); };
-                    if status == 401 {
-                        return Err(Error::new(status, "unauthorized", NOT_LOGGED_IN));
-                    }
-                    let code = if code.is_empty() { "upstream_error".into() } else { redactor.text(&code) };
-                    let message = if message.is_empty() {
-                        format!("The coordinator returned HTTP {status}.")
-                    } else {
-                        redactor.text(&message)
-                    };
-                    return Err(Error::new(status, code, message));
+        let result = (|| {
+            let mut stream = reserved.upload(agent, &prompt.request, cancel).map_err(room_failure)?;
+            output.start().map_err(write_failed)?;
+            collect_completion(model, mode, tools, &mut redactor, output, progress, |emit| loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::new(502, "client_disconnected", "The local client disconnected."));
                 }
-                output.start().map_err(write_failed)?;
-                read_completion(reply.into_body().into_reader(), model, mode, tools, &mut redactor, output, progress)
-            }
-            _ => Err(upstream_failed("The prompt and destination do not match.")),
+                match stream.next().map_err(room_failure)? {
+                    room_chat::Event::Keepalive => emit(Chunk::Keepalive)?,
+                    room_chat::Event::Delta(text) => emit(Chunk::Text(&text))?,
+                    room_chat::Event::Final(reason, usage) => {
+                        let prompt_tokens = u64::from(usage.prompt_tokens);
+                        let completion_tokens = u64::from(usage.completion_tokens);
+                        return Ok(End {
+                            reason: match reason {
+                                FinishReason::Stop => "stop",
+                                FinishReason::Length => "length",
+                            }.into(),
+                            usage: Usage {
+                                prompt_tokens,
+                                completion_tokens,
+                                total_tokens: prompt_tokens + completion_tokens,
+                                prompt_tokens_details: PromptUsage { cached_tokens: u64::from(usage.cached_tokens) },
+                            },
+                        });
+                    }
+                }
+            })
         })();
         Ok(result)
     })
@@ -161,16 +137,6 @@ pub(super) fn generate(
         ));
     }
     let completion = result?;
-    if state.verbose && matches!(model.target, Target::Public(_)) {
-        eprintln!(
-            "conv={:016x} turn={} prompt={} cached={} seat={}",
-            prompt.conversation,
-            prompt.turn,
-            completion.usage.prompt_tokens,
-            completion.usage.prompt_tokens_details.cached_tokens,
-            completion.seat
-        );
-    }
     state.cache.lock().unwrap().remember(
         prompt.context.clone(),
         completion.transcript.clone(),
@@ -179,6 +145,7 @@ pub(super) fn generate(
     Ok(completion)
 }
 
+// Holds back any trailing prefix matching a secret so split tokens cannot leak.
 pub(super) struct Redactor<'a> {
     secrets: [&'a str; 2],
     pending: String,
@@ -264,34 +231,14 @@ pub(super) struct PromptUsage {
 pub(super) struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
-    total_tokens: u64,
+    pub total_tokens: u64,
     pub prompt_tokens_details: PromptUsage,
-}
-
-impl Usage {
-    fn read(value: &Value) -> Self {
-        let prompt_tokens = value["prompt_tokens"].as_u64().unwrap_or(0);
-        let completion_tokens = value["completion_tokens"].as_u64().unwrap_or(0);
-        Self {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: value["total_tokens"]
-                .as_u64()
-                .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens)),
-            prompt_tokens_details: PromptUsage {
-                cached_tokens: value["prompt_tokens_details"]["cached_tokens"]
-                    .as_u64()
-                    .unwrap_or(0),
-            },
-        }
-    }
 }
 
 pub(super) struct Completion {
     pub transcript: Arc<Transcript>,
     pub reason: String,
     pub usage: Usage,
-    seat: String,
     pub mode: ReasoningMode,
 }
 
@@ -317,7 +264,7 @@ impl Answer<'_, '_> {
         output: &mut impl Output,
     ) -> Result<(), Error> {
         if self.tools.enabled() {
-            // Let the tool parser see each tag boundary before interpreting the next one.
+            // Split on '>' so ReasoningSplitter and ToolCallParser stay in lockstep on tags.
             for part in text.split_inclusive('>') {
                 if self.parser.in_call() {
                     self.segment(Segment::Text(part.into()), redactor, output)?;
@@ -432,33 +379,17 @@ impl Answer<'_, '_> {
     }
 }
 
-enum Chunk<'a> {
+pub(super) enum Chunk<'a> {
     Keepalive,
     Text(&'a str),
 }
 
-struct End {
-    reason: String,
-    usage: Usage,
-    seat: String,
+pub(super) struct End {
+    pub reason: String,
+    pub usage: Usage,
 }
 
-pub(super) fn read_completion(
-    stream: impl io::Read,
-    model: &Model,
-    mode: ReasoningMode,
-    tools: &Tools,
-    redactor: &mut Redactor<'_>,
-    output: &mut impl Output,
-    progress: &mpsc::Sender<Instant>,
-) -> Result<Completion, Error> {
-    let metadata = redactor.fork();
-    collect_completion(model, mode, tools, redactor, output, progress, |emit| {
-        read_public(stream, &metadata, emit)
-    })
-}
-
-fn collect_completion(
+pub(super) fn collect_completion(
     model: &Model,
     mode: ReasoningMode,
     tools: &Tools,
@@ -482,7 +413,7 @@ fn collect_completion(
         thinking_filter: redactor.fork(),
     };
     let mut raw = String::new();
-    let End { mut reason, usage, seat } = feed(&mut |chunk| match chunk {
+    let End { mut reason, usage } = feed(&mut |chunk| match chunk {
         Chunk::Keepalive => output.keepalive().map_err(write_failed),
         Chunk::Text(text) => {
             let _ = progress.send(Instant::now());
@@ -495,6 +426,7 @@ fn collect_completion(
     raw.push_str(&tail);
     answer.push(&tail, &mut splitter, redactor, output)?;
     let unfinished_thinking = splitter.hidden();
+    let close_tag = splitter.close_tag();
     if let Some(segment) = splitter.finish() {
         answer.segment(segment, redactor, output)?;
     }
@@ -514,6 +446,7 @@ fn collect_completion(
             ));
         }
     }
+    // Prepend <think> for implicit-reasoning models and close truncated blocks for clean replay.
     let raw_assistant = answer.thinking.as_ref().map(|_| {
         let mut raw = if implicit && !raw.starts_with("<think>") {
             format!("<think>{raw}")
@@ -521,10 +454,11 @@ fn collect_completion(
             raw
         };
         if unfinished_thinking {
-            raw.push_str("</think>");
+            raw.push_str(close_tag);
         }
         raw
     });
+    // Emit thinking signature only in Separate mode with non-empty thinking.
     let signature = output
         .signature()
         .filter(|_| {
@@ -548,98 +482,97 @@ fn collect_completion(
         transcript,
         reason,
         usage,
-        seat,
         mode,
     })
 }
 
-fn read_public(
-    stream: impl io::Read,
-    redactor: &Redactor<'_>,
-    emit: &mut dyn FnMut(Chunk<'_>) -> Result<(), Error>,
-) -> Result<End, Error> {
-    let mut reader = Sse::new(BufReader::new(stream));
-    let mut finish = None;
-    let mut usage = Usage::default();
-    let mut seat = "-".to_owned();
-    loop {
-        let mut write_error = None;
-        let next = reader.next_with_comments(|comment| {
-            if comment == "keepalive" {
-                if let Err(error) = emit(Chunk::Keepalive) {
-                    write_error = Some(error);
-                    return Err(io::Error::other("could not write keepalive"));
-                }
-                Ok(())
-            } else {
-                Ok(())
-            }
-        });
-        let (event, data) = match next {
-            Ok(Some(event)) => event,
-            Ok(None) => {
-                return Err(upstream_failed(
-                    "The coordinator stream ended before [DONE].",
-                ))
-            }
-            Err(_) if write_error.is_some() => return Err(write_error.unwrap()),
-            Err(_) => return Err(upstream_failed("Could not read the coordinator stream.")),
-        };
-        if event == "publicompute.route" {
-            continue;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::room_chat::Target;
+    use publicompute_proto::room::Selection;
+
+    struct Sink {
+        thinking: String,
+        text: String,
+    }
+
+    impl Output for Sink {
+        fn redact_model(&mut self, redact: impl FnOnce(&str) -> String) {
+            let _ = redact("mistral");
         }
-        if data == "[DONE]" && event != "error" {
-            break;
+        fn keepalive(&mut self) -> io::Result<()> {
+            Ok(())
         }
-        let value: Value = serde_json::from_str(&data)
-            .map_err(|_| upstream_failed("Invalid JSON in the coordinator stream."))?;
-        if event == "error" || !value["error"].is_null() {
-            return Err(stream_error(&value["error"], redactor));
+        fn thinking(&mut self, text: &str) -> Result<(), Error> {
+            self.thinking.push_str(text);
+            Ok(())
         }
-        let choice = &value["choices"][0];
-        if let Some(text) = choice["delta"]["content"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-        {
-            emit(Chunk::Text(text))?;
+        fn text(&mut self, text: &str) -> Result<(), Error> {
+            self.text.push_str(text);
+            Ok(())
         }
-        if let Some(reason) = choice["finish_reason"]
-            .as_str()
-            .filter(|reason| !reason.is_empty())
-        {
-            finish = Some(redactor.text(reason));
+        fn tool(&mut self, _call: &ToolCall, _index: usize) -> Result<(), Error> {
+            Ok(())
         }
-        if value["usage"].is_object() {
-            usage = Usage::read(&value["usage"]);
-        }
-        let info = &value["publicompute"];
-        if let Some(kind) = info["seat_kind"].as_str() {
-            seat = crate::chat::terminal::single_line(&redactor.text(kind)).into_owned();
-        } else if let Some(free) = info["free_seat"].as_bool() {
-            seat = if free { "member" } else { "public" }.into();
+        fn signature(&self) -> Option<&str> {
+            Some("sig")
         }
     }
-    let reason = finish.ok_or_else(|| upstream_failed("The coordinator stream is missing its finish reason."))?;
-    Ok(End { reason, usage, seat })
-}
 
-fn stream_error(value: &Value, redactor: &Redactor<'_>) -> Error {
-    let code = value["code"]
-        .as_str()
-        .or_else(|| value["type"].as_str())
-        .unwrap_or("upstream_error");
-    let status = match code {
-        "room_access_revoked" | "model_blocked" | "permission_error" => 403,
-        "room_chain_not_ready" | "no_capacity" | "no_chain_ready" | "network_full" => 503,
-        "context_length_exceeded" | "invalid_request" => 400,
-        "too_many_chats" | "rate_limited" | "rate_limit_error" => 429,
-        "unauthorized" | "authentication_error" => 401,
-        "not_found" | "model_not_found" => 404,
-        "timeout" => 504,
-        _ => 502,
-    };
-    let message = value["message"]
-        .as_str()
-        .unwrap_or("The coordinator could not complete the chat.");
-    Error::new(status, redactor.text(code), redactor.text(message))
+    fn mistral_model() -> Model {
+        Model {
+            target: Target(Selection {
+                room_id: "room-1".into(),
+                model_id: "mistral-5-nano".into(),
+                quantization: "Q4".into(),
+                weights_sha256: [2; 32],
+            }),
+            architecture: Some("mistral3".into()),
+            scope: Default::default(),
+        }
+    }
+
+    fn run_mode(mode: ReasoningMode, pieces: &[&str], reason: &str) -> (Completion, Sink) {
+        let mut sink = Sink { thinking: String::new(), text: String::new() };
+        let (progress, _) = mpsc::channel();
+        let completion = collect_completion(
+            &mistral_model(),
+            mode,
+            &Tools::default(),
+            &mut Redactor::new("secret-a", "secret-b"),
+            &mut sink,
+            &progress,
+            |emit| {
+                for piece in pieces {
+                    emit(Chunk::Text(piece))?;
+                }
+                Ok(End { reason: reason.into(), usage: Usage::default() })
+            },
+        )
+        .unwrap();
+        (completion, sink)
+    }
+
+    #[test]
+    fn handles_mistral_bracket_reasoning_across_modes_and_truncation() {
+        let pieces = ["[TH", "INK]notes[/TH", "INK] answer"];
+        let (separate, sink) = run_mode(ReasoningMode::Separate, &pieces, "stop");
+        assert_eq!(sink.thinking, "notes");
+        assert_eq!(sink.text, " answer");
+        assert_eq!(separate.transcript.signature.as_deref(), Some("sig"));
+        assert_eq!(separate.transcript.raw_assistant.as_deref(), Some("[THINK]notes[/THINK] answer"));
+
+        let (hidden, sink) = run_mode(ReasoningMode::Hide, &pieces, "stop");
+        assert_eq!(sink.thinking, "");
+        assert_eq!(sink.text, " answer");
+        assert_eq!(hidden.transcript.signature, None);
+
+        let (_inline, sink) = run_mode(ReasoningMode::Inline, &pieces, "stop");
+        assert_eq!(sink.thinking, "");
+        assert_eq!(sink.text, "<think>notes</think> answer");
+
+        let (truncated, _sink) = run_mode(ReasoningMode::Separate, &["[THINK]partial"], "length");
+        assert_eq!(truncated.transcript.raw_assistant.as_deref(), Some("[THINK]partial[/THINK]"));
+    }
 }

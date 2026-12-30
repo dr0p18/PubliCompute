@@ -1,3 +1,6 @@
+//! Custom model cache under `models_dir/custom/<16-hex-fp>/` (`stage_*.gguf`, `.json` sidecars, PLE/MTP files).
+//! Purges orphaned `.agent.part`/`.agent.part.resume` and `.deleting-*` leftovers on open.
+
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -149,7 +152,7 @@ pub(crate) async fn lookup_stage(
     dir: &Path,
     model_fp: &str,
     commit: &str,
-    header: &str,
+    header: Option<&str>,
     layer_start: u32,
     layer_end: i64,
     is_head: bool,
@@ -157,13 +160,16 @@ pub(crate) async fn lookup_stage(
     include_mtp: bool,
     progress: &mut DownloadProgress<'_>,
 ) -> gguf_partial::Result<Option<(PathBuf, StageSidecar)>> {
-    if !is_hex(model_fp, 64) || !is_hex(commit, 40) || !is_hex(header, 64) {
+    if !is_hex(model_fp, 64) || !is_hex(commit, 40) || header.is_some_and(|h| !is_hex(h, 64)) {
         return Err(gguf_partial::RecomposeError::InvalidStage(
             "invalid cached stage identity".into(),
         ));
     }
     for (path, mut sidecar) in read_stage_sidecars(dir)? {
-        if !sidecar.matches_source(model_fp, commit, header)
+        let header_ok = header.is_none_or(|h| sidecar.header_sha256 == h);
+        if sidecar.model_fp != model_fp
+            || sidecar.commit_sha != commit
+            || !header_ok
             || sidecar.layer_start != layer_start
             || sidecar.is_head != is_head
             || sidecar.is_tail != is_tail
@@ -285,6 +291,10 @@ pub(crate) struct CustomCacheView {
     entry: CustomCacheEntry,
     active: bool,
     recorded: bool,
+    /// True only when background completion finished the full model (`seedable`);
+    /// `cached_stages` counts individual slices currently on disk.
+    pub complete: bool,
+    pub cached_stages: usize,
 }
 
 impl From<&CacheItem> for CustomCacheView {
@@ -293,6 +303,8 @@ impl From<&CacheItem> for CustomCacheView {
             entry: item.entry.clone(),
             active: item.active != 0,
             recorded: item.recorded,
+            complete: item.seedable,
+            cached_stages: item.cached_stages.len(),
         }
     }
 }
@@ -302,6 +314,7 @@ struct CacheItem {
     entry: CustomCacheEntry,
     completed_files: Vec<String>,
     cached_stages: Vec<CachedCustomStage>,
+    seedable: bool,
     active: usize,
     // A recorded entry can be hidden from prompts while its room is current or a stage is active.
     recorded: bool,
@@ -409,6 +422,7 @@ fn cached_stages_from_sidecars(
                 commit_sha: stage.commit_sha.clone(),
                 header_sha256: stage.header_sha256.clone(),
                 include_mtp: stage.include_mtp,
+                seedable: false,
             }
         })
         .collect()
@@ -425,7 +439,10 @@ fn directory_inventory(
         let name = entry.file_name();
         if let Some(name) = name.to_str() {
             let meta = fs::symlink_metadata(entry.path())?;
-            if !meta.is_file() || name.ends_with(".agent.part") {
+            if !meta.is_file()
+                || name.ends_with(".agent.part")
+                || name.ends_with(".agent.part.resume")
+            {
                 continue;
             }
             bytes = bytes.saturating_add(meta.len());
@@ -464,6 +481,7 @@ fn sync_directory(path: &Path) {
     let _ = path;
 }
 
+// Atomic write: 0600 temp file, fsync, rename, parent dir sync.
 fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
@@ -494,6 +512,8 @@ fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
 }
 
 fn remove_incomplete_files(dir: &Path) -> io::Result<()> {
+    let mut parts = BTreeMap::new();
+    let mut resumes = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -505,8 +525,30 @@ fn remove_incomplete_files(dir: &Path) -> io::Result<()> {
             } else {
                 remove_incomplete_files(&entry.path())?;
             }
-        } else if name.ends_with(".agent.part") && (kind.is_file() || kind.is_symlink()) {
-            fs::remove_file(entry.path())?;
+        } else if kind.is_file() || kind.is_symlink() {
+            if let Some(base) = name.strip_suffix(".agent.part.resume") {
+                resumes.insert(base.to_owned(), (entry.path(), kind.is_file()));
+            } else if let Some(base) = name.strip_suffix(".agent.part") {
+                parts.insert(base.to_owned(), (entry.path(), kind.is_file()));
+            }
+        }
+    }
+    for (base, (part_path, part_is_file)) in &parts {
+        let paired = *part_is_file
+            && resumes
+                .get(base)
+                .is_some_and(|(_, resume_is_file)| *resume_is_file);
+        if !paired {
+            fs::remove_file(part_path)?;
+        }
+    }
+    for (base, (resume_path, resume_is_file)) in &resumes {
+        let paired = *resume_is_file
+            && parts
+                .get(base)
+                .is_some_and(|(_, part_is_file)| *part_is_file);
+        if !paired {
+            fs::remove_file(resume_path)?;
         }
     }
     Ok(())
@@ -577,6 +619,7 @@ fn reconcile(custom_dir: &Path, cleanup: CleanupFile) -> io::Result<State> {
                     entry,
                     completed_files: completed_files.clone(),
                     cached_stages,
+                    seedable: false,
                     active: 0,
                     recorded: was_recorded,
                     visible: false,
@@ -627,9 +670,15 @@ impl Inner {
     }
 
     fn refresh(&self, item: &mut CacheItem) -> io::Result<bool> {
-        let (bytes, completed, cached_stages) = self.inventory(&item.entry.model_fp)?;
+        let (bytes, completed, mut cached_stages) = self.inventory(&item.entry.model_fp)?;
         if bytes != item.entry.bytes || completed != item.completed_files {
             item.entry.status = CleanupStatus::Pending;
+            item.seedable = false;
+        }
+        if item.seedable {
+            for stage in &mut cached_stages {
+                stage.seedable = true;
+            }
         }
         let stages_changed = item.cached_stages != cached_stages;
         item.entry.bytes = bytes;
@@ -724,7 +773,7 @@ impl CustomCache {
                 return Err(CleanError::AmbiguousFingerprint);
             }
         }
-        let (bytes, completed_files, cached_stages) = self.0.inventory(&model_fp)?;
+        let (bytes, completed_files, mut cached_stages) = self.0.inventory(&model_fp)?;
         let previous = state.items.get(&model_fp).cloned();
         let item = state
             .items
@@ -734,10 +783,18 @@ impl CustomCache {
                 active: 0,
                 completed_files: Vec::new(),
                 cached_stages: Vec::new(),
+                seedable: false,
                 recorded: false,
                 visible: false,
                 timer: None,
             });
+        if item.seedable && item.entry.bytes == bytes && item.completed_files == completed_files {
+            for stage in &mut cached_stages {
+                stage.seedable = true;
+            }
+        } else {
+            item.seedable = false;
+        }
         let stages_changed = item.cached_stages != cached_stages;
         let changed = item.visible || stages_changed;
         entry.status = if item.entry.bytes == bytes && item.completed_files == completed_files {
@@ -917,8 +974,39 @@ impl CustomCache {
             .collect()
     }
 
+    /// Look up whether a cached model is complete (seedable) by exact 64-hex
+    /// fingerprint or unique 16-hex prefix.
+    pub(crate) fn is_complete(&self, model_fp: &str) -> Option<bool> {
+        let state = self.0.state.lock().unwrap();
+        let key = Self::resolve(&state, model_fp).ok()?;
+        state.items.get(&key).map(|item| item.seedable)
+    }
+
     pub fn inventory_rx(&self) -> tokio::sync::watch::Receiver<u64> {
         self.0.inventory_generation.subscribe()
+    }
+
+    pub(crate) fn set_seedable(&self, model_fp: &str, seedable: bool) {
+        let mut state = self.0.state.lock().unwrap();
+        let key = model_fp.to_ascii_lowercase();
+        let changed = if let Some(item) = state.items.get_mut(&key) {
+            if item.seedable != seedable {
+                item.seedable = seedable;
+                for stage in &mut item.cached_stages {
+                    stage.seedable = seedable;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        drop(state);
+        if changed {
+            self.0.notify_inventory();
+            (self.0.on_change)();
+        }
     }
 
     pub fn cached_stages_for_inventory(&self) -> Vec<CachedCustomStage> {
@@ -1059,6 +1147,7 @@ impl CustomCache {
         Ok(result)
     }
 
+    // Two-phase delete: rename to `.deleting-*` under lock (rollback on failure), then `remove_dir_all` unlocked.
     fn rename_for_delete(
         &self,
         model_fp: Option<&str>,
@@ -1161,10 +1250,12 @@ impl DiskReservations {
         reserved.standard + reserved.custom
     }
 
+    #[cfg(test)]
     pub(crate) fn reserved_for_standard(&self) -> u64 {
         self.reserved.lock().unwrap().custom
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve_standard(
         &self,
         bytes: u64,
@@ -1642,6 +1733,7 @@ mod tests {
                     commit_sha: "a".repeat(40),
                     header_sha256: "b".repeat(64),
                     include_mtp: false,
+                    seedable: false,
                 },
                 CachedCustomStage {
                     weights_sha256: expected_sha.clone(),
@@ -1653,6 +1745,7 @@ mod tests {
                     commit_sha: "a".repeat(40),
                     header_sha256: "b".repeat(64),
                     include_mtp: false,
+                    seedable: false,
                 },
             ]
         );
@@ -1748,6 +1841,7 @@ mod tests {
             commit_sha: "a".repeat(40),
             header_sha256: "b".repeat(64),
             include_mtp,
+            seedable: false,
         };
         assert_eq!(
             cache.cached_stages_for_inventory(),
@@ -1759,5 +1853,57 @@ mod tests {
         fs::remove_file(&fused_path).unwrap();
         let reopened = disk.open().await;
         assert_eq!(reopened.cached_stages_for_inventory(), vec![expected(false)]);
+    }
+
+    #[tokio::test]
+    async fn cache_view_and_is_complete_reflect_seedable_state() {
+        let disk = TestCache::new();
+        disk.stage(18);
+        let cache = disk.open().await;
+
+        assert_eq!(cache.is_complete(&disk.fp), Some(false));
+        assert_eq!(cache.is_complete(&disk.fp[..16]), Some(false));
+        assert_eq!(cache.is_complete(&"e".repeat(64)), None);
+        assert_eq!(cache.is_complete("bad"), None);
+
+        let list = cache.clean("list", None).await.unwrap();
+        let json = serde_json::to_value(&list.entries).unwrap();
+        assert_eq!(json[0]["complete"], false);
+        assert_eq!(json[0]["cached_stages"], 1);
+
+        cache.set_seedable(&disk.fp, true);
+        assert_eq!(cache.is_complete(&disk.fp), Some(true));
+        assert_eq!(cache.is_complete(&disk.fp[..16].to_ascii_uppercase()), Some(true));
+
+        let list = cache.clean("list", None).await.unwrap();
+        let json = serde_json::to_value(&list.entries).unwrap();
+        assert_eq!(json[0]["complete"], true);
+        assert_eq!(json[0]["cached_stages"], 1);
+    }
+
+    #[tokio::test]
+    async fn startup_preserves_paired_partial_resume_and_purges_orphans() {
+        let disk = TestCache::new();
+        let (stage_path, _) = disk.stage(18);
+        let paired_part = disk.dir.join("paired.gguf.agent.part");
+        let paired_resume = disk.dir.join("paired.gguf.agent.part.resume");
+        let orphan_part = disk.dir.join("orphan.gguf.agent.part");
+        let orphan_resume = disk.dir.join("orphan_resume.gguf.agent.part.resume");
+        fs::write(&paired_part, "partial weights").unwrap();
+        fs::write(&paired_resume, "{}").unwrap();
+        fs::write(&orphan_part, "orphan partial").unwrap();
+        fs::write(&orphan_resume, "{}").unwrap();
+
+        let cache = disk.open().await;
+        assert!(paired_part.is_file());
+        assert!(paired_resume.is_file());
+        assert!(!orphan_part.exists());
+        assert!(!orphan_resume.exists());
+
+        // Neither .agent.part nor .agent.part.resume should be counted in cache inventory.
+        let stage_sidecar_bytes = fs::metadata(stage_path.with_extension("json")).unwrap().len();
+        let expected_bytes = fs::metadata(&stage_path).unwrap().len() + stage_sidecar_bytes;
+        let list = cache.clean("list", None).await.unwrap();
+        assert_eq!(list.entries[0].entry.bytes, expected_bytes);
     }
 }

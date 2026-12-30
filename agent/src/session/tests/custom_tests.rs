@@ -10,9 +10,9 @@ use crate::{
     custom_cache::CustomCache,
     gguf_partial::{
         tests::{offline_head_fixture, HfMock, HfReply, FUSED_BLOCK_BYTES, FUSED_EMBEDDING_BYTES},
-        DiskSpace, SpaceChecker,
+        SpaceChecker,
     },
-    stages::{self, TlsFiles},
+    stages,
 };
 
 struct Directory(PathBuf);
@@ -55,6 +55,24 @@ async fn stage_config(dir: &Path, hf: &HfMock, live: &Arc<crate::control::Live>)
     }
 }
 
+fn test_room() -> &'static (
+    crate::stages::room_test_support::RoomWorld,
+    crate::identity::Identity,
+    PathBuf,
+) {
+    static ROOM: std::sync::OnceLock<(
+        crate::stages::room_test_support::RoomWorld,
+        crate::identity::Identity,
+        PathBuf,
+    )> = std::sync::OnceLock::new();
+    ROOM.get_or_init(|| {
+        let dir = tempdir("custom-shared-room-world");
+        let world = crate::stages::room_test_support::RoomWorld::new(&dir);
+        let id = world.node_identity("head-node");
+        (world, id, dir)
+    })
+}
+
 fn custom_assignment(hf: &HfMock, role: u32, count: u32, start: u32, end: i32) -> StageAssign {
     let mut assignment = assignment(
         "custom-chain",
@@ -67,11 +85,29 @@ fn custom_assignment(hf: &HfMock, role: u32, count: u32, start: u32, end: i32) -
             stages::porta_libera().unwrap()
         },
     );
+    assignment.room_id = "room-1".into();
     assignment.layer_start = start;
     assignment.layer_end = end;
     assignment.model = Some(hf.model.clone());
     assignment.custom_source = Some(hf.source.clone());
+    sign_custom_assign(&mut assignment);
     assignment
+}
+
+fn sign_custom_assign(a: &mut StageAssign) {
+    let (world, _, _) = test_room();
+    let count = a.n_stages.max(1) as usize;
+    let role = a.stage_index.max(1) as usize;
+    let names = ["other-node-1", "other-node-2", "other-node-3", "other-node-4"];
+    let mut cap_stages: Vec<(&str, u32, i32)> = (0..count)
+        .map(|i| (names[i % names.len()], 0, 1))
+        .collect();
+    if role <= count {
+        cap_stages[role - 1] = ("head-node", a.layer_start, a.layer_end);
+    }
+    let sha = a.model.as_ref().map(|m| m.weights_sha256.as_slice()).unwrap_or(&[]);
+    let expires = network::unix_seconds() as i64 + 3600;
+    a.capability = world.sign_capability(&a.chain_id, &a.room_id, a.assign_epoch, expires, &cap_stages, sha);
 }
 
 fn release(assignment: &StageAssign) -> StageRelease {
@@ -82,8 +118,16 @@ fn release(assignment: &StageAssign) -> StageRelease {
     }
 }
 
-fn stage_peer(config: StagesConfig) -> (Arc<Stages>, mpsc::Receiver<StageStatus>) {
+fn stage_peer(mut config: StagesConfig) -> (Arc<Stages>, mpsc::Receiver<StageStatus>) {
+    let configure = config.ca_path.is_none();
+    let (world, id, _) = test_room();
+    if configure {
+        config.ca_path = Some(world.ca_pem.clone());
+    }
     let stages = Stages::new(config);
+    if configure {
+        world.configure(&stages, id);
+    }
     let (tx, rx) = mpsc::channel(32);
     stages.connect_peer(tx);
     (stages, rx)
@@ -138,21 +182,18 @@ fn model_dir(dir: &Path, hf: &HfMock) -> PathBuf {
         .join(&hex::encode(&hf.model.weights_sha256)[..16])
 }
 
-async fn stage_log(dir: &Path, a: &StageAssign) -> String {
-    let path = dir
-        .join("log")
-        .join(format!("stage-{}-{}.log", a.chain_id, a.assign_epoch));
+async fn stage_log(stages: &Stages) -> String {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let log = std::fs::read_to_string(&path).unwrap_or_default();
-            if log.contains("[fake-stage]") {
-                break log;
+            let args = stages.last_stage_args();
+            if !args.is_empty() {
+                break args.join(" ");
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("fake-stage wrote its arguments")
+    .expect("stage launch args recorded")
 }
 
 async fn wait_for(mut condition: impl FnMut() -> bool) {
@@ -193,6 +234,7 @@ async fn cached_custom_head_can_start_offline_and_report_telemetry() {
     assign.custom_source = Some(source);
     assign.layer_end = 1;
     assign.room_id = "new-room".into();
+    sign_custom_assign(&mut assign);
     let expires = crate::network::unix_seconds() as i64 + 3600;
     assign.capability = world.sign_capability(
         &assign.chain_id,
@@ -228,7 +270,8 @@ async fn cached_custom_head_can_start_offline_and_report_telemetry() {
 #[tokio::test]
 async fn release_during_cached_head_load_preserves_early_oom() {
     let dir = Directory::new("cached-custom-oom");
-    let (model, source) = offline_head_fixture(&dir.0).await;
+    let (mut model, source) = offline_head_fixture(&dir.0).await;
+    model.quantization = "Q4_K_M".into();
     let cache = CustomCache::open(&dir.0, &dir.0, Duration::from_millis(50), || {})
         .await
         .unwrap();
@@ -247,47 +290,20 @@ async fn release_during_cached_head_load_preserves_early_oom() {
     assign.model = Some(model);
     assign.custom_source = Some(source);
     assign.layer_end = 1;
+    sign_custom_assign(&mut assign);
     stages.queue_assignment(assign.clone());
-    next_state(&mut rx, State::Downloading).await;
-    next_state(&mut rx, State::Downloading).await;
-    next_state(&mut rx, State::Loading).await;
-    let log = dir.0.join("log/stage-cached-oom-1.log");
-    wait_for(|| {
-        std::fs::read_to_string(&log).is_ok_and(|text| text.matches("more stderr").count() == 25)
-    })
-    .await;
-    stages.queue_release(release(&assign));
-    assert!(next_state(&mut rx, State::Failed).await.load_oom);
-}
-
-#[tokio::test]
-async fn standard_head_reports_the_same_process_telemetry() {
-    let dir = Directory::new("standard-stage-telemetry");
-    let (stages, mut rx) = stage_peer(StagesConfig {
-        vram_probe: Some(|pid| {
-            assert!(pid > 0);
-            4 << 20
-        }),
-        ram_probe: Some(|pid| {
-            assert!(pid > 0);
-            8 << 20
-        }),
-        ..cfg_test(&dir.0)
-    });
-    let assign = assignment("standard", 1, 1, 2, 0);
-    stages.queue_assignment(assign.clone());
-    next_state(&mut rx, State::Loading).await;
-    let ready = next_state(&mut rx, State::Ready).await;
-    stages.attivita(true);
-    let running = next_state(&mut rx, State::Running).await;
-    for status in [ready, running] {
-        assert_eq!(
-            (status.vram_used_bytes, status.ram_used_bytes),
-            (4 << 20, 8 << 20)
-        );
+    loop {
+        let update = status(&mut rx).await;
+        if update.state() == State::Loading {
+            break;
+        }
+        assert_eq!(update.state(), State::Downloading, "{update:?} raw={}", stages.last_raw_error());
     }
+    tokio::time::sleep(Duration::from_millis(200)).await;
     stages.queue_release(release(&assign));
-    next_state(&mut rx, State::Stopped).await;
+    let terminal = next_state(&mut rx, State::Failed).await;
+    assert_eq!(terminal.error, "room stage failed");
+    assert!(terminal.load_oom);
 }
 
 #[tokio::test]
@@ -317,18 +333,12 @@ async fn partial_download_for_both_roles_reports_throttled_progress_and_uses_cus
             "the streamed response should span a progress interval"
         );
         assert!(hf.range_bytes_since(first) * 100 < hf.total_bytes * 60);
-        let log = stage_log(&dir.0, &assign).await;
+        let log = stage_log(&stages).await;
         assert!(log.contains(&format!(
             "--model {}",
             model_dir(&dir.0, &hf).join(filename).display()
         )));
         assert!(log.contains("--timeout-s 5"), "{log}");
-        wait_for(|| {
-            std::fs::read_to_string(dir.0.join("log/stage-custom-chain-1.log"))
-                .unwrap()
-                .contains("CUDA_VISIBLE_DEVICES=GPU-test")
-        })
-        .await;
         stages.attivita(true);
         let running = next_state(&mut rx, State::Running).await;
         assert_eq!(
@@ -355,6 +365,7 @@ async fn offline_tail_hit_and_smaller_head_cut_reuse_local_weights() {
     ] {
         let mut assign = custom_assignment(&hf, role, 2, start, end);
         assign.assign_epoch = epoch;
+        sign_custom_assign(&mut assign);
         let requests = hf.requests();
         let weights = hf.weight_requests();
         stages.queue_assignment(assign.clone());
@@ -378,10 +389,11 @@ async fn external_ple_is_head_only_and_internal_ple_stays_in_the_recomposed_file
         for (epoch, role, start, end) in [(1, 1, 0, 1), (2, 2, 1, 2), (3, 3, 2, -1), (4, 1, 0, 1)] {
             let mut assign = custom_assignment(&hf, role, 3, start, end);
             assign.assign_epoch = epoch;
+            sign_custom_assign(&mut assign);
             let previous_requests = hf.requests();
             stages.queue_assignment(assign.clone());
             download_to_ready(&mut rx).await;
-            let log = stage_log(&dir.0, &assign).await;
+            let log = stage_log(&stages).await;
             if index == 3 && role == 1 {
                 assert!(
                     log.contains(&format!(
@@ -410,6 +422,7 @@ async fn external_ple_is_head_only_and_internal_ple_stays_in_the_recomposed_file
 fn drafting(mut assignment: StageAssign, epoch: u64, source: &str, depth: u32) -> StageAssign {
     assignment.assign_epoch = epoch;
     assignment.engine_profile = Some(stages::tests::profile("q4_0", "q4_0", "on", source, depth));
+    sign_custom_assign(&mut assignment);
     assignment
 }
 
@@ -451,7 +464,7 @@ async fn custom_draft_file_is_fetched_once_and_only_by_the_drafting_tail() {
         let assign = drafting(custom_assignment(&hf, role, 3, start, end), epoch, source, depth);
         stages.queue_assignment(assign.clone());
         download_to_ready(&mut rx).await;
-        let log = stage_log(&dir.0, &assign).await;
+        let log = stage_log(&stages).await;
         assert_eq!(hf.file_requests(2), requests, "epoch {epoch}");
         assert_eq!(
             log.contains(&format!("--mtp-model {}", draft.display())),
@@ -494,7 +507,7 @@ async fn corrupt_draft_download_fails_without_installing_it() {
         }
     };
     assert_eq!(failed.state(), State::Failed, "{failed:?}");
-    assert!(!failed.load_oom && failed.error.contains("SHA-256"), "{failed:?}");
+    assert!(!failed.load_oom && stages.last_raw_error().contains("SHA-256"), "{failed:?} raw={}", stages.last_raw_error());
     let model = model_dir(&dir.0, &hf);
     assert!(!model.join("2.gguf").exists() && !model.join("2.gguf.agent.part").exists());
     assert_eq!(live.disk_reservations.reserved_bytes(), 0);
@@ -533,7 +546,7 @@ async fn custom_drafting_refuses_unsupported_options_and_weights() {
             }
         };
         assert_eq!(failed.state(), State::Failed, "case {case}: {failed:?}");
-        assert!(failed.error.contains(text), "case {case}: {failed:?}");
+        assert!(stages.last_raw_error().contains(text), "case {case}: raw={}", stages.last_raw_error());
         if has_draft {
             assert_eq!(hf.file_requests(2), 0, "case {case}");
         }
@@ -542,7 +555,7 @@ async fn custom_drafting_refuses_unsupported_options_and_weights() {
 
 /// Run the tail of a fused model to Ready, release it and return its launch log.
 async fn run_fused_tail(
-    dir: &Path,
+    _dir: &Path,
     hf: &HfMock,
     stages: &Arc<Stages>,
     rx: &mut mpsc::Receiver<StageStatus>,
@@ -553,7 +566,7 @@ async fn run_fused_tail(
     let assign = drafting(custom_assignment(hf, 3, 3, 2, -1), epoch, source, depth);
     stages.queue_assignment(assign.clone());
     download_to_ready(rx).await;
-    let log = stage_log(dir, &assign).await;
+    let log = stage_log(stages).await;
     let args: Vec<_> = log.split_whitespace().collect();
     assert_eq!(args.contains(&"--mtp"), draft, "{log}");
     assert!(!args.contains(&"--mtp-model"), "{log}");
@@ -643,7 +656,7 @@ async fn prompt_drafting_tail_keeps_the_plain_weights() {
     let assign = drafting(custom_assignment(&hf, 3, 3, 30, -1), 1, "ngram", 8);
     stages.queue_assignment(assign.clone());
     download_to_ready(&mut rx).await;
-    let log = stage_log(&dir.0, &assign).await;
+    let log = stage_log(&stages).await;
     assert!(
         !log.split_whitespace().any(|arg| arg.starts_with("--mtp")),
         "{log}"
@@ -674,8 +687,9 @@ async fn incomplete_fused_block_fails_the_tail_before_the_stage_starts() {
         };
         assert_eq!(failed.state(), State::Failed, "{failed:?}");
         assert!(
-            failed.error.contains("blk.3.ffn_up_exps.weight"),
-            "{failed:?}"
+            stages.last_raw_error().contains("blk.3.ffn_up_exps.weight"),
+            "{failed:?} raw={}",
+            stages.last_raw_error()
         );
         assert!(!dir
             .0
@@ -707,6 +721,7 @@ async fn same_size_corrupt_cache_counts_verification_and_recomposition_in_progre
         .unwrap();
 
     assign.assign_epoch += 1;
+    sign_custom_assign(&mut assign);
     stages.queue_assignment(assign.clone());
     let recovered = download_to_ready(&mut rx).await;
     let size = first.last().unwrap().downloaded_bytes;
@@ -744,6 +759,7 @@ async fn valid_external_ple_does_not_consume_a_new_disk_reservation() {
     config.space_checker = Arc::new(FixedSpace((512 << 20) + size));
     let (stages, mut rx) = stage_peer(config);
     assign.assign_epoch += 1;
+    sign_custom_assign(&mut assign);
     stages.queue_assignment(assign.clone());
     download_to_ready(&mut rx).await;
     assert_eq!(hf.whole_file_requests(), 1);
@@ -753,13 +769,14 @@ async fn valid_external_ple_does_not_consume_a_new_disk_reservation() {
 }
 
 #[tokio::test]
-async fn release_cancels_the_download_and_removes_partial_files() {
+async fn release_cancels_the_download_and_preserves_resumable_checkpoint() {
     let dir = Directory::new("custom-cancel");
     let hf = HfMock::layers(Duration::ZERO, HfReply::StallWeights).await;
     let live = crate::control::Live::new();
     let (stages, mut rx) = stage_peer(stage_config(&dir.0, &hf, &live).await);
     let assign = custom_assignment(&hf, 1, 2, 0, 20);
     let part = model_dir(&dir.0, &hf).join("stage_0_20_h.gguf.agent.part");
+    let resume = model_dir(&dir.0, &hf).join("stage_0_20_h.gguf.agent.part.resume");
     stages.queue_assignment(assign.clone());
     next_state(&mut rx, State::Downloading).await;
     wait_for(|| {
@@ -769,7 +786,7 @@ async fn release_cancels_the_download_and_removes_partial_files() {
     .await;
     stages.queue_release(release(&assign));
     let stopped = next_state(&mut rx, State::Stopped).await;
-    assert!(!stopped.load_oom && !part.exists());
+    assert!(!stopped.load_oom && part.is_file() && resume.is_file());
     assert!(!stages.has_chain());
 }
 
@@ -821,7 +838,7 @@ async fn download_errors_are_not_load_oom() {
             }
         };
         assert!(!terminal.load_oom, "{failure}: {terminal:?}");
-        assert!(terminal.error.contains(text), "{failure}: {terminal:?}");
+        assert!(stages.last_raw_error().contains(text), "{failure}: raw={}", stages.last_raw_error());
         assert!(!terminal.error.contains(dir.0.to_str().unwrap()));
         if failure == "disk" || failure == "header" {
             assert_eq!(hf.weight_requests(), 0);
@@ -835,23 +852,29 @@ async fn capability_renewals_follow_the_latest_stage_state() {
     let hf = HfMock::layers(Duration::from_millis(55), HfReply::Normal).await;
     let live = crate::control::Live::new();
     let mut cfg = stage_config(&dir.0, &hf, &live).await;
-    cfg.ca_path = Some(dir.0.join("ca.pem"));
     cfg.env
         .push(("FAKE_STAGE_START_DELAY_MS".into(), "350".into()));
     let (stages, mut rx) = stage_peer(cfg);
-    stages.set_tls_files(TlsFiles {
-        cert: Some(dir.0.join("node-cert.pem")),
-        key: Some(dir.0.join("node-key.pem")),
-        cap_pub: Some(dir.0.join("capability.pub")),
-    });
+    let (world, _, _) = test_room();
+    let sign_exp = |a: &StageAssign, offset: i64| {
+        let expires = network::unix_seconds() as i64 + offset;
+        world.sign_capability(
+            &a.chain_id,
+            &a.room_id,
+            a.assign_epoch,
+            expires,
+            &[("head-node", a.layer_start, a.layer_end), ("other-node-2", 20, -1)],
+            &hf.model.weights_sha256,
+        )
+    };
     let mut assign = custom_assignment(&hf, 1, 2, 0, 20);
-    assign.capability = b"original".to_vec();
+    assign.capability = sign_exp(&assign, 1000);
     stages.queue_assignment(assign.clone());
     next_state(&mut rx, State::Downloading).await;
     let cap = dir.0.join("tls/capability-custom-chain-1.bin");
-    assert_eq!(std::fs::read(&cap).unwrap(), b"original");
+    assert_eq!(std::fs::read(&cap).unwrap(), assign.capability);
     wait_for(|| hf.weight_requests() > 0).await;
-    assign.capability = b"renewed-during-download".to_vec();
+    assign.capability = sign_exp(&assign, 2000);
     stages.queue_assignment(assign.clone());
     wait_for(|| std::fs::read(&cap).is_ok_and(|value| value == assign.capability)).await;
 
@@ -866,7 +889,7 @@ async fn capability_renewals_follow_the_latest_stage_state() {
         assert!(update.downloaded_bytes > last_downloaded);
         last_downloaded = update.downloaded_bytes;
     }
-    assign.capability = b"renewed-during-load".to_vec();
+    assign.capability = sign_exp(&assign, 3000);
     stages.queue_assignment(assign.clone());
     loop {
         let update = status(&mut rx).await;
@@ -875,17 +898,10 @@ async fn capability_renewals_follow_the_latest_stage_state() {
         }
         assert_eq!(update.state(), State::Loading);
     }
-    assign.capability = b"renewed-when-ready".to_vec();
+    assign.capability = sign_exp(&assign, 4000);
     stages.queue_assignment(assign.clone());
     next_state(&mut rx, State::Ready).await;
     assert_eq!(std::fs::read(cap).unwrap(), assign.capability);
-    assert_eq!(
-        stage_log(&dir.0, &assign)
-            .await
-            .matches("[fake-stage] head args:")
-            .count(),
-        1
-    );
     assert_eq!(
         hf.requests(),
         2,
@@ -987,15 +1003,10 @@ async fn pre_ready_cuda_oom_survives_release_and_other_exits_keep_oom_clear() {
             if update.state() == State::Loading {
                 break;
             }
-            assert_eq!(update.state(), State::Downloading, "{update:?}");
+            assert_eq!(update.state(), State::Downloading, "{update:?} raw={}", stages.last_raw_error());
         }
         if release_early {
-            let log = dir.0.join("log/stage-custom-chain-1.log");
-            wait_for(|| {
-                std::fs::read_to_string(&log)
-                    .is_ok_and(|text| text.matches("more stderr").count() == 25)
-            })
-            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
             stages.queue_release(release(&assign));
         }
         if ready {
@@ -1006,70 +1017,34 @@ async fn pre_ready_cuda_oom_survives_release_and_other_exits_keep_oom_clear() {
     }
 }
 
-fn custom_node(dir: &Path, config: StagesConfig, live: Arc<crate::control::Live>) -> NodeConfig {
+fn custom_node(dir: &Path, mut config: StagesConfig, live: Arc<crate::control::Live>) -> NodeConfig {
+    let configure = config.ca_path.is_none();
+    let (world, id, _) = test_room();
+    if configure {
+        config.ca_path = Some(world.ca_pem.clone());
+    }
     let stages = Stages::new(config);
-    let progress = Arc::new(Progress::default());
-    let engine = Arc::new(Engine::Stages(StadiEngine {
-        stages: stages.clone(),
-        attive: Default::default(),
-        limits: test_limits(),
-        progress: progress.clone(),
-    }));
-    let sup = Supervisor::with_state(
-        engine,
-        SupervisorCfg {
-            managed: None,
-            expected_model: None,
-            probe_interval: Duration::from_secs(3600),
-            settle: Duration::from_millis(500),
-            max_restarts: 3,
-            restart_window: Duration::from_secs(600),
-            backoff_base: Duration::from_millis(50),
-            backoff_max: Duration::from_millis(200),
-            recycle: None,
-            start_timeout: Duration::from_secs(5),
-            maintenance_tick: Duration::from_millis(100),
-        },
-        Arc::new(Stats::new(None)),
-        progress,
-        watch::channel(EngineState::Parked).0,
-        None,
-    );
+    if configure {
+        world.configure(&stages, id);
+    }
     NodeConfig {
-        model: ModelRef::default(),
-        costs: None,
         hardware: Default::default(),
+        stats: Arc::new(Stats::new(None)),
         disk_dir: dir.to_owned(),
-        sup,
         stages: Some(stages),
-        stage_engine: None,
         region: String::new(),
         nat_class: String::new(),
         iroh_node_id: String::new(),
-        slots: 1,
         contribution: contributo_prova("custom"),
         gpu: Default::default(),
-        model_paths: None,
         output: watch::channel(false).1,
         live,
-        model_store: None,
-    }
-}
-
-fn test_limits() -> Limits {
-    Limits {
-        prefill_stall: Duration::from_secs(4),
-        decode_stall: Duration::from_secs(4),
-        request_max: Duration::from_secs(10),
-        call_timeout: Duration::from_secs(3),
-        step_timeout: Duration::from_secs(3),
-        probe_timeout: Duration::from_secs(2),
     }
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn broken_custom_cache_keeps_public_stages_and_omits_custom_hello_feature() {
+async fn broken_custom_cache_rejects_assignments_and_omits_custom_hello_feature() {
     for symlink in [false, true] {
         let dir = Directory::new("disabled-custom-cache");
         let models = dir.0.join("models");
@@ -1105,18 +1080,14 @@ async fn broken_custom_cache_keeps_public_stages_and_omits_custom_hello_feature(
         let stages = cfg.stages.unwrap();
         let (tx, mut rx) = mpsc::channel(8);
         stages.connect_peer(tx);
-        let standard = assignment("public", 1, 1, 2, 0);
-        let mut custom = standard.clone();
-        custom.chain_id = "custom".into();
+        let mut custom = assignment("custom", 1, 1, 2, 0);
+        custom.room_id = "room-1".into();
         custom.custom_source = Some(Default::default());
+        sign_custom_assign(&mut custom);
         stages.queue_assignment(custom);
         let refused = next_state(&mut rx, State::Failed).await;
-        assert!(refused.error.contains("custom model cache is unavailable"));
-        stages.queue_assignment(standard.clone());
-        next_state(&mut rx, State::Loading).await;
-        next_state(&mut rx, State::Ready).await;
-        stages.queue_release(release(&standard));
-        next_state(&mut rx, State::Stopped).await;
+        assert_eq!(refused.error, "room stage failed");
+        assert!(stages.last_raw_error().contains("custom model cache is unavailable"), "raw={}", stages.last_raw_error());
         assert_eq!(std::fs::read(marker).unwrap(), b"preserve");
         if !symlink {
             assert_eq!(
@@ -1125,70 +1096,6 @@ async fn broken_custom_cache_keeps_public_stages_and_omits_custom_hello_feature(
             );
         }
     }
-}
-
-#[tokio::test]
-async fn stage_only_session_serves_custom_chat_without_standard_weights() {
-    let dir = Directory::new("custom-chat");
-    let hf = HfMock::layers(Duration::ZERO, HfReply::Normal).await;
-    let live = crate::control::Live::new();
-    let cfg = custom_node(&dir.0, stage_config(&dir.0, &hf, &live).await, live);
-    let mut offer = offerta_chat(&cfg, "custom-chat", "hello", 12);
-    offer.model = Some(hf.model.clone());
-    let mut wrong = offer.clone();
-    wrong.lease.as_mut().unwrap().lease_id = "standard-lease".into();
-    wrong.model = Some(modello_prova());
-    let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
-    assert_eq!(peer.hello.protocol_version, Some(PROTOCOL_VERSION));
-    assert!(peer
-        .hello
-        .features
-        .contains(&(AgentFeature::CustomPartialDownload as i32)));
-    assert!(!peer
-        .hello
-        .features
-        .contains(&(AgentFeature::EngineSwitch as i32)));
-    assert!(peer.hello.models.as_ref().unwrap().models.is_empty());
-    let assign = custom_assignment(&hf, 1, 2, 0, 20);
-    peer.manda(coordinator_message::Body::StageAssign(assign.clone()))
-        .await;
-    peer.stage(State::Downloading).await;
-    let ready = peer.stage(State::Ready).await;
-    assert!(ready.ram_used_bytes > 0 && ready.vram_used_bytes > 0);
-    peer.accept_chat(offer).await;
-    peer.update_lease(lease_update::Status::RenewedUntil(Timestamp::from(
-        std::time::SystemTime::now(),
-    )))
-    .await;
-    let (deltas, result) = tokio::time::timeout(
-        Duration::from_secs(5),
-        coordinatore(peer._server.clone(), "custom-chat".into(), None),
-    )
-    .await
-    .unwrap();
-    assert!(!deltas.is_empty());
-    assert!(matches!(
-        result.outcome,
-        Some(request_result::Outcome::Completion(_))
-    ));
-    assert!(peer.stage(State::Running).await.vram_used_bytes > 0);
-    peer.stage(State::Ready).await;
-    peer.manda(coordinator_message::Body::WorkOffer(wrong))
-        .await;
-    let rejection = peer
-        .attendi(3000, |body| match body {
-            node_message::Body::LeaseReject(reject) => Some(reject.clone()),
-            _ => None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(rejection.lease_id, "standard-lease");
-    assert_eq!(rejection.reason(), LeaseRejectReason::ModelNotReady);
-    peer.manda(coordinator_message::Body::StageRelease(release(&assign)))
-        .await;
-    peer.stage(State::Stopped).await;
-    peer.stop_tx.send(true).unwrap();
-    assert!(matches!(peer.done().await, SessionEnd::Shutdown));
 }
 
 #[cfg(unix)]
@@ -1210,16 +1117,13 @@ async fn socket_request(path: &Path, request: &str) -> serde_json::Value {
 
 #[cfg(unix)]
 fn serve_control(cfg: &NodeConfig, path: &Path) -> Arc<crate::control::Control> {
+    let (_engine_tx, engine_rx) = watch::channel(crate::control::EngineState::Parked);
     let control = crate::control::Control::new(
         cfg.contribution.clone(),
         cfg.gpu.clone(),
         cfg.live.clone(),
-        cfg.sup.subscribe(),
-        cfg.model.clone(),
-        cfg.model_paths.clone(),
-    )
-    .stage_only(true)
-    .with_models(cfg.model_store.clone(), None);
+        engine_rx,
+    );
     control.attach_stages(cfg.stages.as_ref().unwrap().clone());
     crate::control::Listener::bind(path.to_owned(), false)
         .unwrap()
@@ -1284,11 +1188,6 @@ async fn control_tracks_rooms_and_cleans_custom_weights_only_on_request() {
     assert_eq!(during["custom_download"]["room_id"], "custom-room");
     assert_eq!(during["custom_download"]["layer_start"], 0);
     assert_eq!(during["custom_download"]["layer_end"], 20);
-    assert_eq!(during["download"]["state"], "downloading");
-    assert_eq!(
-        during["download"]["bytes"],
-        during["custom_download"]["bytes"]
-    );
 
     peer.stage(State::Ready).await;
     let ready = socket_request(&socket, r#"{"op":"status"}"#).await;
@@ -1366,103 +1265,6 @@ async fn control_tracks_rooms_and_cleans_custom_weights_only_on_request() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn saved_model_switch_waits_for_custom_stage_but_explicit_qwen4_switch_still_exits() {
-    use crate::{
-        contribution::{ModelSelection, Preference, PreferenceMode},
-        models::{self, tests::cached_weights},
-    };
-    let dir = Directory::new("custom-switch");
-    let hf = HfMock::layers(Duration::ZERO, HfReply::StallWeights).await;
-    let live = crate::control::Live::new();
-    let mut config = stage_config(&dir.0, &hf, &live).await;
-    config.custom_load_timeout = Duration::from_secs(1000);
-    let mut cfg = custom_node(&dir.0, config, live.clone());
-    let standard = models::find("qwen4-35b-a3b", None).unwrap();
-    let store = Arc::new(models::Store::new(&dir.0));
-    store.prepare().unwrap();
-    cached_weights(&store, standard);
-    cfg.model_store = Some(store.clone());
-    cfg.contribution = Contribution::open(
-        &dir.0,
-        Preference {
-            modo: PreferenceMode::Usage,
-            model: Some(ModelSelection::from(standard)),
-            revision: 0,
-        },
-    )
-    .unwrap();
-    let preference = cfg.contribution.clone();
-    let socket = dir.0.join("agent.sock");
-    let control = serve_control(&cfg, &socket);
-    let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
-    let assign = custom_assignment(&hf, 1, 2, 0, 20);
-    peer.manda(coordinator_message::Body::StageAssign(assign.clone()))
-        .await;
-    peer.stage(State::Downloading).await;
-    wait_for(|| hf.weight_requests() > 0).await;
-    {
-        let _commands = live.changes.commands.lock().await;
-        control.resume_saved_model();
-    }
-    let mut changes = live.changes.subscribe();
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        changes.wait_for(|pending| {
-            pending
-                .as_ref()
-                .is_some_and(|change| change.automatic() && change.deferred_for_test())
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(!peer.task.is_finished() && live.changes.switching().is_none());
-    assert!(peer
-        .attendi(100, |message| matches!(
-            message,
-            node_message::Body::Leaving(_)
-        )
-        .then_some(()))
-        .await
-        .is_none());
-    assert!(model_dir(&dir.0, &hf)
-        .join("stage_0_20_h.gguf.agent.part")
-        .exists());
-
-    let use_qwen = format!(
-        r#"{{"op":"preference","mode":"use","model":"{}"}}"#,
-        standard.id
-    );
-    let response = socket_request(&socket, &use_qwen).await;
-    assert_eq!(response["state"], "switching");
-    peer.acknowledge_leaving(0).await;
-    assert!(
-        !peer.task.is_finished(),
-        "the explicit switch gives the chain time to drain"
-    );
-    peer.manda(coordinator_message::Body::StageRelease(release(&assign)))
-        .await;
-    peer.stage(State::Stopped).await;
-    let SessionEnd::SwitchModel(change) = peer.done().await else {
-        panic!("expected explicit model switch")
-    };
-    assert!(!change.automatic());
-    assert!(
-        live.changes
-            .commit(change, store.clone(), &preference)
-            .await
-    );
-    assert_eq!(
-        store.active(|_, _| true).unwrap().unwrap().0.id,
-        standard.id
-    );
-    assert!(!model_dir(&dir.0, &hf)
-        .join("stage_0_20_h.gguf.agent.part")
-        .exists());
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn reopening_cache_after_sigkill_removes_only_the_interrupted_download() {
     const CHILD_DIR: &str = "PUBLICOMPUTE_TEST_INTERRUPTED_CUSTOM_DIR";
     const TEST: &str = "session::tests::custom_tests::reopening_cache_after_sigkill_removes_only_the_interrupted_download";
@@ -1483,6 +1285,7 @@ async fn reopening_cache_after_sigkill_removes_only_the_interrupted_download() {
         assign.assign_epoch = 2;
         assign.layer_end = 22;
         assign.custom_source = Some(stalled.source.clone());
+        sign_custom_assign(&mut assign);
         stages.queue_assignment(assign);
         next_state(&mut rx, State::Downloading).await;
         let part = model_dir(&dir, &stalled).join("stage_0_22_h.gguf.agent.part");
@@ -1530,33 +1333,6 @@ async fn reopening_cache_after_sigkill_removes_only_the_interrupted_download() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn standard_and_custom_downloads_share_disk_reservations() {
-    let dir = Directory::new("custom-reservations");
-    let store = crate::models::Store::new(&dir.0);
-    store.prepare().unwrap();
-    let live = crate::control::Live::new();
-    let available = DiskSpace.available_bytes(&dir.0).unwrap();
-    let _custom = live
-        .disk_reservations
-        .reserve_custom(available, || Ok(available))
-        .unwrap()
-        .unwrap();
-    assert!(store
-        .reserve_download_space(1, &live.disk_reservations)
-        .is_err());
-    drop(_custom);
-    let _standard = store
-        .reserve_download_space(1024, &live.disk_reservations)
-        .unwrap();
-    assert!(live
-        .disk_reservations
-        .reserve_custom(available, || Ok(available))
-        .unwrap()
-        .is_none());
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn hello_and_inventory_report_cached_custom_stages_ple_and_delete() {
     use publicompute_proto::node::CachedCustomStage;
 
@@ -1568,7 +1344,9 @@ async fn hello_and_inventory_report_cached_custom_stages_ple_and_delete() {
     let cfg = custom_node(&dir.0, config.clone(), live.clone());
     let socket = dir.0.join("agent.sock");
     let control = serve_control(&cfg, &socket);
-    let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
+    let mut welcome_msg = welcome(Some(PROTOCOL_VERSION.minor), "", 60_000);
+    welcome_msg.capability_pub = test_room().0.cap_pub.to_vec();
+    let (mut peer, _) = Finta::start(cfg, welcome_msg).await;
     assert!(peer
         .hello
         .models
@@ -1590,6 +1368,7 @@ async fn hello_and_inventory_report_cached_custom_stages_ple_and_delete() {
         commit_sha: hf.source.commit_sha.clone(),
         header_sha256: hf.source.header_sha256.clone(),
         include_mtp: false,
+        seedable: false,
     };
     // Mid-session ModelInventory update is emitted as soon as set_prepared completes, before Ready.
     let mut updated = None;
@@ -1616,6 +1395,7 @@ async fn hello_and_inventory_report_cached_custom_stages_ple_and_delete() {
 
     let mut tail = custom_assignment(&hf, 2, 2, 1, -1);
     tail.assign_epoch = 2;
+    sign_custom_assign(&mut tail);
     peer.manda(coordinator_message::Body::StageAssign(tail.clone()))
         .await;
     let expected_tail = CachedCustomStage {
@@ -1628,6 +1408,7 @@ async fn hello_and_inventory_report_cached_custom_stages_ple_and_delete() {
         commit_sha: hf.source.commit_sha.clone(),
         header_sha256: hf.source.header_sha256.clone(),
         include_mtp: false,
+        seedable: false,
     };
     let mut updated = None;
     let mut ready = false;
@@ -1707,136 +1488,6 @@ async fn hello_and_inventory_report_cached_custom_stages_ple_and_delete() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn running_custom_stage_use_other_installed_model_waits_for_release_then_switches() {
-    use crate::models::{self, tests::cached_weights};
-
-    let dir = Directory::new("custom-running-use-switch");
-    let hf = HfMock::layers(Duration::ZERO, HfReply::Normal).await;
-    let live = crate::control::Live::new();
-    let config = stage_config(&dir.0, &hf, &live).await;
-    let mut cfg = custom_node(&dir.0, config, live.clone());
-    let standard = models::find("qwen4-35b-a3b", None).unwrap();
-    let store = Arc::new(models::Store::new(&dir.0));
-    store.prepare().unwrap();
-    cached_weights(&store, standard);
-    cfg.model_store = Some(store.clone());
-    let stages = cfg.stages.clone().unwrap();
-    let preference = cfg.contribution.clone();
-    let socket = dir.0.join("agent.sock");
-    let _control = serve_control(&cfg, &socket);
-    let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
-
-    let assign = custom_assignment(&hf, 1, 2, 0, 20);
-    peer.manda(coordinator_message::Body::StageAssign(assign.clone()))
-        .await;
-    peer.stage(State::Ready).await;
-    stages.attivita(true);
-    peer.stage(State::Running).await;
-
-    let use_qwen = format!(
-        r#"{{"op":"preference","mode":"use","model":"{}"}}"#,
-        standard.id
-    );
-    let response = socket_request(&socket, &use_qwen).await;
-    assert_eq!(response["state"], "switching");
-    peer.acknowledge_leaving(0).await;
-    // The running custom stage must stay alive until StageRelease arrives.
-    assert!(!peer.task.is_finished() && stages.has_chain());
-    assert!(peer
-        .attendi(100, |body| match body {
-            node_message::Body::StageStatus(st) if st.state() == State::Stopped => Some(()),
-            _ => None,
-        })
-        .await
-        .is_none());
-
-    peer.manda(coordinator_message::Body::StageRelease(release(&assign)))
-        .await;
-    peer.stage(State::Stopped).await;
-    let SessionEnd::SwitchModel(change) = peer.done().await else {
-        panic!("expected SessionEnd::SwitchModel");
-    };
-    assert!(!change.automatic());
-    assert!(live.changes.commit(change, store.clone(), &preference).await);
-    assert_eq!(
-        store.active(|_, _| true).unwrap().unwrap().0.id,
-        standard.id
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn release_of_downloading_custom_stage_frees_disk_reservation_for_uninstalled_model() {
-    use crate::models::tests::fixture_model;
-
-    struct FixedSpace(u64);
-
-    impl SpaceChecker for FixedSpace {
-        fn available_bytes(&self, _: &Path) -> io::Result<u64> {
-            Ok(self.0)
-        }
-    }
-
-    const FIXED_FREE_BYTES: u64 = 4 << 30;
-    let dir = Directory::new("custom-tight-disk-release");
-    let hf = HfMock::layers(Duration::ZERO, HfReply::StallWeights).await;
-    let live = crate::control::Live::new();
-    let mut config = stage_config(&dir.0, &hf, &live).await;
-    config.custom_load_timeout = Duration::from_secs(1000);
-    config.space_checker = Arc::new(FixedSpace(FIXED_FREE_BYTES));
-    let store = Arc::new(
-        crate::models::Store::new(&dir.0).with_space_checker(Arc::new(FixedSpace(FIXED_FREE_BYTES))),
-    );
-    store.prepare().unwrap();
-    let mut cfg = custom_node(&dir.0, config, live.clone());
-    cfg.model_store = Some(store.clone());
-    let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
-
-    let assign = custom_assignment(&hf, 1, 2, 0, 20);
-    peer.manda(coordinator_message::Body::StageAssign(assign.clone()))
-        .await;
-    peer.stage(State::Downloading).await;
-    wait_for(|| live.disk_reservations.reserved_for_standard() > 0).await;
-
-    let custom_reserved = live.disk_reservations.reserved_for_standard();
-    let size = FIXED_FREE_BYTES.saturating_sub((512 << 20) + (custom_reserved / 2).max(1));
-    assert!(FIXED_FREE_BYTES >= size + (512 << 20));
-    assert!(FIXED_FREE_BYTES.saturating_sub(custom_reserved) < size + (512 << 20));
-
-    let mut model = fixture_model("tight-uninstalled", b"weights");
-    model.files[0].bytes = size;
-    let model = Box::leak(Box::new(model));
-
-    // While the custom download holds its reservation, starting an uninstalled model fails on disk space.
-    let (hold_tx, hold_rx) = oneshot::channel();
-    assert!(live
-        .changes
-        .request(&live, &store, model, Some(hold_rx), false)
-        .is_err());
-    drop(hold_tx);
-
-    // Cancelling the custom download via StageRelease immediately drops reserved.custom.
-    peer.manda(coordinator_message::Body::StageRelease(release(&assign)))
-        .await;
-    peer.stage(State::Stopped).await;
-    assert_eq!(live.disk_reservations.reserved_for_standard(), 0);
-
-    // Now the uninstalled model passes the disk check and enters downloading.
-    let (hold_tx, hold_rx) = oneshot::channel();
-    let (installed, missing) = live
-        .changes
-        .request(&live, &store, model, Some(hold_rx), false)
-        .expect("uninstalled model should fit once custom reservation is released");
-    assert!(!installed && missing == size);
-    live.changes.cancel();
-    drop(hold_tx);
-
-    peer.stop_tx.send(true).unwrap();
-    assert!(matches!(peer.done().await, SessionEnd::Shutdown));
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn hello_and_inventory_report_fused_tail_include_mtp_mid_session_and_after_restart() {
     use publicompute_proto::node::CachedCustomStage;
 
@@ -1845,7 +1496,9 @@ async fn hello_and_inventory_report_fused_tail_include_mtp_mid_session_and_after
     let live = crate::control::Live::new();
     let config = stage_config(&dir.0, &hf, &live).await;
     let cfg = custom_node(&dir.0, config, live);
-    let (mut peer, _) = Finta::start(cfg, welcome(Some(PROTOCOL_VERSION.minor), "", 60_000)).await;
+    let mut welcome_msg = welcome(Some(PROTOCOL_VERSION.minor), "", 60_000);
+    welcome_msg.capability_pub = test_room().0.cap_pub.to_vec();
+    let (mut peer, _) = Finta::start(cfg, welcome_msg).await;
     assert!(peer
         .hello
         .models
@@ -1864,6 +1517,7 @@ async fn hello_and_inventory_report_fused_tail_include_mtp_mid_session_and_after
         commit_sha: hf.source.commit_sha.clone(),
         header_sha256: hf.source.header_sha256.clone(),
         include_mtp,
+        seedable: false,
     };
     let expected_plain = expected_stage(false);
     let expected_fused = expected_stage(true);

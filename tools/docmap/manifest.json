@@ -1,0 +1,966 @@
+{
+  "schema_version": 1,
+  "title": "PubliCompute Node Repository",
+  "subtitle": "Parent Docs -> Child Source Files",
+  "root_description": "Zero-account distributed inference node: proto, agent, stage, CLI/TUI, HTTP gateway, web UI, engine patches, installers.",
+  "scan_roots": [
+    "agent/src",
+    "client/src",
+    "stage/src",
+    "stage/llama-sys/src",
+    "proto/rust/src",
+    "proto/publicompute",
+    "engine/patches",
+    "tools/install",
+    "tools/pacchetto",
+    "tools/docmap"
+  ],
+  "scan_ignore": [
+    "__pycache__",
+    "build",
+    "out",
+    "*.pyc",
+    ".gitignore",
+    "README.md"
+  ],
+  "layers": [
+    { "id": "doc", "label": "Doc" },
+    { "id": "proto", "label": "Proto" },
+    { "id": "agent", "label": "Agent" },
+    { "id": "stage", "label": "Stage" },
+    { "id": "client", "label": "Client" },
+    { "id": "web", "label": "Web UI" },
+    { "id": "engine", "label": "Engine" },
+    { "id": "tools", "label": "Tools" },
+    { "id": "config", "label": "Config" }
+  ],
+  "parent_docs": [
+    {
+      "id": "architecture",
+      "path": "docs/architecture.md",
+      "title": "System Architecture & Protocol",
+      "layer": "doc",
+      "optional": true,
+      "summary": "QUIC control stream, ROOM_E2E_V1 crypto, agent orchestration, partial GGUF slicing, stage pipeline.",
+      "cross_refs": ["beta-guide", "serve-guide", "engine-guide"],
+      "subsystems": [
+        {
+          "id": "proto-contracts",
+          "title": "Protocol Contracts (Protobuf)",
+          "layer": "proto",
+          "summary": "Wire schemas: coordinator, agent, stage.",
+          "files": [
+            {
+              "path": "proto/publicompute/common/v1/common.proto",
+              "summary": "Shared enums, primitives, slot reports."
+            },
+            {
+              "path": "proto/publicompute/node/v1/attestation.proto",
+              "summary": "Node attestation challenge/response."
+            },
+            {
+              "path": "proto/publicompute/node/v1/chain.proto",
+              "summary": "Chain topology, layer ranges, peer endpoints."
+            },
+            {
+              "path": "proto/publicompute/node/v1/enrollment.proto",
+              "summary": "Node enrollment and TLS cert issuance."
+            },
+            {
+              "path": "proto/publicompute/node/v1/hardware.proto",
+              "summary": "GPU, VRAM, RAM, CPU, network specs."
+            },
+            {
+              "path": "proto/publicompute/node/v1/session.proto",
+              "summary": "mTLS QUIC control stream and lease lifecycle."
+            },
+            {
+              "path": "proto/publicompute/node/v1/work.proto",
+              "summary": "Work leases, slot events, room relay frames."
+            },
+            {
+              "path": "proto/publicompute/stage/v1/stage.proto",
+              "summary": "Inter-stage activations, tokens, cache acks."
+            },
+            {
+              "path": "proto/publicompute/stage/service/v1/service.proto",
+              "summary": "Head stage local service pipe RPCs."
+            }
+          ]
+        },
+        {
+          "id": "proto-rust",
+          "title": "Rust Wire Framing, Room E2E & Merkle",
+          "layer": "proto",
+          "summary": "Generated prost types, framing, ROOM_E2E_V1, GGUF Merkle, golden vectors.",
+          "files": [
+            {
+              "path": "proto/rust/Cargo.toml",
+              "layer": "config",
+              "summary": "Crate manifest: publicompute-proto."
+            },
+            {
+              "path": "proto/rust/build.rs",
+              "summary": "Compile .proto via protox + prost-build."
+            },
+            {
+              "path": "proto/rust/src/lib.rs",
+              "summary": "Crate root: proto, wire, room, Merkle exports."
+            },
+            {
+              "path": "proto/rust/src/wire.rs",
+              "summary": "Length-prefixed frame codec and bounds."
+            },
+            {
+              "path": "proto/rust/src/room.rs",
+              "summary": "ROOM_E2E_V1 client-to-head encryption.",
+              "cross_refs": ["serve-guide", "beta-guide"]
+            },
+            {
+              "path": "proto/rust/src/room/tests.rs",
+              "summary": "ROOM_E2E_V1 crypto, replay, pin unit tests."
+            },
+            {
+              "path": "proto/rust/src/gguf_merkle.rs",
+              "summary": "GGUF slice Merkle hashing and proof verify."
+            },
+            {
+              "path": "proto/rust/tests/golden.rs",
+              "summary": "Control stream and Merkle golden tests."
+            },
+            {
+              "path": "proto/rust/tests/room.rs",
+              "summary": "ROOM_E2E_V1 cross-language interop tests."
+            },
+            {
+              "path": "proto/testdata/control_stream.bin",
+              "summary": "Binary control stream fixture."
+            },
+            {
+              "path": "proto/testdata/gguf_merkle.json",
+              "summary": "GGUF Merkle root and proof vectors."
+            },
+            {
+              "path": "proto/testdata/room.json",
+              "summary": "Room key and turn metadata fixture."
+            },
+            {
+              "path": "proto/testdata/room_frames.hex",
+              "summary": "Hex-encoded ROOM_E2E_V1 frame vectors."
+            },
+            {
+              "path": "proto/testdata/logic/vectors.json",
+              "summary": "Shared wire/commitment vectors."
+            },
+            {
+              "path": "proto/testdata/logic/ours.json",
+              "summary": "Reference encoding vectors."
+            }
+          ]
+        },
+        {
+          "id": "agent-core",
+          "title": "Agent Daemon, Identity & Networking",
+          "layer": "agent",
+          "summary": "Daemon entry, Ed25519 enrollment, control socket, hardware probe, QUIC/NAT.",
+          "files": [
+            {
+              "path": "agent/Cargo.toml",
+              "layer": "config",
+              "summary": "Crate manifest: publicompute-agent."
+            },
+            {
+              "path": "agent/src/main.rs",
+              "summary": "Agent entry: enroll, advertise, supervise stages."
+            },
+            {
+              "path": "agent/src/identity.rs",
+              "summary": "Local Ed25519 keypair storage and signing."
+            },
+            {
+              "path": "agent/src/enroll.rs",
+              "summary": "Coordinator enrollment and TLS cert fetch."
+            },
+            {
+              "path": "agent/src/control.rs",
+              "summary": "JSON-lines Unix socket control server.",
+              "cross_refs": ["beta-guide"]
+            },
+            {
+              "path": "agent/src/contribution.rs",
+              "summary": "Contribution state and seat accounting."
+            },
+            {
+              "path": "agent/src/hardware.rs",
+              "summary": "CPU, AVX2, RAM, disk, OS probes."
+            },
+            {
+              "path": "agent/src/gpu.rs",
+              "summary": "NVIDIA GPU, VRAM, compute cap, driver probe."
+            },
+            {
+              "path": "agent/src/network.rs",
+              "summary": "QUIC endpoint, TLS config, keepalives."
+            },
+            {
+              "path": "agent/src/nat.rs",
+              "summary": "Reachability and NAT diagnostic probes."
+            },
+            {
+              "path": "agent/src/transport.rs",
+              "summary": "Stream and datagram transport helpers."
+            },
+            {
+              "path": "agent/src/framed.rs",
+              "summary": "Async framed protobuf reader/writer."
+            },
+            {
+              "path": "agent/src/bridge.rs",
+              "summary": "Stream bridge: peer links <-> local stage."
+            },
+            {
+              "path": "agent/src/peer_echo.rs",
+              "summary": "Peer loopback and RTT echo probe."
+            }
+          ]
+        },
+        {
+          "id": "agent-sessions-models",
+          "title": "Sessions, Models & Stage Management",
+          "layer": "agent",
+          "summary": "Leases, room relay, slice-first GGUF fetch, stage supervision, tests.",
+          "files": [
+            {
+              "path": "agent/src/session.rs",
+              "summary": "Control-stream loop: heartbeats, offers, leases."
+            },
+            {
+              "path": "agent/src/session/room.rs",
+              "summary": "Room turn relay to local head stage.",
+              "cross_refs": ["beta-guide", "serve-guide"]
+            },
+            {
+              "path": "agent/src/models.rs",
+              "summary": "Model catalog, hash verify, slice-first scheduler."
+            },
+            {
+              "path": "agent/src/custom_cache.rs",
+              "summary": "Custom room weight cache and cleanup."
+            },
+            {
+              "path": "agent/src/gguf_partial.rs",
+              "summary": "HTTP range downloader for GGUF layer slices."
+            },
+            {
+              "path": "agent/src/gguf_seed.rs",
+              "summary": "Background full-model fetch and peer seed state."
+            },
+            {
+              "path": "agent/src/stages.rs",
+              "summary": "Stage subprocess supervision and restarts."
+            },
+            {
+              "path": "agent/src/stages/custom.rs",
+              "summary": "Custom room stage spawn and flag isolation."
+            },
+            {
+              "path": "agent/src/stages/room.rs",
+              "summary": "Room head pipe wiring to stage process."
+            },
+            {
+              "path": "agent/src/engine/mod.rs",
+              "summary": "Engine supervisor module exports."
+            },
+            {
+              "path": "agent/src/engine/managed.rs",
+              "summary": "Managed child lifecycle, logs, shutdown."
+            },
+            {
+              "path": "agent/src/engine/output.rs",
+              "summary": "Stage stdout/stderr structured line parser."
+            },
+            {
+              "path": "agent/src/engine/progress.rs",
+              "summary": "Download/load progress aggregation."
+            },
+            {
+              "path": "agent/src/engine/stats.rs",
+              "summary": "Stage throughput, memory, KV stats."
+            },
+            {
+              "path": "agent/src/bin/fake_stage.rs",
+              "summary": "CPU mock stage binary for tests."
+            },
+            {
+              "path": "agent/src/bin/gguf_slice.rs",
+              "summary": "CLI tool to inspect/slice GGUF layer ranges."
+            },
+            {
+              "path": "agent/src/bridge_stage_tests.rs",
+              "summary": "Stream bridge tests with fake_stage."
+            },
+            {
+              "path": "agent/src/session/tests/custom_tests.rs",
+              "summary": "Custom room lease and teardown tests."
+            },
+            {
+              "path": "agent/src/session/tests/room_tests.rs",
+              "summary": "Room head routing and slot report tests."
+            },
+            {
+              "path": "agent/tests/startup.rs",
+              "summary": "Agent startup, flag, socket tests."
+            }
+          ]
+        },
+        {
+          "id": "stage-worker",
+          "title": "GPU Pipeline Stage Worker",
+          "layer": "stage",
+          "summary": "Layer-range compute worker, VRAM/RAM offload, MTP drafting, peer streaming.",
+          "files": [
+            {
+              "path": "stage/Cargo.toml",
+              "layer": "config",
+              "summary": "Crate manifest: publicompute-stage."
+            },
+            {
+              "path": "stage/build.rs",
+              "summary": "Conditional native engine link config."
+            },
+            {
+              "path": "stage/src/lib.rs",
+              "summary": "Stage library module exports."
+            },
+            {
+              "path": "stage/src/main.rs",
+              "summary": "Stage binary entry and CLI flags."
+            },
+            {
+              "path": "stage/src/stage.rs",
+              "summary": "Compute thread and decoupled stream loops."
+            },
+            {
+              "path": "stage/src/head.rs",
+              "summary": "Tokenization, prompt ingest, reply assembly."
+            },
+            {
+              "path": "stage/src/service.rs",
+              "summary": "Head local service pipe request dispatch."
+            },
+            {
+              "path": "stage/src/engine.rs",
+              "summary": "Safe facade over llama-sys and simulator."
+            },
+            {
+              "path": "stage/src/conversation.rs",
+              "summary": "Sequence state, prefix tracking, cancel."
+            },
+            {
+              "path": "stage/src/slot.rs",
+              "summary": "Concurrent execution slot pool."
+            },
+            {
+              "path": "stage/src/kv_cache.rs",
+              "summary": "KV allocation, rollback, eviction, tracking."
+            },
+            {
+              "path": "stage/src/parking.rs",
+              "summary": "Conversation state park/restore."
+            },
+            {
+              "path": "stage/src/offload.rs",
+              "summary": "VRAM/RAM expert offload budgets."
+            },
+            {
+              "path": "stage/src/experts.rs",
+              "summary": "JSONL expert routing trace writer."
+            },
+            {
+              "path": "stage/src/draft.rs",
+              "summary": "Speculative drafting and MTP verify loop."
+            },
+            {
+              "path": "stage/src/sampling.rs",
+              "summary": "Tail sampling: temp, top-p, top-k, seed."
+            },
+            {
+              "path": "stage/src/output.rs",
+              "summary": "UTF-8 boundary hold and stop sequences."
+            },
+            {
+              "path": "stage/src/admission.rs",
+              "summary": "Memory/load admission control."
+            },
+            {
+              "path": "stage/src/safeguards.rs",
+              "summary": "Bounds checks for tensors, batches, frames."
+            },
+            {
+              "path": "stage/src/calibration.rs",
+              "summary": "Startup throughput and memory calibration."
+            },
+            {
+              "path": "stage/src/pcie.rs",
+              "summary": "PCIe bandwidth and transfer probes."
+            },
+            {
+              "path": "stage/src/network.rs",
+              "summary": "Inter-stage activation/token streams."
+            },
+            {
+              "path": "stage/src/tls.rs",
+              "summary": "mTLS config for peer stage links."
+            },
+            {
+              "path": "stage/src/timings.rs",
+              "summary": "Prefill, decode, queue latency timings."
+            },
+            {
+              "path": "stage/src/seed_check.rs",
+              "summary": "Deterministic seed/logit parity helper."
+            },
+            {
+              "path": "stage/src/simulator.rs",
+              "summary": "CPU mock engine for tests without GPU."
+            }
+          ]
+        },
+        {
+          "id": "stage-ffi-tests",
+          "title": "Native FFI Bindings & Stage Parity Tests",
+          "layer": "stage",
+          "summary": "llama.cpp C FFI crate and stage parity test suites.",
+          "files": [
+            {
+              "path": "stage/llama-sys/Cargo.toml",
+              "layer": "config",
+              "summary": "Crate manifest: llama-sys."
+            },
+            {
+              "path": "stage/llama-sys/build.rs",
+              "summary": "Bindgen generation and libllama/libggml link."
+            },
+            {
+              "path": "stage/llama-sys/wrapper.h",
+              "summary": "C wrapper header for stage APIs."
+            },
+            {
+              "path": "stage/llama-sys/src/lib.rs",
+              "summary": "Raw unsafe bindings to native engine."
+            },
+            {
+              "path": "stage/llama-sys/tests/layer_range.rs",
+              "summary": "FFI half-open layer range tests."
+            },
+            {
+              "path": "stage/tests/support/mod.rs",
+              "summary": "Shared stage test fixtures."
+            },
+            {
+              "path": "stage/tests/attention_cache.rs",
+              "summary": "Attention cache sizing and rollback tests."
+            },
+            {
+              "path": "stage/tests/draft_deepseek.rs",
+              "summary": "DeepSeek-style MTP draft parity tests."
+            },
+            {
+              "path": "stage/tests/draft_engine.rs",
+              "summary": "Engine draft/verify loop simulator tests."
+            },
+            {
+              "path": "stage/tests/draft_mtp.rs",
+              "summary": "MTP draft acceptance and rollback tests."
+            },
+            {
+              "path": "stage/tests/lookup_parity.rs",
+              "summary": "Prompt-lookup cache parity tests."
+            },
+            {
+              "path": "stage/tests/parked_parity.rs",
+              "summary": "Parked/restored token parity tests."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "beta-guide",
+      "path": "docs/beta-tester-guide.md",
+      "title": "Interactive CLI, TUI & Room UX",
+      "layer": "doc",
+      "summary": "Zero-account beta guide: install, 4-choice lobby, slice-first download, ROOM_E2E_V1 CLI.",
+      "cross_refs": ["architecture", "serve-guide", "windows-guide"],
+      "subsystems": [
+        {
+          "id": "client-cli-tui",
+          "title": "Client Entrypoint, Dashboard & Control Socket",
+          "layer": "client",
+          "summary": "CLI dispatch, TUI renderer, status snapshots, room commands, updater.",
+          "files": [
+            {
+              "path": "client/Cargo.toml",
+              "layer": "config",
+              "summary": "Crate manifest: publicompute."
+            },
+            {
+              "path": "client/src/main.rs",
+              "summary": "CLI dispatch and live dashboard entry."
+            },
+            {
+              "path": "client/src/render.rs",
+              "summary": "TUI layout: status, lobby, progress bars."
+            },
+            {
+              "path": "client/src/status.rs",
+              "summary": "Node/chain status snapshot formatting."
+            },
+            {
+              "path": "client/src/custom.rs",
+              "summary": "Lobby, create, join, slice-first commands."
+            },
+            {
+              "path": "client/src/sock.rs",
+              "summary": "JSON-lines Unix socket client for agent.",
+              "cross_refs": ["architecture"]
+            },
+            {
+              "path": "client/src/update.rs",
+              "summary": "Release check and upgrade prompt."
+            }
+          ]
+        },
+        {
+          "id": "client-chat-rooms",
+          "title": "Interactive Chat & Room E2E Client",
+          "layer": "client",
+          "summary": "Streaming chat, reasoning modes, ROOM_E2E_V1 turn handling.",
+          "files": [
+            {
+              "path": "client/src/chat.rs",
+              "summary": "Chat command wiring and turn loop."
+            },
+            {
+              "path": "client/src/chat/session.rs",
+              "summary": "History, turn state, cancellation."
+            },
+            {
+              "path": "client/src/chat/stream.rs",
+              "summary": "Stream parser: reasoning vs answer."
+            },
+            {
+              "path": "client/src/chat/terminal.rs",
+              "summary": "Incremental terminal output and input."
+            },
+            {
+              "path": "client/src/room_chat.rs",
+              "summary": "ROOM_E2E_V1 turn send and pin verify.",
+              "cross_refs": ["architecture", "serve-guide"]
+            },
+            {
+              "path": "client/src/room_chat/tests.rs",
+              "summary": "Room client handshake and error tests."
+            }
+          ]
+        },
+        {
+          "id": "client-tests",
+          "title": "Client Unit & Integration Tests",
+          "layer": "client",
+          "summary": "CLI rendering, reasoning split, room CLI, Python fixture tests.",
+          "files": [
+            {
+              "path": "client/src/tests.rs",
+              "summary": "CLI, status, dashboard unit tests."
+            },
+            {
+              "path": "client/tests/custom.rs",
+              "summary": "Custom room and lobby CLI tests."
+            },
+            {
+              "path": "client/tests/chat_reasoning.rs",
+              "summary": "Chunk-boundary reasoning tag tests."
+            },
+            {
+              "path": "client/tests/room_fixture.py",
+              "summary": "Loopback ROOM_E2E_V1 Python test fixture."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "serve-guide",
+      "path": "docs/publicompute-serve.md",
+      "title": "Local HTTP Gateway & Browser Web UI",
+      "layer": "doc",
+      "summary": "Loopback OpenAI/Anthropic HTTP gateway for coding agents and static browser chat UI.",
+      "cross_refs": ["beta-guide", "architecture"],
+      "subsystems": [
+        {
+          "id": "serve-gateway",
+          "title": "Local OpenAI & Anthropic HTTP Gateway",
+          "layer": "client",
+          "summary": "Loopback server: Anthropic Messages, OpenAI Chat, tools, prefix cache.",
+          "files": [
+            {
+              "path": "client/src/serve.rs",
+              "summary": "Module wiring and serve entrypoint."
+            },
+            {
+              "path": "client/src/serve/http.rs",
+              "summary": "Loopback HTTP, auth, routes, SSE stream."
+            },
+            {
+              "path": "client/src/serve/openai.rs",
+              "summary": "OpenAI /v1/chat/completions & /v1/models."
+            },
+            {
+              "path": "client/src/serve/anthropic.rs",
+              "summary": "Anthropic /v1/messages & count_tokens."
+            },
+            {
+              "path": "client/src/serve/completion.rs",
+              "summary": "Shared turn execution over room/chain."
+            },
+            {
+              "path": "client/src/serve/prompt.rs",
+              "summary": "Templates, reasoning modes, history trim."
+            },
+            {
+              "path": "client/src/serve/tools.rs",
+              "summary": "Tool schemas and streaming call parser."
+            },
+            {
+              "path": "client/src/serve/cache.rs",
+              "summary": "Prefix cache keyed by id/room/model."
+            },
+            {
+              "path": "client/src/serve/ui.rs",
+              "summary": "Embedded UI routes and security headers."
+            },
+            {
+              "path": "client/tests/serve_loopback.py",
+              "summary": "Loopback OpenAI/Anthropic/room tests."
+            }
+          ]
+        },
+        {
+          "id": "web-chat-ui",
+          "title": "Browser Chat & Room E2E Web UI",
+          "layer": "web",
+          "summary": "Static chat UI with pure-JS ROOM_E2E_V1 state machine.",
+          "files": [
+            {
+              "path": "web/chat/index.html",
+              "summary": "Static chat HTML shell."
+            },
+            {
+              "path": "web/chat/style.css",
+              "summary": "Responsive layout and theme CSS."
+            },
+            {
+              "path": "web/chat/lib.js",
+              "summary": "Pure helpers: markdown, SSE, state."
+            },
+            {
+              "path": "web/chat/room.js",
+              "summary": "Zero-DOM ROOM_E2E_V1 crypto state machine.",
+              "cross_refs": ["architecture"]
+            },
+            {
+              "path": "web/chat/script.js",
+              "summary": "DOM controller, fetch streams, room wiring."
+            },
+            {
+              "path": "web/chat/favicon.svg",
+              "summary": "Chat UI vector favicon."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "engine-guide",
+      "path": "engine/README.md",
+      "title": "Native Engine Patch Series",
+      "layer": "doc",
+      "summary": "Pinned llama.cpp commit and patches for layer-range stages, MoE cache, MTP.",
+      "cross_refs": ["architecture", "packaging-guide"],
+      "subsystems": [
+        {
+          "id": "engine-meta",
+          "title": "Pinned Upstream & Reconstruction",
+          "layer": "engine",
+          "summary": "Commit lock, MIT license, patch replay script.",
+          "files": [
+            {
+              "path": "engine/BASE",
+              "summary": "Upstream URL, commit hash, expected tree."
+            },
+            {
+              "path": "engine/LICENSE",
+              "summary": "MIT license for patch series."
+            },
+            {
+              "path": "engine/source.sh",
+              "summary": "Fetch, apply patches, verify tree hash."
+            }
+          ]
+        },
+        {
+          "id": "engine-patches-core",
+          "title": "Stage Execution, Cache & Runtime Patches",
+          "layer": "engine",
+          "summary": "Core stage split, partial GGUF guards, CUDA fast lane, MoE cache tiers.",
+          "files": [
+            {
+              "path": "engine/patches/0001-stages-core.patch",
+              "summary": "Core head/mid/tail stage API and split."
+            },
+            {
+              "path": "engine/patches/0002-stages-partial-batch-split.patch",
+              "summary": "Partial batch splitting across stages."
+            },
+            {
+              "path": "engine/patches/0003-tools-stage-test.patch",
+              "summary": "llama-publicompute-stage-test CPU tool."
+            },
+            {
+              "path": "engine/patches/0008-server-held-utf8.patch",
+              "summary": "Hold incomplete UTF-8 token bytes."
+            },
+            {
+              "path": "engine/patches/0009-context-effective-attention-cache.patch",
+              "summary": "Effective attention KV-cache tracking."
+            },
+            {
+              "path": "engine/patches/0013-partial-gguf-guards.patch",
+              "summary": "Guards for sliced partial GGUF loads."
+            },
+            {
+              "path": "engine/patches/0018-cuda-long-cache-fast-lane.patch",
+              "summary": "Optional CUDA f16 K/V fast lane."
+            },
+            {
+              "path": "engine/patches/0019-shared-moe-cache.patch",
+              "summary": "Shared MoE expert cache tier."
+            },
+            {
+              "path": "engine/patches/0022-moe-cache-ssd-tier.patch",
+              "summary": "SSD streaming backing tier for MoE cache."
+            }
+          ]
+        },
+        {
+          "id": "engine-patches-arch",
+          "title": "Model Architecture Stage Patches",
+          "layer": "engine",
+          "summary": "Per-architecture stage boundaries and MTP support.",
+          "files": [
+            {
+              "path": "engine/patches/0004-qwen35moe-stages.patch",
+              "summary": "Qwen3.5 MoE stage split."
+            },
+            {
+              "path": "engine/patches/0005-deepseek4-stages.patch",
+              "summary": "DeepSeek 4 stage split."
+            },
+            {
+              "path": "engine/patches/0006-qwen35moe-mtp.patch",
+              "summary": "Qwen3.5 MoE MTP support."
+            },
+            {
+              "path": "engine/patches/0007-deepseek4-mtp.patch",
+              "summary": "DeepSeek 4 MTP support."
+            },
+            {
+              "path": "engine/patches/0010-qwen4exp-stages.patch",
+              "summary": "Qwen4 exp stage split."
+            },
+            {
+              "path": "engine/patches/0011-qwen4-fused-mtp.patch",
+              "summary": "Qwen4 fused MTP execution."
+            },
+            {
+              "path": "engine/patches/0012-qwen4-optional-ple-split.patch",
+              "summary": "Qwen4 optional PLE split."
+            },
+            {
+              "path": "engine/patches/0014-llama-stages.patch",
+              "summary": "Llama stage split."
+            },
+            {
+              "path": "engine/patches/0015-qwen3-stages.patch",
+              "summary": "Qwen3 dense stage split."
+            },
+            {
+              "path": "engine/patches/0016-qwen3moe-stages.patch",
+              "summary": "Qwen3 MoE stage split."
+            },
+            {
+              "path": "engine/patches/0017-mistral3-stages.patch",
+              "summary": "Mistral3 stage split."
+            },
+            {
+              "path": "engine/patches/0020-kimi-k31-stages.patch",
+              "summary": "Kimi K3.1 stage split."
+            },
+            {
+              "path": "engine/patches/0021-nemochonk-stages.patch",
+              "summary": "Nemochonk stage split."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "packaging-guide",
+      "path": "tools/pacchetto/README.md",
+      "title": "Linux Packaging & Release Signing",
+      "layer": "doc",
+      "summary": "Ubuntu 22.04 CUDA build container, tar.zst archive checks, Ed25519 signing.",
+      "cross_refs": ["engine-guide", "windows-guide"],
+      "subsystems": [
+        {
+          "id": "linux-packaging",
+          "title": "Release Archive Build & Verification",
+          "layer": "tools",
+          "summary": "Container build, smoke check, offline manifest signing.",
+          "files": [
+            {
+              "path": "tools/pacchetto/Containerfile",
+              "summary": "Ubuntu 22.04 + CUDA 12.8 build image."
+            },
+            {
+              "path": "tools/pacchetto/build-linux.sh",
+              "summary": "Build engine, Rust bins, tar.zst, SHA256SUMS."
+            },
+            {
+              "path": "tools/pacchetto/firma.sh",
+              "summary": "Sign SHA256SUMS with offline Ed25519 key."
+            },
+            {
+              "path": "tools/pacchetto/prova-pacchetto.sh",
+              "summary": "Clean-container archive smoke test."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "windows-guide",
+      "path": "docs/windows-wsl2-guide.md",
+      "title": "Linux & Windows WSL2 Installers",
+      "layer": "doc",
+      "summary": "Linux systemd and Windows CUDA-on-WSL2 setup, RAM tuning, uninstall.",
+      "cross_refs": ["beta-guide", "packaging-guide"],
+      "subsystems": [
+        {
+          "id": "install-scripts",
+          "title": "Install, Upgrade & Uninstall Tooling",
+          "layer": "tools",
+          "summary": "Signed installer, systemd unit, PowerShell WSL2 wrapper, tests.",
+          "files": [
+            {
+              "path": "install.sh",
+              "summary": "POSIX installer: verify sig, probe HW, enroll."
+            },
+            {
+              "path": "tools/install/publicompute-agent.service",
+              "summary": "systemd unit for publicompute-agent."
+            },
+            {
+              "path": "tools/install/uninstall.sh",
+              "summary": "Locked uninstaller for unit and bins."
+            },
+            {
+              "path": "tools/install/install-windows-wsl2.ps1",
+              "summary": "PowerShell WSL2 setup, .wslconfig, shim."
+            },
+            {
+              "path": "tools/install/test_windows_wsl2.py",
+              "summary": "Windows WSL2 script unit tests."
+            },
+            {
+              "path": "tools/install/prova-install.sh",
+              "summary": "Loopback fresh install smoke test."
+            },
+            {
+              "path": "tools/install/prova-update.sh",
+              "summary": "Loopback upgrade and version test."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "contributing",
+      "path": "CONTRIBUTING.md",
+      "title": "Contributor Onboarding & Workspace",
+      "layer": "doc",
+      "summary": "Test commands, PR rules, Cargo workspace root.",
+      "cross_refs": ["agents-guide", "architecture"],
+      "subsystems": [
+        {
+          "id": "workspace-root",
+          "title": "Cargo Workspace, License & Overview",
+          "layer": "config",
+          "summary": "Workspace config, lockfile, license, README.",
+          "files": [
+            {
+              "path": "Cargo.toml",
+              "summary": "Workspace members, deps, dev profiles."
+            },
+            {
+              "path": "Cargo.lock",
+              "summary": "Locked Rust dependency graph."
+            },
+            {
+              "path": "LICENSE",
+              "summary": "Apache-2.0 workspace license."
+            },
+            {
+              "path": "README.md",
+              "layer": "doc",
+              "summary": "Overview, quick start, community TODO."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "agents-guide",
+      "path": "AGENTS.md",
+      "title": "Coding-Agent Onboarding & Doc Map",
+      "layer": "doc",
+      "optional": true,
+      "summary": "Agent repo guide and HTML tree-map generator.",
+      "cross_refs": ["contributing", "architecture"],
+      "subsystems": [
+        {
+          "id": "docmap-tooling",
+          "title": "Zero-Dependency HTML Tree-Map Generator",
+          "layer": "tools",
+          "summary": "Manifest, generator, tests for docs/codebase-map.html.",
+          "files": [
+            {
+              "path": "tools/docmap/manifest.json",
+              "layer": "config",
+              "summary": "Parent doc -> subsystem -> file map."
+            },
+            {
+              "path": "tools/docmap/generate.py",
+              "summary": "Stdlib Python HTML tree-map generator."
+            },
+            {
+              "path": "tools/docmap/test_generate.py",
+              "summary": "Coverage, determinism, leak unit tests."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

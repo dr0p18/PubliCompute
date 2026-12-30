@@ -15,14 +15,13 @@ use crate::{
     transport::Transport,
 };
 
-/// Keep the enrollment token confined to the request. It must stay out of logs and errors.
-pub async fn enroll(t: &Transport, data_dir: &Path, hw: HardwareProfile, owner_token: Option<&str>) -> Result<Identity> {
+pub async fn enroll(t: &Transport, data_dir: &Path, hw: HardwareProfile) -> Result<Identity> {
     let pending = PendingKey::generate()?;
     let conn = t.connect_anonymous().await.context("connect for enrollment")?;
     let (mut send, recv) = conn.open_bi().await?;
     let mut r = FrameReader::new(recv);
 
-    let begin = begin_message(&pending.csr_der, hw, identity::hardware_fingerprint(data_dir)?, owner_token);
+    let begin = begin_message(&pending.csr_der, hw, identity::hardware_fingerprint(data_dir)?);
     framed::write(&mut send, &begin).await?;
 
     let challenge = match next(&mut r).await? {
@@ -48,7 +47,7 @@ pub async fn enroll(t: &Transport, data_dir: &Path, hw: HardwareProfile, owner_t
     identity::save(data_dir, pending, result)
 }
 
-fn begin_message(csr_der: &[u8], hw: HardwareProfile, fingerprint: Vec<u8>, owner_token: Option<&str>) -> EnrollClientMessage {
+fn begin_message(csr_der: &[u8], hw: HardwareProfile, fingerprint: Vec<u8>) -> EnrollClientMessage {
     EnrollClientMessage {
         body: Some(enroll_client_message::Body::Begin(EnrollBegin {
             protocol_version: Some(PROTOCOL_VERSION),
@@ -57,7 +56,6 @@ fn begin_message(csr_der: &[u8], hw: HardwareProfile, fingerprint: Vec<u8>, owne
             hardware: Some(hw),
             hardware_fingerprint: fingerprint,
             tpm: None,
-            owner_token: owner_token.unwrap_or_default().to_string(),
         })),
     }
 }
@@ -73,29 +71,5 @@ async fn next(r: &mut FrameReader) -> Result<enroll_server_message::Body> {
         }
         Some(b) => Ok(b),
         None => bail!("empty message"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn owner_token_of(m: &EnrollClientMessage) -> String {
-        match &m.body {
-            Some(enroll_client_message::Body::Begin(b)) => b.owner_token.clone(),
-            _ => panic!("expected EnrollBegin"),
-        }
-    }
-
-    #[test]
-    fn begin_carries_owner_token() {
-        let m = begin_message(&[1], HardwareProfile::default(), vec![0; 32], Some("pc-own-prova"));
-        assert_eq!(owner_token_of(&m), "pc-own-prova");
-    }
-
-    #[test]
-    fn missing_owner_token_leaves_field_empty() {
-        let m = begin_message(&[1], HardwareProfile::default(), vec![0; 32], None);
-        assert_eq!(owner_token_of(&m), "");
     }
 }

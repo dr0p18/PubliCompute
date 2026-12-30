@@ -35,7 +35,21 @@ fn decodes_go_golden_stream() {
     assert!(hw.network.is_none());
     assert_eq!(hw.gpus[0].vram_bytes, 24 << 30);
     assert_eq!(hw.gpus[0].vendor(), node::GpuVendor::Nvidia);
-    assert_eq!(hw.policy.unwrap().electricity_price_per_kwh.unwrap().micros, 300_000);
+    assert_eq!(hw.policy.unwrap().power_limit_percent, 70);
+    assert_eq!(
+        h.contribution.unwrap(),
+        node::ContributionPreference {
+            mode: node::ContributionMode::Lucky as i32,
+            revision: 3,
+        }
+    );
+    assert_eq!(
+        h.features,
+        vec![node::AgentFeature::Contribution as i32, node::AgentFeature::RoomE2eV1 as i32]
+    );
+    let cached = &h.models.unwrap().cached_custom_stages[0];
+    assert_eq!(cached.commit_sha, "deadbeef");
+    assert!(cached.seedable);
 
     let offer: node::CoordinatorMessage = loop {
         if let Some(m) = wire::try_decode_frame(&mut buf).unwrap() {
@@ -45,22 +59,30 @@ fn decodes_go_golden_stream() {
     };
     let Some(node::coordinator_message::Body::WorkOffer(o)) = offer.body else { panic!("expected WorkOffer") };
     assert_eq!(o.lease.unwrap().lease_id, "lease-1");
-    let Some(node::work_offer::Task::Batch(b)) = o.task else { panic!("expected BatchTask") };
-    assert_eq!(b.requests[0].messages[0].content, "Ciao!");
-    assert_eq!(b.requests[0].sampling.as_ref().unwrap().seed, 42);
+    let Some(node::work_offer::Task::RoomTurn(turn)) = o.task else { panic!("expected RoomTurn") };
+    assert_eq!(turn.grant, vec![0x01, 0x02]);
+    assert_eq!(turn.signature, vec![0x03, 0x04]);
+    assert_eq!(turn.affinity_owner, [0x1f; 16]);
+    assert_eq!(turn.member_key, [0x2e; 16]);
 
     let mut read = || loop {
         if let Some(m) = wire::try_decode_frame::<node::CoordinatorMessage>(&mut buf).unwrap() {
             break m.body.unwrap();
         }
-        assert!(next(&mut buf), "stream ended before parking fixture");
+        assert!(next(&mut buf), "stream ended before trailing fixture");
     };
     let node::coordinator_message::Body::StageAssign(assign) = read() else { panic!("expected StageAssign") };
     assert_eq!((assign.park_ttl_s, assign.park_grace_s), (900, 60));
-    let node::coordinator_message::Body::WorkOffer(offer) = read() else { panic!("expected WorkOffer") };
-    let Some(node::work_offer::Task::Chat(chat)) = offer.task else { panic!("expected ChatTask") };
-    assert_eq!(chat.affinity_owner, [0x1f; 16]);
-    assert!(chat.member_seat);
+    assert_eq!(assign.room_id, "cr_room1");
+    let node::coordinator_message::Body::ContributionStatus(status) = read() else {
+        panic!("expected ContributionStatus")
+    };
+    assert_eq!(status.effective_mode, node::ContributionMode::Custom as i32);
+    assert!(status.in_chain);
+    assert!(status.free_seat);
+    assert_eq!(status.reason, node::FreeSeatReason::Ok as i32);
+    assert_eq!(status.room_id, "cr_room1");
+    assert_eq!(status.room_active_chains, 1);
     assert!(buf.is_empty());
 }
 
@@ -119,6 +141,12 @@ fn chain_messages_round_trip() {
                 flash_attn: "on".into(),
                 draft_source: "mtp".into(),
                 draft_max_tokens: Some(1),
+                offload_experts_cpu: true,
+                offload_experts_layer_start: Some(20),
+                moe_cache_mib: 2048,
+                moe_cache_cpu_share: 0.75,
+                ssd_streaming: true,
+                ram_expert_cache_mib: 20480,
             }),
             ..Default::default()
         })),
@@ -150,16 +178,54 @@ fn chain_messages_round_trip() {
         flash_attn: "auto".into(),
         draft_source: "none".into(),
         draft_max_tokens: Some(0),
+        offload_experts_cpu: false,
+        offload_experts_layer_start: None,
+        moe_cache_mib: 0,
+        moe_cache_cpu_share: 0.0,
+        ssd_streaming: false,
+        ram_expert_cache_mib: 0,
     };
     wire::encode_frame(&zero_profile, &mut buf).unwrap();
     let decoded: node::StageEngineProfile = wire::try_decode_frame(&mut buf).unwrap().unwrap();
     assert_eq!(decoded, zero_profile);
     assert_eq!(decoded.draft_max_tokens, Some(0));
+    assert_eq!(decoded.offload_experts_layer_start, None);
+
+    // An explicit Some(0) on offload_experts_layer_start must survive framing distinct from None.
+    let zero_start = node::StageEngineProfile {
+        offload_experts_cpu: true,
+        offload_experts_layer_start: Some(0),
+        ..zero_profile.clone()
+    };
+    wire::encode_frame(&zero_start, &mut buf).unwrap();
+    let decoded_zero_start: node::StageEngineProfile = wire::try_decode_frame(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded_zero_start.offload_experts_layer_start, Some(0));
 
     let omitted_depth = node::StageEngineProfile { draft_max_tokens: None, ..zero_profile };
     wire::encode_frame(&omitted_depth, &mut buf).unwrap();
     let decoded_omitted: node::StageEngineProfile = wire::try_decode_frame(&mut buf).unwrap().unwrap();
     assert_eq!(decoded_omitted.draft_max_tokens, None);
+
+    let hw = node::HardwareProfile {
+        storage: Some(node::StorageInfo {
+            direct_io_supported: true,
+            direct_read_bytes_per_sec: 4_200_000_000,
+            is_nvme: true,
+            fs_type: "ext4".into(),
+        }),
+        ..Default::default()
+    };
+    let hello = node::NodeMessage {
+        seq: 77,
+        body: Some(node::node_message::Body::Hello(node::Hello {
+            hardware: Some(hw),
+            features: vec![node::AgentFeature::SsdExpertStreaming as i32],
+            ..Default::default()
+        })),
+    };
+    wire::encode_frame(&hello, &mut buf).unwrap();
+    let decoded_hello: node::NodeMessage = wire::try_decode_frame(&mut buf).unwrap().unwrap();
+    assert_eq!(decoded_hello, hello);
 }
 
 #[test]
@@ -215,12 +281,30 @@ fn hello_ignores_unknown_fields_and_defaults_missing_fields() {
     let hello = node::Hello {
         protocol_version: Some(publicompute_proto::PROTOCOL_VERSION),
         agent_version: env!("CARGO_PKG_VERSION").into(),
-        hardware: Some(node::HardwareProfile { usable_ram_bytes: 12 << 30, models_free_disk_bytes: 300 << 30, ..Default::default() }),
+        hardware: Some(node::HardwareProfile {
+            usable_ram_bytes: 12 << 30,
+            models_free_disk_bytes: 300 << 30,
+            available_ram_bytes: 14 << 30,
+            ram_bandwidth_bytes_per_sec: 54_000_000_000,
+            os: Some(node::OsInfo {
+                family: node::OsFamily::Linux as i32,
+                version: "Ubuntu 24.04".into(),
+                arch: "x86_64".into(),
+                is_wsl2: true,
+            }),
+            gpus: vec![node::GpuInfo {
+                vendor: node::GpuVendor::Nvidia as i32,
+                name: "RTX 5060 Ti".into(),
+                vram_bytes: 16 << 30,
+                pcie_h2d_bytes_per_sec: 24_000_000_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
         region: "EU-IT".into(),
         iroh_node_id: "ab".repeat(32),
         contribution: Some(node::ContributionPreference {
-            mode: node::ContributionMode::Use as i32,
-            model: Some(common::ModelRef { model_id: "qwen".into(), quantization: "Q4_K_M".into(), weights_sha256: vec![1; 32] }),
+            mode: node::ContributionMode::Lucky as i32,
             revision: 99,
         }),
         features: vec![node::AgentFeature::Contribution as i32],
@@ -244,14 +328,7 @@ fn hello_ignores_unknown_fields_and_defaults_missing_fields() {
     assert!(!welcome.peer_probes);
 }
 
-/// Legacy ModelInventory schema without cached_custom_stages (wire 0.4 before field 2).
-#[derive(Clone, PartialEq, prost::Message)]
-struct LegacyModelInventory {
-    #[prost(message, repeated, tag = "1")]
-    models: Vec<node::InstalledModel>,
-}
-
-/// Legacy CachedCustomStage schema without include_mtp (before field 9).
+/// Legacy CachedCustomStage schema without include_mtp/seedable (before fields 9-10).
 #[derive(Clone, PartialEq, prost::Message)]
 struct LegacyCachedCustomStage {
     #[prost(bytes = "vec", tag = "1")]
@@ -274,8 +351,6 @@ struct LegacyCachedCustomStage {
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct LegacyCachedModelInventory {
-    #[prost(message, repeated, tag = "1")]
-    models: Vec<node::InstalledModel>,
     #[prost(message, repeated, tag = "2")]
     cached_custom_stages: Vec<LegacyCachedCustomStage>,
 }
@@ -284,18 +359,6 @@ struct LegacyCachedModelInventory {
 fn model_inventory_cached_custom_stages_round_trip_and_wire_compat() {
     use prost::Message;
 
-    let installed = node::InstalledModel {
-        model: Some(common::ModelRef {
-            model_id: "qwen4-35b-a3b".into(),
-            quantization: "Q4_K".into(),
-            weights_sha256: vec![0xaa; 32],
-        }),
-        status: node::ModelStatus::Ready as i32,
-        loaded: true,
-        size_bytes: 16 << 30,
-        slots: 2,
-        downloaded_bytes: 0,
-    };
     let stage = node::CachedCustomStage {
         weights_sha256: vec![0xbb; 32],
         layer_start: 0,
@@ -306,9 +369,9 @@ fn model_inventory_cached_custom_stages_round_trip_and_wire_compat() {
         commit_sha: "a".repeat(40),
         header_sha256: "b".repeat(64),
         include_mtp: true,
+        seedable: true,
     };
     let inv = node::ModelInventory {
-        models: vec![installed.clone()],
         cached_custom_stages: vec![stage.clone()],
     };
     check_round_trip(inv.clone());
@@ -317,26 +380,18 @@ fn model_inventory_cached_custom_stages_round_trip_and_wire_compat() {
         body: Some(node::node_message::Body::ModelInventory(inv.clone())),
     });
 
-    // Legacy decoders that only know field 1 skip cached_custom_stages cleanly.
+    // Legacy CachedCustomStage decoders skip fields 9-10 cleanly.
     let bytes = inv.encode_to_vec();
-    let legacy = LegacyModelInventory::decode(bytes.as_slice()).unwrap();
-    assert_eq!(legacy.models, vec![installed.clone()]);
-
-    // Legacy CachedCustomStage decoders skip field 9 cleanly.
     let legacy_with_stage = LegacyCachedModelInventory::decode(bytes.as_slice()).unwrap();
     assert_eq!(legacy_with_stage.cached_custom_stages.len(), 1);
     assert_eq!(legacy_with_stage.cached_custom_stages[0].commit_sha, stage.commit_sha);
 
-    // Legacy payloads omitting field 9 decode with include_mtp == false.
+    // Legacy payloads omitting fields 9-10 decode with include_mtp == false and seedable == false.
     let decoded_without_field9 =
         node::ModelInventory::decode(legacy_with_stage.encode_to_vec().as_slice()).unwrap();
     assert_eq!(decoded_without_field9.cached_custom_stages.len(), 1);
     assert!(!decoded_without_field9.cached_custom_stages[0].include_mtp);
-
-    // Legacy payloads omitting field 2 decode with an empty cached_custom_stages list.
-    let from_legacy = node::ModelInventory::decode(legacy.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(from_legacy.models, vec![installed]);
-    assert!(from_legacy.cached_custom_stages.is_empty());
+    assert!(!decoded_without_field9.cached_custom_stages[0].seedable);
 }
 
 /// Legacy ContributionStatus schema without fields 11-13 (multi-chain room status).

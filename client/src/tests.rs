@@ -19,11 +19,11 @@ use crate::{
 pub(crate) fn sample_json() -> Value {
     json!({
         "version": "0.1.0", "connected": true, "paused": false,
-        "preference": {"mode": "use", "model": "qwen3.5-9b", "quant": "Q4_K_M", "revision": 3},
+        "preference": {"mode": "idle", "revision": 3},
         "engine": "ready", "loaded_model": "qwen3.5-9b", "active_leases": 1, "chain_id": null,
         "gpu": {"name": "NVIDIA GeForce RTX 2080 SUPER", "vram_used_bytes": 6442450944u64,
                 "vram_total_bytes": 8589934592u64, "temperature_celsius": 62},
-        "contribution": {"effective_mode": "use", "serving": "qwen3.5-9b", "in_chain": false, "free_seat": true,
+        "contribution": {"effective_mode": "idle", "serving": "qwen3.5-9b", "in_chain": false, "free_seat": true,
                          "reason": "FREE_SEAT_REASON_OK", "stable_until": null, "revision": 3},
         "summary": {"days": 30, "free_value_mc": 1240, "free_chats": 86, "earned_mc": 310,
                     "service_seconds": 255600, "work_seconds": 32400, "balance_mc": 500}
@@ -34,32 +34,6 @@ fn sample() -> Status {
     serde_json::from_value(sample_json()).unwrap()
 }
 
-#[test]
-fn tui_clears_the_switch_notice_only_after_the_requested_weights_are_loaded() {
-    let mut status = sample_json();
-    let mut pending = Some(sock::LocalModel {
-        id: "qwen3.6-35b-a3b".into(), quant: "UD-Q4_K_XL".into(), weights_sha256: Some("cc".repeat(32)), state: None, loaded: false,
-    });
-    let mut notice = "switching to qwen3.6-35b-a3b".to_string();
-    crate::clear_finished_switch(&serde_json::from_value(status.clone()).unwrap(), &mut pending, &mut notice);
-    assert!(!notice.is_empty());
-
-    status["loaded_model"] = json!("qwen3.6-35b-a3b");
-    status["loaded_quant"] = json!("Q4_K_M");
-    crate::clear_finished_switch(&serde_json::from_value(status.clone()).unwrap(), &mut pending, &mut notice);
-    assert!(!notice.is_empty());
-
-    status["loaded_quant"] = json!("UD-Q4_K_XL");
-    status["weights_sha256"] = json!("bb".repeat(32));
-    crate::clear_finished_switch(&serde_json::from_value(status.clone()).unwrap(), &mut pending, &mut notice);
-    assert!(!notice.is_empty());
-
-    status["weights_sha256"] = json!("cc".repeat(32));
-    crate::clear_finished_switch(&serde_json::from_value(status).unwrap(), &mut pending, &mut notice);
-    assert!(notice.is_empty());
-    assert!(pending.is_none());
-}
-
 fn with_reason(reason: &str, free_seat: bool) -> Status {
     let mut s = sample();
     let c = s.contribution.as_mut().unwrap();
@@ -68,15 +42,31 @@ fn with_reason(reason: &str, free_seat: bool) -> Status {
     s
 }
 
-/// Measure cells after removing terminal styling sequences.
+/// Measure cells after removing terminal styling and OSC sequences.
 fn visible(line: &str) -> usize {
     let mut plain = String::new();
-    let mut chars = line.chars();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            for e in chars.by_ref() {
-                if e == 'm' {
-                    break;
+            match chars.peek().copied() {
+                Some(']') => {
+                    chars.next();
+                    while let Some(e) = chars.next() {
+                        if e == '\x07' {
+                            break;
+                        }
+                        if e == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    for e in chars.by_ref() {
+                        if e == 'm' {
+                            break;
+                        }
+                    }
                 }
             }
         } else {
@@ -90,7 +80,7 @@ fn visible(line: &str) -> usize {
 fn parses_status_reply() {
     let s = sample();
     assert!(s.connected && !s.paused);
-    assert_eq!(s.preference.model.as_deref(), Some("qwen3.5-9b"));
+    assert_eq!(s.preference.mode, "idle");
     assert_eq!(s.gpu.as_ref().unwrap().temperature_celsius, 62);
     assert_eq!(s.summary.as_ref().unwrap().free_chats, 86);
     assert!(s.chain_id.is_none());
@@ -104,18 +94,45 @@ fn render_adapts_to_30_60_and_100_columns() {
     s.chain_id = Some("a-very-long-chain-identifier-that-goes-on".into());
     for w in [30u16, 60, 100] {
         for color in [false, true] {
-            let dashboard = render::render(&s, w, 40, 0, "Use which model? [1] medium Q4_K_M [2] deepseek Q8_0", color);
-            for key in ["[U]", "[F]", "[P]", "[C]", "[Q]"] {
-                assert!(dashboard.iter().any(|line| line.contains(key)));
+            let dashboard = render::render(&s, w, 40, 0, "I feel lucky enabled (full)", color);
+            for key in ["[C]", "[W]", "[H]", "[D]", "[X]", "[P]", "[Q]"] {
+                assert!(dashboard.iter().any(|line| line.contains(key)), "width {w}: missing {key} in {dashboard:?}");
             }
+            let simple = render::render_dashboard_mode(&s, render::UiMode::Simple, None, w, 40, 0, "", color).rows;
+            for key in ["[C]", "[W]", "[H]", "[X]", "[Q]"] {
+                assert!(simple.iter().any(|line| line.contains(key)), "width {w}: missing {key} in {simple:?}");
+            }
+            let welcome_view = render::WelcomeView {
+                hw: render::HardwareSummary::from_status(&s),
+                warnings: &[],
+                active_summary: None,
+                in_room: false,
+                ui_mode: render::UiMode::Simple,
+                serve_url: None,
+            };
+            let settings_view = render::SettingsView {
+                ui_mode: render::UiMode::Simple,
+                download_policy: &s.download_policy,
+                paused: s.paused,
+                serve_url: None,
+                in_room: false,
+                status: &s,
+            };
             let frames = [
                 dashboard,
+                simple,
                 render::render_down(w, "cannot connect to /var/lib/publicompute/agent.sock: No such file", color),
                 render::render_logo(w, color),
                 render::render_intro(w, 40, color, Duration::from_millis(540)),
                 render::render_intro(w, 40, color, Duration::from_millis(2400)),
                 render::render_empty_chat("medium", w, color, None),
                 render::render_empty_chat("medium", w, color, Some(Duration::from_secs(7))),
+                render::render_welcome(&welcome_view, w, 40, "", color),
+                render::render_settings(&settings_view, w, 40, "", color),
+                render::render_lobby(&[], 0, false, "", w, 40, color),
+                render::render_join_code("PC-ABCD-EFGH", "", w, 40, color),
+                render::render_join_preview(&render::JoinPreviewView::default(), w, 40, false, "", color),
+                render::render_download_policy("I feel lucky", w, 40, "", color),
             ];
             for line in frames.iter().flatten() {
                 assert!(visible(line) <= w as usize, "width {w}: {line:?}");
@@ -172,7 +189,8 @@ fn empty_chat_eyes_follow_the_site_cycle() {
 fn render_fits_height_and_keeps_keys() {
     let lines = render::render(&sample(), 80, 6, 0, "", false);
     assert_eq!(lines.len(), 6);
-    assert_eq!(lines.last().unwrap(), "[U] use a model  [F] free card  [P] pause/resume  [C] chat link  [Q] quit");
+    let footer = lines[4..].join(" ");
+    assert!(footer.contains("[C] Chat") && footer.contains("[Q] Quit"), "{lines:?}");
     let notice = "downloading medium (20.8 GiB remaining), see publicompute status";
     let lines = render::render(&sample(), 80, 6, 0, notice, false);
     assert_eq!(lines.len(), 6);
@@ -191,7 +209,7 @@ fn render_shows_usage_without_credits() {
 }
 
 #[test]
-fn custom_section_fits_and_only_shows_distinct_downloads() {
+fn custom_section_fits_and_shows_downloads() {
     let download = json!({
         "room_id": "download-room", "repo": "owner/private-model", "model_id": "custom-model",
         "bytes": 1_u64 << 30, "total_bytes": 4_u64 << 30
@@ -221,35 +239,22 @@ fn custom_section_fits_and_only_shows_distinct_downloads() {
         assert!(!room.contains("Download"));
 
         data["custom_download"] = download.clone();
-        data["download"] = json!({
-            "id": "custom-model", "state": "downloading", "bytes": 1_u64 << 30, "total_bytes": 4_u64 << 30
-        });
-        let mirrored = assert_custom(&data);
-        assert!(mirrored.contains("Room       current-room"));
-        assert!(mirrored.contains("Model      owner/private-model"));
-        assert!(mirrored.contains("[███·······] 25% 1.0/4.0 GiB"), "{mirrored}");
-        assert_eq!(mirrored.matches("Download").count(), 1);
-        assert!(!mirrored.contains("download:"), "{mirrored}");
-
-        data["download"]["id"] = json!("standard-model");
-        let distinct = assert_custom(&data);
-        assert!(distinct.contains("download: standard-model 1.0/4.0 GiB"));
-        assert!(distinct.contains("[███·······] 25% 1.0/4.0 GiB"));
+        let dl = assert_custom(&data);
+        assert!(dl.contains("Room       current-room"));
+        assert!(dl.contains("Model      owner/private-model"));
+        assert!(dl.contains("[███·······] 25% 1.0/4.0 GiB"), "{dl}");
+        assert_eq!(dl.matches("Download").count(), 1);
 
         data["contribution"] = sample_json()["contribution"].clone();
         data["custom_download"]["repo"] = json!("");
         data["custom_download"]["total_bytes"] = json!(0);
-        data["download"] = json!({
-            "id": "custom-model", "state": "downloading", "bytes": 1_u64 << 30, "total_bytes": 0
-        });
         let unknown = assert_custom(&data);
         assert!(unknown.contains("Room       download-room"));
         assert!(unknown.contains("Model      custom-model"));
         assert!(unknown.contains("1.0 GiB (total unknown)"));
-        assert!(!unknown.contains('%') && !unknown.contains("download:"));
+        assert!(!unknown.contains('%'));
 
         data["custom_download"] = Value::Null;
-        data["download"] = Value::Null;
         let outside = serde_json::from_value(data).unwrap();
         assert_eq!(render::render(&outside, width, 40, 0, "", false), standard);
     }
@@ -333,6 +338,7 @@ fn dashboard_outside_a_room_keeps_the_standard_frame() {
         "  GPU        NVIDIA GeForce RTX 2080 SUPER",
         "  VRAM       6.0 / 8.0 GiB  [████████··]",
         "  Temp       62 °C",
+        "  Mode       Idle",
         "  Model      qwen3.5-9b",
         "  Chats      1 in progress",
         "  Chain      no",
@@ -342,7 +348,9 @@ fn dashboard_outside_a_room_keeps_the_standard_frame() {
         "  In service 71 h",
         "  Working    9 h",
         "",
-        "[U] use a model  [F] free card  [P] pause/resume  [C] chat link  [Q] quit",
+        "  Web UI: off (press [W] to open in browser)",
+        "",
+        "[C] Chat  [W] Web UI  [H] Home  [D] Models  [X] Settings  [P] Pause  [Q] Quit",
     ]);
 }
 
@@ -369,7 +377,7 @@ fn cleanup_banner_reserves_space_and_reports_visibility() {
         assert_eq!(frame.cleanup_model_fp, Some(status.pending_custom_cleanup[0].model_fp.as_str()));
         assert!(frame.rows.iter().all(|row| visible(row) <= usize::from(width)));
         let banner = frame.rows.iter().position(|row| row.contains("Custom chain ended.")).unwrap();
-        let keys = frame.rows.iter().position(|row| row.starts_with("[U]")).unwrap();
+        let keys = frame.rows.iter().position(|row| row.starts_with("[C] Chat")).unwrap();
         let prompt = frame.rows[banner..keys].iter().map(|row| row.trim()).collect::<Vec<_>>().join(" ");
         assert_eq!(prompt, "Custom chain ended. Delete 1.5 GiB downloaded for owner/private-model? [Y] delete [K] keep (+1 more)");
 
@@ -460,28 +468,11 @@ fn line_free_seat() {
 }
 
 #[test]
-fn line_warming_up() {
-    assert_eq!(line_of(&with_reason("WARMING_UP", false)), "Starting qwen3.5-9b — free seat shortly");
-}
-
-#[test]
-fn line_mode_free_chosen_and_automatic() {
-    let mut s = with_reason("MODE_FREE", false);
-    s.preference.mode = "free".into();
-    assert_eq!(line_of(&s), "Free card — serving qwen3.5-9b");
-    s.contribution.as_mut().unwrap().serving = None;
-    assert_eq!(line_of(&s), "Free card — waiting for work");
-    s.preference.mode = "use".into();
-    assert_eq!(line_of(&s), "Free card (automatic) — back to use at the next chat on qwen3.5-9b");
-}
-
-#[test]
 fn line_not_placed() {
     let mut s = with_reason("NOT_PLACED", false);
-    s.preference.model = Some("qwen3.6-35b-a3b".into());
     assert_eq!(
         line_of(&s),
-        "Serving qwen3.5-9b. The card was not placed in a chain of qwen3.6-35b-a3b"
+        "Serving qwen3.5-9b. The card was not placed in a chain"
     );
     s.contribution.as_mut().unwrap().detail =
         "this model is waiting for memory measurements before it can run in a chain".into();
@@ -523,18 +514,14 @@ fn line_unknown_reason_uses_detail() {
 }
 
 #[test]
-fn line_unverified_quality_account_missing() {
-    assert_eq!(line_of(&with_reason("UNVERIFIED", false)), "Serving, checks in progress — free seat after the first checks");
-    assert_eq!(line_of(&with_reason("BELOW_QUALITY", false)), "Serving below the speed threshold — no free seat on qwen3.5-9b");
-    assert_eq!(line_of(&with_reason("NO_ACCOUNT", false)), "Card without a linked user — link your user on the site");
-    assert_eq!(line_of(&with_reason("MODEL_MISSING", false)), "qwen3.5-9b is not installed on this PC");
-}
-
-#[test]
 fn line_no_contribution_status() {
     let mut s = sample();
     s.contribution = None;
     assert_eq!(line_of(&s), "Serving qwen3.5-9b");
+    s.loaded_model = None;
+    assert_eq!(line_of(&s), "Idle — join a room or choose I feel lucky");
+    s.preference.mode = "lucky".into();
+    assert_eq!(line_of(&s), "I feel lucky — waiting for a chain missing a GPU");
 }
 
 #[test]
@@ -545,23 +532,23 @@ fn capture_ui_preview() {
     active.contribution.as_mut().unwrap().serving = active.loaded_model.clone();
     active.contribution.as_mut().unwrap().in_chain = true;
     active.chain_id = Some("chain-012a".into());
-    let mut free = active.clone();
-    free.preference.mode = "free".into();
-    free.loaded_model = None;
-    free.active_leases = 0;
-    free.chain_id = None;
-    free.gpu.as_mut().unwrap().vram_used_bytes = 0;
-    let contribution = free.contribution.as_mut().unwrap();
+    let mut lucky = active.clone();
+    lucky.preference.mode = "lucky".into();
+    lucky.loaded_model = None;
+    lucky.active_leases = 0;
+    lucky.chain_id = None;
+    lucky.gpu.as_mut().unwrap().vram_used_bytes = 0;
+    let contribution = lucky.contribution.as_mut().unwrap();
     contribution.serving = None;
     contribution.free_seat = false;
     contribution.in_chain = false;
-    contribution.reason = "FREE_SEAT_REASON_MODE_FREE".into();
+    contribution.reason = String::new();
     let mut paused = active.clone();
     paused.paused = true;
     for width in [100, 60] {
         for (name, frame) in [
             ("SERVING", render::render(&active, width, 24, 0, "", false)),
-            ("FREE CARD", render::render(&free, width, 24, 0, "", false)),
+            ("LUCKY", render::render(&lucky, width, 24, 0, "", false)),
             ("PAUSED", render::render(&paused, width, 24, 0, "", false)),
             ("EMPTY CHAT", render::render_empty_chat("qwen3.6-35b-a3b", width, false, None)),
             ("LOGO", render::render_logo(width, false)),
@@ -761,8 +748,8 @@ fn blocked_agent_displays_update_reason_in_status_and_dashboard() {
     status["connected"] = json!(false);
     status["engine"] = json!("blocked");
     status["gpu_lost"] = json!(true);
-    status["update_required"] = json!("the coordinator requires agent version 0.5.0");
-    let expected = "Update required: the coordinator requires agent version 0.5.0 — run publicompute update";
+    status["update_required"] = json!("the coordinator requires agent version 0.6.0");
+    let expected = "Update required: the coordinator requires agent version 0.6.0 — run publicompute update";
     for (name, args) in [("blocked-default", vec![]), ("blocked-status", vec!["status".into()])] {
         let p = temp_socket(name);
         let rx = fake_agent(&p, json!({"ok": true, "status": status}));
@@ -796,12 +783,14 @@ fn an_available_update_is_shown_in_status_and_dashboard_but_not_for_a_blocked_ag
 }
 
 #[test]
-fn command_rejects_farm() {
-    let path = temp_socket("farm");
-    let err = command(&Socket::Explicit(path), &["farm".into()]).unwrap_err();
-    assert!(err.starts_with("unknown command"));
-    assert!(err.contains(" | free ["));
-    assert!(!err.contains("farm"));
+fn command_rejects_removed_legacy_commands() {
+    let path = temp_socket("legacy");
+    for removed in ["farm", "login", "logout", "use", "free"] {
+        let err = command(&Socket::Explicit(path.clone()), &[removed.into()]).unwrap_err();
+        assert!(err.starts_with("unknown command"), "{removed}: {err}");
+        assert!(err.contains(" | lucky ["), "{removed}: {err}");
+        assert!(!err.contains("login") && !err.contains("logout") && !err.contains(" | free ["), "{err}");
+    }
 }
 
 /// Serve one reply per connection, in order: pause and start ask for the
@@ -822,12 +811,12 @@ pub(crate) fn fake_agent_seq(path: &PathBuf, replies: Vec<Value>) -> mpsc::Recei
 }
 
 #[test]
-fn cleanup_keys_ignore_hidden_banner_and_model_picker() {
+fn cleanup_keys_ignore_hidden_banner_and_non_dashboard_screens() {
     let dir = tempfile::tempdir().unwrap();
     let socket = Socket::Explicit(dir.path().join("agent.sock"));
     let (tx, _) = mpsc::channel();
     let status = cleanup_status();
-    let mut tui = Tui { status: Some(status.clone()), ..Tui::default() };
+    let mut tui = Tui { status: Some(status.clone()), screen: crate::Screen::Dashboard, screen_initialized: true, ..Tui::default() };
     let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
     let hidden = render::render_dashboard(&status, 40, 1, 0, "", false);
     for c in ['y', 'Y', 'k', 'K'] {
@@ -836,17 +825,15 @@ fn cleanup_keys_ignore_hidden_banner_and_model_picker() {
     assert!(tui.cleaning.is_none());
     assert!(tui.notice.is_empty());
 
-    tui.picking.push(sock::LocalModel {
-        id: "medium".into(), quant: "Q4_K_M".into(), weights_sha256: None, state: None, loaded: false,
-    });
+    tui.screen = crate::Screen::WelcomeChoice;
     let shown = render::render_dashboard(&status, 80, 24, 0, "", false);
     assert!(shown.cleanup_model_fp.is_some());
     for c in ['y', 'Y', 'k', 'K'] {
         tui.key(&socket, &tx, key(c), shown.cleanup_model_fp);
     }
     assert!(tui.cleaning.is_none());
-    assert_eq!(tui.picking.len(), 1);
-    tui.picking.clear();
+    assert!(matches!(tui.screen, crate::Screen::WelcomeChoice));
+    tui.screen = crate::Screen::Dashboard;
     tui.key(&socket, &tx, KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL), shown.cleanup_model_fp);
     assert!(tui.cleaning.is_none());
 }
@@ -933,7 +920,7 @@ fn cleanup_completion_preserves_errors_and_marks_delete_timeout_uncertain() {
 }
 
 #[test]
-fn disconnect_clears_the_picker_and_offline_keys_ignore_stale_choices() {
+fn disconnect_clears_pending_switch_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -941,60 +928,270 @@ fn disconnect_clears_the_picker_and_offline_keys_ignore_stale_choices() {
     let socket = Socket::Explicit(path);
     let (tx, _) = mpsc::channel();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-    let model = sock::LocalModel {
-        id: "medium".into(), quant: "Q4_K_M".into(), weights_sha256: None, state: None, loaded: false,
-    };
     let mut tui = Tui {
         status: Some(sample()),
         status_generation: 1,
-        picking: vec![model.clone()],
-        pending_switch: Some(model.clone()),
+        screen: crate::Screen::Dashboard,
+        screen_initialized: true,
         ..Tui::default()
     };
     tui.clear_status();
     assert!(tui.status.is_none());
     assert_eq!(tui.status_generation, 2);
-    assert!(tui.picking.is_empty());
-    assert!(tui.pending_switch.is_none());
 
-    for code in [KeyCode::Enter, KeyCode::Char('1'), KeyCode::Char('Q')] {
-        tui.picking = vec![model.clone()];
-        assert_eq!(tui.key(&socket, &tx, key(code), None), code == KeyCode::Char('Q'));
-        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!tui.key(&socket, &tx, key(KeyCode::Char('Q')), None));
+    assert!(tui.confirm_quit);
+    assert!(tui.notice.contains("Enter"), "{}", tui.notice);
+    assert!(tui.key(&socket, &tx, key(KeyCode::Enter), None));
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn quit_requires_enter_confirmation_except_ctrl_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = Socket::Explicit(dir.path().join("agent.sock"));
+    let (tx, _) = mpsc::channel();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut tui = Tui::default();
+    tui.set_status(sample());
+
+    // Dashboard: Q asks for confirmation, N cancels cleanly, Q + Enter exits.
+    assert!(!tui.key(&socket, &tx, key(KeyCode::Char('q')), None));
+    assert!(tui.confirm_quit);
+    assert!(tui.notice.contains("Enter"), "{}", tui.notice);
+    assert!(!tui.key(&socket, &tx, key(KeyCode::Char('n')), None));
+    assert!(!tui.confirm_quit);
+    assert!(tui.notice.is_empty());
+
+    assert!(!tui.key(&socket, &tx, key(KeyCode::Char('q')), None));
+    assert!(tui.confirm_quit);
+    assert!(tui.key(&socket, &tx, key(KeyCode::Enter), None));
+
+    // Home: Q asks for confirmation, Esc cancels without leaving Home, Ctrl+C exits immediately.
+    let mut tui = Tui { screen: crate::Screen::WelcomeChoice, screen_initialized: true, status: Some(sample()), ..Tui::default() };
+    assert!(!tui.key(&socket, &tx, key(KeyCode::Char('q')), None));
+    assert!(tui.confirm_quit);
+    assert!(tui.notice.contains("Enter"), "{}", tui.notice);
+    assert!(!tui.key(&socket, &tx, key(KeyCode::Esc), None));
+    assert!(!tui.confirm_quit);
+    assert!(tui.notice.is_empty());
+    assert!(matches!(tui.screen, crate::Screen::WelcomeChoice));
+
+    assert!(tui.key(&socket, &tx, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), None));
+}
+
+#[test]
+fn home_and_settings_navigation_work_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = Socket::Explicit(dir.path().join("agent.sock"));
+    let (tx, _) = mpsc::channel();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut tui = Tui::default();
+    let mut status = sample();
+    status.contribution.as_mut().unwrap().effective_mode = "custom".into();
+    tui.set_status(status);
+    assert!(matches!(tui.screen, crate::Screen::Dashboard));
+
+    // [M] and [H] jump directly to Home even when inside a room.
+    tui.key(&socket, &tx, key(KeyCode::Char('m')), None);
+    assert!(matches!(tui.screen, crate::Screen::WelcomeChoice));
+    tui.key(&socket, &tx, key(KeyCode::Char('d')), None);
+    assert!(matches!(tui.screen, crate::Screen::Dashboard));
+    tui.key(&socket, &tx, key(KeyCode::Char('h')), None);
+    assert!(matches!(tui.screen, crate::Screen::WelcomeChoice));
+
+    // [X] opens Settings and [Esc] returns to Home.
+    tui.key(&socket, &tx, key(KeyCode::Char('x')), None);
+    assert!(matches!(tui.screen, crate::Screen::Settings));
+    tui.key(&socket, &tx, key(KeyCode::Esc), None);
+    assert!(matches!(tui.screen, crate::Screen::WelcomeChoice));
+
+    // [5] opens Downloaded models and [Esc] returns to Home.
+    tui.key(&socket, &tx, key(KeyCode::Char('5')), None);
+    assert!(matches!(tui.screen, crate::Screen::DiskManager { back: crate::ReturnScreen::Home, .. }));
+    tui.key(&socket, &tx, key(KeyCode::Esc), None);
+    assert!(matches!(tui.screen, crate::Screen::WelcomeChoice));
+
+    // [6] stays on Home and sets a browser-opening notice without exposing the URL.
+    tui.key(&socket, &tx, key(KeyCode::Char('6')), None);
+    assert!(matches!(tui.screen, crate::Screen::WelcomeChoice));
+    assert!(!tui.notice.is_empty(), "expected non-empty notice");
+    assert!(!tui.notice.contains("ko-fi.com"), "notice should not expose URL: {}", tui.notice);
+
+    // [X] from Dashboard returns to Dashboard.
+    tui.key(&socket, &tx, key(KeyCode::Char('d')), None);
+    tui.key(&socket, &tx, key(KeyCode::Char('x')), None);
+    assert!(matches!(tui.screen, crate::Screen::Settings));
+    tui.key(&socket, &tx, key(KeyCode::Esc), None);
+    assert!(matches!(tui.screen, crate::Screen::Dashboard));
+}
+
+#[test]
+fn new_tui_screens_fit_40_80_120_and_show_official_badge_lucky_and_background_download() {
+    let mut status = sample();
+    status.preference.mode = "lucky".into();
+    let c = status.contribution.as_mut().unwrap();
+    c.effective_mode = "lucky".into();
+    c.free_seat = false;
+    c.reason = String::new();
+    status.background_download = Some(BackgroundDownload {
+        model_id: "qwen4-35b-a3b".into(),
+        bytes: 10 << 30,
+        total_bytes: 34 << 30,
+        paused_for_inference: true,
+    });
+    assert!(status_line(&status).0.contains("I feel lucky"));
+    assert!(status_text(&status, 0).contains("paused during inference"));
+
+    let hw = render::HardwareSummary::from_status(&status);
+    let lobby_items = vec![render::LobbyItem {
+        id: "cr_open".into(),
+        model: "qwen4-35b-a3b".into(),
+        region: "EU".into(),
+        status: "chain -1 (ready!)".into(),
+        missing: "1 GPU".into(),
+        vram_ram: "12 GiB + RAM".into(),
+        est_tok_s: "~24.0 tok/s".into(),
+        note: "fast eu node".into(),
+        official: true,
+    }];
+    let preview = render::JoinPreviewView {
+        room_id: "cr_open".into(),
+        model: "Qwen4-35B-A3B".into(),
+        arch: "qwen4exp".into(),
+        license: "Apache 2.0".into(),
+        ctx: "65536 tokens".into(),
+        memory_mode: "VRAM + RAM offload".into(),
+        room_status: "0 active, 1 queued — forms chain now!".into(),
+        forms_chain_now: true,
+        slice_text: "layers 20-39 (tail)".into(),
+        size_text: "~10.4 GiB slice / ~20.8 GiB full".into(),
+        hw_check: "12 GiB VRAM (ok)".into(),
+        net_check: "26 ms (limit 60 ms), 300 Mbit/s".into(),
+        estimate: "~24.5 tok/s (1 user) / ~18.2 tok/s (full)".into(),
+        responsibility: "Members are responsible for the license.".into(),
+    };
+    let wizard = render::WizardView {
+        step: 0,
+        listed: true,
+        lobby_note: "EU team".into(),
+        ctx: "64k".into(),
+        max_rtt: 60,
+        ram_offload: true,
+        download_policy: "full".into(),
+        ..Default::default()
+    };
+    let disk = render::DiskView {
+        policy: "full".into(),
+        entries: vec![
+            "[FULL] org/full-model  10.4 GiB  active".into(),
+            "[SLICE layers 0-8] org/repo  1.5 GiB  pending".into(),
+        ],
+        selected: 0,
+    };
+    let room_panel = render::RoomPanelView {
+        room_id: "cr_open".into(),
+        model: "qwen4-35b-a3b".into(),
+        role: "creator".into(),
+        limits: "max_rtt=60ms".into(),
+        chains: vec!["ch-1 [EU]: ready (1/4 seats)".into()],
+        queue: "1 member (1 card)".into(),
+        members: vec!["node-1 (creator) (you)".into()],
+        last_code: Some("PC-ABCD-EFGH".into()),
+        confirm_leave: true,
+    };
+
+    for width in [40u16, 80, 120] {
+        let dash = render::render(&status, width, 40, 0, "", false);
+        let dash_joined = dash.iter().flat_map(|r| r.split_whitespace()).collect::<Vec<_>>().join(" ");
+        assert!(dash_joined.contains("I feel lucky"), "width {width}: {dash:?}");
+        assert!(dash_joined.contains("paused during inference"), "width {width}: {dash:?}");
+
+        let welcome_view = render::WelcomeView {
+            hw: hw.clone(),
+            warnings: &[],
+            active_summary: Some("qwen4-35b-a3b (Ready)"),
+            in_room: true,
+            ui_mode: render::UiMode::Simple,
+            serve_url: Some("http://127.0.0.1:8421/ui"),
+        };
+        let welcome = render::render_welcome(&welcome_view, width, 24, "", false);
+        let welcome_joined = welcome.join("\n");
+        assert!(welcome_joined.contains("[1] Browse lobby") && welcome_joined.contains("[4] I feel lucky"), "{welcome_joined}");
+        assert!(welcome_joined.contains("[5] Downloaded models"), "{welcome_joined}");
+        assert!(welcome_joined.contains("[6] Support / Donate"), "{welcome_joined}");
+        assert!(!welcome_joined.contains("ko-fi.com"), "Home should hide donate URL: {welcome_joined}");
+        assert!(welcome_joined.contains("[1-6] Choose"), "{welcome_joined}");
+        assert!(!welcome_joined.contains("Qwen4 public"), "{welcome_joined}");
+
+        let lobby = render::render_lobby(&lobby_items, 0, false, "", width, 24, false);
+        assert!(lobby.iter().any(|r| r.contains("[OFFICIAL]")), "width {width}: {lobby:?}");
+
+        let mut room_status = status.clone();
+        room_status.contribution.as_mut().unwrap().effective_mode = "custom".into();
+        let room_dash = render::render(&room_status, width, 40, 0, "", false);
+        assert!(room_dash.iter().any(|r| r.contains("[R] Room")), "width {width}: {room_dash:?}");
+        assert!(!dash.iter().any(|r| r.contains("[R] Room")), "width {width}: {dash:?}");
+
+        let simple_dash = render::render_dashboard_mode(
+            &room_status, render::UiMode::Simple, Some("http://127.0.0.1:8421/ui"), width, 24, 0, "", false,
+        ).rows;
+        assert!(simple_dash.iter().any(|r| r.contains("[ON]")), "width {width}: {simple_dash:?}");
+
+        let settings_view = render::SettingsView {
+            ui_mode: render::UiMode::Expert,
+            download_policy: "full",
+            paused: false,
+            serve_url: Some("http://127.0.0.1:8421/ui"),
+            in_room: true,
+            status: &room_status,
+        };
+        let settings = render::render_settings(&settings_view, width, 30, "", false);
+        let disk_rows = render::render_disk_manager(&disk, width, 24, "", false);
+        let disk_joined = disk_rows.join("\n");
+        assert!(disk_joined.contains("[FULL]") && disk_joined.contains("[SLICE layers 0-8]"), "{disk_joined}");
+
+        for screen in [
+            dash,
+            room_dash,
+            simple_dash,
+            welcome,
+            settings,
+            lobby,
+            render::render_join_code("PC-ABCD-EFGH", "", width, 24, false),
+            render::render_join_preview(&preview, width, 30, false, "", false),
+            render::render_new_chain_wizard(&wizard, width, 24, "", false),
+            render::render_download_policy("I feel lucky", width, 24, "", false),
+            render::render_room_panel(&room_panel, width, 30, "", false),
+            disk_rows,
+        ] {
+            assert!(screen.iter().all(|row| visible(row) <= usize::from(width)), "width {width}: {screen:?}");
+        }
     }
 }
 
 #[test]
-fn custom_room_blocks_preferences_and_an_open_model_picker() {
-    let path = temp_socket("room-picker");
-    let requests = fake_agent(&path, json!({"ok": true, "models": [{"id":"medium", "quant":"Q4_K_M"}]}));
-    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-    let (tx, _) = mpsc::channel();
-    let mut tui = Tui::default();
-    tui.set_status(sample());
-    tui.key(&Socket::Explicit(path), &tx, key(KeyCode::Char('u')), None);
-    assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap(), json!({"op":"models"}));
-    assert_eq!(tui.picking.len(), 1);
-    let models = tui.picking.clone();
+fn readiness_warnings_and_tok_s_format_behave_as_specified() {
+    let mut s = sample();
+    assert!(s.readiness_warnings().is_empty());
 
-    let path = temp_socket("room-no-preference");
-    let listener = UnixListener::bind(&path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let socket = Socket::Explicit(path);
-    let mut status = sample();
-    status.contribution.as_mut().unwrap().effective_mode = "custom".into();
-    tui.set_status(status);
-    for code in [KeyCode::Enter, KeyCode::Char('1')] {
-        tui.picking = models.clone();
-        tui.key(&socket, &tx, key(code), None);
-        assert!(tui.picking.is_empty());
-        assert!(tui.notice.contains("publicompute use <model>"));
-    }
-    for (c, command) in [('u', "use <model>"), ('U', "use <model>"), ('f', "free"), ('F', "free")] {
-        tui.key(&socket, &tx, key(KeyCode::Char(c)), None);
-        assert!(tui.notice.contains(&format!("publicompute {command}")));
-    }
-    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    s.gpu = None;
+    s.network = Some(Network {
+        download_bits_per_sec: 45_000_000,
+        upload_bits_per_sec: 120_000_000,
+        bandwidth_measured_at: Some(100),
+        coordinator_rtt_micros: Some(85_000),
+    });
+    let w = s.readiness_warnings();
+    assert_eq!(w.len(), 3, "{w:?}");
+    assert!(w[0].contains("GPU unavailable"));
+    assert!(w[1].contains("45/120 Mbit/s"));
+    assert!(w[2].contains("85 ms"));
+
+    let equal = RoomLimits { est_tok_s_one_user: 12.0, est_tok_s_full: 12.02, ..Default::default() };
+    assert_eq!(equal.estimate_text(), "12.0 tok/s per user");
+    let diff = RoomLimits { est_tok_s_one_user: 24.5, est_tok_s_full: 10.2, ..Default::default() };
+    assert_eq!(diff.estimate_text(), "24.5 tok/s solo, 10.2 tok/s per user when full");
 }
 
 fn status_with_pause(paused: bool) -> Value {
@@ -1126,16 +1323,19 @@ fn version_succeeds_without_an_agent() {
 }
 
 #[test]
-fn status_displays_model_progress_and_failure() {
+fn status_displays_custom_download_progress() {
     let mut status = sample_json();
-    status["download"] = json!({"id":"medium", "state":"downloading", "bytes":1073741824_u64, "total_bytes":2147483648_u64});
-    let s: Status = serde_json::from_value(status.clone()).unwrap();
-    assert_eq!(s.download_line().as_deref(), Some("download: medium 1.0/2.0 GiB"));
-    assert!(render::render(&s, 80, 30, 0, "", false).iter().any(|line| line.contains("download: medium 1.0/2.0 GiB")));
-    status["download"]["state"] = json!("failed");
-    status["download"]["error"] = json!("SHA-256 mismatch");
+    status["custom_download"] = json!({
+        "model_id": "custom-1",
+        "repo": "org/repo",
+        "room_id": "cr_1",
+        "bytes": 1073741824_u64,
+        "total_bytes": 2147483648_u64
+    });
     let s: Status = serde_json::from_value(status).unwrap();
-    assert_eq!(s.download_line().as_deref(), Some("! download: medium failed: SHA-256 mismatch"));
+    let text = status_text(&s, 0);
+    assert!(text.contains("custom download: custom-1 1.0/2.0 GiB"), "{text}");
+    assert!(render::render(&s, 80, 30, 0, "", false).iter().any(|line| line.contains("50% 1.0/2.0 GiB")));
 }
 
 #[test]
@@ -1167,4 +1367,70 @@ fn status_text_and_tui_show_room_chains_and_queue_when_present() {
         assert!(rendered.contains("Chains") && rendered.contains("2 active"), "{rendered}");
         assert!(rendered.contains("Queue") && rendered.contains("#2 of 3"), "{rendered}");
     }
+}
+
+#[test]
+fn wizard_step_3_shows_max_rtt_recommendation_without_clamping() {
+    for rtt in [60u32, 120] {
+        let view = render::WizardView {
+            step: 2,
+            max_rtt: rtt,
+            ram_offload: true,
+            ..Default::default()
+        };
+        let step3 = render::render_new_chain_wizard(&view, 80, 24, "", false).join("\n");
+        assert!(
+            step3.contains(&format!("Max RTT    {rtt} ms  (recommended: < 30 ms for best speed)")),
+            "{step3}"
+        );
+        let confirm = render::WizardView { step: 5, ..view };
+        let step6 = render::render_new_chain_wizard(&confirm, 80, 24, "", false).join("\n");
+        assert!(step6.contains(&format!("Max RTT    {rtt} ms")), "{step6}");
+        assert!(!step6.contains("recommended: < 30 ms"), "{step6}");
+    }
+}
+
+#[test]
+fn direct_p2p_blocked_surfaces_warning_in_status_and_dashboards() {
+    let default_msg =
+        "Direct P2P (UDP hole-punching) failed — relay data-plane is disabled, so this node cannot join Chains.";
+
+    // Healthy status stays uncluttered.
+    let healthy = sample();
+    assert_eq!(healthy.direct_p2p_warning(), None);
+    assert!(!status_text(&healthy, 0).contains("Direct P2P"));
+    let healthy_dash = render::render(&healthy, 80, 40, 0, "", false).join("\n");
+    assert!(!healthy_dash.contains("Direct P2P"));
+
+    // Flag-based failure falls back to the UDP hole-punching message and beats active seat text.
+    let mut blocked_json = sample_json();
+    blocked_json["direct_p2p_blocked"] = json!(true);
+    let blocked: Status = serde_json::from_value(blocked_json).unwrap();
+    assert_eq!(status_line(&blocked), (default_msg.into(), Tone::Warn));
+    let cli = status_text(&blocked, 0);
+    assert!(cli.contains(&format!("! {default_msg}")), "{cli}");
+    assert!(cli.lines().any(|line| line == "Direct P2P: blocked"), "{cli}");
+
+    for ui_mode in [render::UiMode::Simple, render::UiMode::Expert] {
+        let rows = render::render_dashboard_mode(&blocked, ui_mode, None, 100, 30, 0, "", false).rows;
+        let joined = rows.iter().flat_map(|r| r.split_whitespace()).collect::<Vec<_>>().join(" ");
+        assert!(joined.contains("UDP hole-punching"), "{ui_mode:?}: {joined}");
+        assert!(rows.iter().any(|r| r.contains("Direct P2P") && r.contains("blocked")), "{ui_mode:?}: {rows:?}");
+    }
+
+    // `nat_class: "blocked"` with an explicit reason sanitizes control chars and preserves fatal precedence.
+    let mut nat_json = sample_json();
+    nat_json["nat_class"] = json!("blocked");
+    nat_json["direct_p2p_reason"] = json!("UDP port blocked\ncheck router");
+    let nat: Status = serde_json::from_value(nat_json.clone()).unwrap();
+    assert_eq!(status_line(&nat), (r"UDP port blocked\ncheck router".into(), Tone::Warn));
+    assert!(status_text(&nat, 0).contains("Direct P2P: blocked"), "{:?}", status_text(&nat, 0));
+
+    nat_json["connected"] = json!(false);
+    let offline: Status = serde_json::from_value(nat_json).unwrap();
+    assert_eq!(status_line(&offline).0, "Not connected to the coordinator — retrying");
+    let offline_cli = status_text(&offline, 0);
+    assert!(offline_cli.contains(r"! Direct P2P: blocked — UDP port blocked\ncheck router"), "{offline_cli}");
+    let offline_dash = render::render(&offline, 100, 30, 0, "", false).join("\n");
+    assert!(offline_dash.contains(r"! Direct P2P: UDP port blocked\ncheck router"), "{offline_dash}");
 }

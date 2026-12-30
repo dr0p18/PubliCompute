@@ -58,14 +58,14 @@ echo "== 2. fork build (CUDA, shared libs)"
 # Driver 535 can load speed-compressed CUDA code. Size compression needs a newer driver.
 # Use the same AVX2 baseline on every build machine.
 cmake -S "$B/llama-src" -B "$B/llama-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF -DCMAKE_CUDA_ARCHITECTURES="75;86;89;120" -DBUILD_SHARED_LIBS=ON \
+    -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF -DCMAKE_CUDA_ARCHITECTURES="75;86;89;120" -DBUILD_SHARED_LIBS=ON \
     -DGGML_CUDA_COMPRESSION_MODE=speed \
     -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
     -DGGML_AVX_VNNI=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF \
     -DGGML_AMX_TILE=OFF -DGGML_AMX_INT8=OFF -DGGML_AMX_BF16=OFF \
     -DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3 \
     -DCMAKE_CUDA_FLAGS=-Xcompiler=-march=x86-64-v3 \
-    -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF \
     -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-shlib-undefined"
 # Check what the fork passes to the compilers before starting the build.
 LC_ALL=C awk '
@@ -99,7 +99,7 @@ LC_ALL=C awk '
 ' "$B/llama-build/build.ninja" "$B/llama-build/CMakeFiles/rules.ninja" >&2
 # The build image lacks the NVIDIA driver. Permit unresolved references to
 # its shared library at link time because the installed driver supplies it.
-cmake --build "$B/llama-build" --target llama-server llama ggml ggml-base ggml-cpu ggml-cuda -j"$(nproc)"
+cmake --build "$B/llama-build" --target llama ggml ggml-base ggml-cpu ggml-cuda -j"$(nproc)"
 LLAMA_BIN="$B/llama-build/bin"
 
 echo "== 3. rust binaries"
@@ -120,9 +120,8 @@ cp tools/install/publicompute-agent.service tools/install/uninstall.sh "$PKG/sha
 # publicompute update runs this installer from the installed package.
 cp install.sh "$PKG/share/install.sh"
 cp "$B/target/release/publicompute-agent" "$B/target/release/publicompute-stage" "$B/target/release/publicompute" "$PKG/bin/"
-cp "$LLAMA_BIN/llama-server" "$PKG/bin/"
-# Preserve library symlink chains so SONAMEs resolve to the bundled binaries.
-cp -a "$LLAMA_BIN"/lib*.so* "$PKG/lib/"
+# Preserve library symlink chains for only the engine libraries used by publicompute-stage.
+cp -a "$LLAMA_BIN"/libllama.so* "$LLAMA_BIN"/libggml*.so* "$PKG/lib/"
 # Copy runtime libraries under their SONAMEs so the dynamic linker can find them.
 CUDA_LIB=/usr/local/cuda/lib64
 for l in libcudart libcublas libcublasLt; do

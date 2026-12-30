@@ -1,6 +1,5 @@
 // Shared types used in enrollment, work assignments, and status messages.
-// Money uses integer millionths of a currency unit. Hashes travel as raw bytes,
-// so a SHA-256 field carries 32 bytes.
+// Hashes travel as raw bytes, so a SHA-256 field carries 32 bytes.
 syntax = "proto3";
 
 package publicompute.common.v1;
@@ -54,11 +53,6 @@ message ModelRef {
 message LayerRange {
   uint32 first = 1;
   uint32 last = 2;
-}
-
-message Money {
-  int64 micros = 1;
-  string currency = 2;
 }
 
 message ProtocolVersion {

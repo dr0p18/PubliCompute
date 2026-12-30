@@ -1,8 +1,8 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7c32141c2 100644
+index b565bcd..f29c392 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -338,6 +338,7 @@ struct server_slot {
+@@ -404,6 +404,7 @@ struct server_slot {
      size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
  
      std::vector<completion_token_output> generated_token_probs;
@@ -10,7 +10,7 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
  
      bool has_next_token = true;
      bool has_new_line   = false;
-@@ -346,6 +347,7 @@ struct server_slot {
+@@ -412,6 +413,7 @@ struct server_slot {
      stop_type stop;
  
      std::string stopping_word;
@@ -18,23 +18,23 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
  
      // state
      slot_state state = SLOT_STATE_IDLE;
-@@ -449,6 +451,7 @@ struct server_slot {
+@@ -535,6 +537,7 @@ struct server_slot {
          truncated      = false;
          stop           = STOP_TYPE_NONE;
          stopping_word  = "";
 +        stop_text_withheld = false;
          n_sent_text    = 0;
  
-         if (can_speculate()) {
-@@ -458,6 +461,7 @@ struct server_slot {
+         id_slot_donor  = -1;
+@@ -549,6 +552,7 @@ struct server_slot {
          }
          generated_tokens.clear();
          generated_token_probs.clear();
 +        n_pending_utf8 = 0;
          json_schema = json();
  
-         task_prev = std::move(task);
-@@ -2134,54 +2138,71 @@ private:
+         preempt_tokens.clear();
+@@ -2403,54 +2407,71 @@ private:
          return true;
      }
  
@@ -128,7 +128,7 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
          }
  
          // if context shifting is disabled, make sure that we don't run out of context
-@@ -2251,7 +2272,7 @@ private:
+@@ -2524,7 +2545,7 @@ private:
              }
          }
  
@@ -137,7 +137,7 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
              slot.stop           = STOP_TYPE_EOS;
              slot.has_next_token = false;
  
-@@ -2361,7 +2382,9 @@ private:
+@@ -2634,7 +2655,9 @@ private:
          if (is_begin) {
              res->is_begin = true;
          } else {
@@ -148,7 +148,7 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
              res->tokens.assign(1, tkn.tok);
          }
  
-@@ -2401,6 +2424,26 @@ private:
+@@ -2674,6 +2697,26 @@ private:
      }
  
      void send_final_response(server_slot & slot) {
@@ -175,7 +175,7 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
          auto res = std::make_unique<server_task_result_cmpl_final>();
  
          res->id      = slot.task->id;
-@@ -2432,6 +2475,7 @@ private:
+@@ -2705,6 +2748,7 @@ private:
          res->n_tokens_cached       = slot.prompt.n_tokens();
          res->has_new_line          = slot.has_new_line;
          res->stopping_word         = slot.stopping_word;
@@ -183,7 +183,7 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
          res->stop                  = slot.stop;
          res->post_sampling_probs   = slot.task->params.post_sampling_probs;
  
-@@ -2444,7 +2488,10 @@ private:
+@@ -2717,7 +2761,10 @@ private:
  
          // populate res.probs_output
          if (slot.task->params.sampling.n_probs > 0) {
@@ -195,7 +195,7 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
                  const llama_tokens stop_word_toks = common_tokenize(ctx_tgt, slot.stopping_word, false);
  
                  size_t safe_offset = std::min(slot.generated_token_probs.size(), stop_word_toks.size());
-@@ -5003,16 +5050,13 @@ private:
+@@ -5484,16 +5531,13 @@ private:
                  n_accepted_per_pos[i]++;
              }
  
@@ -217,7 +217,7 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
                  completion_token_output result;
  
                  result.tok          = ids[i];
-@@ -5027,6 +5071,13 @@ private:
+@@ -5508,6 +5552,13 @@ private:
                  slot.stats.n_gen += 1;
  
                  if (!process_token(result, slot)) {
@@ -231,7 +231,7 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
                      slot.print_timings();
                      send_final_response(slot);
                      slot.release();
-@@ -5035,6 +5086,7 @@ private:
+@@ -5516,6 +5567,7 @@ private:
                  }
              }
  
@@ -240,10 +240,10 @@ index d6be6561b03df6099866945530db15653005f941..57d632cc23ac7e65e65c10d3571d4ae7
  
              SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
 diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
-index 54c4ae5f684faba9f2c95dbe0b21d11167e9489c..4ecc2bf5b71e89591088eb9fb511d2397806e0f6 100644
+index eb668d8..ff421b3 100644
 --- a/tools/server/server-task.cpp
 +++ b/tools/server/server-task.cpp
-@@ -348,6 +348,9 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
+@@ -358,6 +358,9 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
          {"tokens_cached",       n_tokens_cached},
          {"timings",             stats.to_json()},
      };
@@ -254,10 +254,10 @@ index 54c4ae5f684faba9f2c95dbe0b21d11167e9489c..4ecc2bf5b71e89591088eb9fb511d239
          res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
      }
 diff --git a/tools/server/server-task.h b/tools/server/server-task.h
-index 865b4c94c7e4692656d82dae36d232cfea9daa9c..eb64e584c7c6d89cf0172087ab57e8b131d049aa 100644
+index e32d2a8..15d1f13 100644
 --- a/tools/server/server-task.h
 +++ b/tools/server/server-task.h
-@@ -425,6 +425,7 @@ struct server_task_result_cmpl_final : server_task_result {
+@@ -438,6 +438,7 @@ struct server_task_result_cmpl_final : server_task_result {
      int32_t n_tokens_cached;
      bool has_new_line;
      std::string stopping_word;

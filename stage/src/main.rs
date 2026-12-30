@@ -25,6 +25,7 @@ Commands:
   compare-experts A B
                     Compare router traces written by --log-experts. Each
                     argument may be a comma-separated list of trace files.
+  probe-pcie         Measure sustained host-to-device PCIe bandwidth in bytes/sec (0 if unavailable).
 
 Common options:
   --model FILE                  Full GGUF file.
@@ -110,6 +111,13 @@ Speculative decoding:
   --mtp-model FILE              Tail: load the draft block from a separate GGUF.
   --mtp                         Tail: load an MTP block from the GGUF. The tail can propose up
                                 to --draft-max-tokens tokens using the recurrent draft context.
+  --offload-experts-cpu         Offload routed MoE expert tensors (ffn_*_exps) to host RAM.
+  --offload-experts-cpu-layers START-END
+                                Offload routed MoE expert tensors for trunk layers [START, END) to host RAM.
+  --moe-cache-mib N             Shared VRAM budget in MiB for the dynamic MoE expert cache (default 0, disabled).
+  --moe-cache-cpu-share F       Fraction [0.0, 1.0] of MoE cache misses computed on CPU (default 0.0).
+  --ssd-streaming               Stream cold routed MoE experts from disk using direct I/O.
+  --ram-expert-cache-mib N      RAM tier budget in MiB for cold MoE experts with --ssd-streaming (default 0, disabled).
 
 Stage links:
   --hello-timeout-s N           Handshake timeout (default 10 s).
@@ -156,7 +164,7 @@ fn parse(v: &[String]) -> Result<Args, String> {
     let mut i = 0;
     while i < v.len() {
         if let Some(k) = v[i].strip_prefix("--") {
-            if matches!(k, "identical-tokens" | "bit-identical" | "log-llama" | "all-positions" | "verifier-mode" | "test-state-int8" | "mtp" | "service-pipe" | "stop-on-stdin-eof") {
+            if matches!(k, "identical-tokens" | "bit-identical" | "log-llama" | "all-positions" | "verifier-mode" | "test-state-int8" | "mtp" | "offload-experts-cpu" | "ssd-streaming" | "service-pipe" | "stop-on-stdin-eof") {
                 m.insert(k.to_string(), String::new());
                 i += 1;
                 continue;
@@ -176,7 +184,7 @@ fn parse(v: &[String]) -> Result<Args, String> {
                     | "input-format" | "index" | "listen" | "head-token" | "reconnect-grace-s"
                     | "reserve-timeout-s" | "idle-timeout-s" | "park-ttl-s" | "park-grace-s" | "dump-activations-dir" | "dump-activations-max-mib" | "test-conv-error" | "test-pilot"
                     | "tolerance" | "conversations" | "g-max" | "stages" | "shares" | "latency-ms" | "min-per-conv"
-                    | "exclude-g" | "json"
+                    | "exclude-g" | "json" | "offload-experts-cpu-layers" | "moe-cache-mib" | "moe-cache-cpu-share" | "ram-expert-cache-mib"
             ) {
                 return Err(format!("unknown option --{k}"));
             }
@@ -197,6 +205,12 @@ fn parse(v: &[String]) -> Result<Args, String> {
     if args.m.contains_key("mtp") && args.m.contains_key("mtp-model") {
         return Err("--mtp and --mtp-model are mutually exclusive".into());
     }
+    if args.m.contains_key("offload-experts-cpu") && args.m.contains_key("offload-experts-cpu-layers") {
+        return Err("--offload-experts-cpu and --offload-experts-cpu-layers are mutually exclusive".into());
+    }
+    // Validate mutually exclusive flags, 3-tier MoE cache, and KV cache before opening any model.
+    let offload = args.experts_cpu_offload()?;
+    publicompute_stage::offload::validate_moe_cache(args.moe_cache_config()?, offload)?;
     if args.num("slots", 1_u32)? == 0 {
         return Err("--slots must be positive".into());
     }
@@ -214,6 +228,34 @@ impl Args {
         } else {
             self.m.contains_key("mtp").then_some("--mtp")
         }
+    }
+
+    fn experts_cpu_offload(&self) -> Result<publicompute_stage::offload::ExpertsCpuOffload, String> {
+        use publicompute_stage::offload::{parse_layer_range_arg, ExpertsCpuOffload};
+        if self.m.contains_key("offload-experts-cpu") {
+            Ok(ExpertsCpuOffload::AllTrunk)
+        } else if let Some(raw) = self.text("offload-experts-cpu-layers") {
+            let (start, end) = parse_layer_range_arg(raw)?;
+            Ok(ExpertsCpuOffload::LayerRange { start, end })
+        } else {
+            Ok(ExpertsCpuOffload::None)
+        }
+    }
+
+    fn moe_cache_config(&self) -> Result<publicompute_stage::offload::MoeCacheConfig, String> {
+        let size_mib: u32 = self.num("moe-cache-mib", 0)?;
+        let cpu_share = match self.text("moe-cache-cpu-share") {
+            Some(raw) => publicompute_stage::offload::parse_moe_cache_cpu_share(raw)?,
+            None => 0.0,
+        };
+        let ssd_streaming = self.m.contains_key("ssd-streaming");
+        let ram_size_mib: u32 = self.num("ram-expert-cache-mib", 0)?;
+        Ok(publicompute_stage::offload::MoeCacheConfig {
+            size_mib,
+            cpu_share,
+            ssd_streaming,
+            ram_size_mib,
+        })
     }
 
     fn text(&self, k: &str) -> Option<&str> {
@@ -324,7 +366,7 @@ mod execution {
         Ok(())
     }
 
-    fn engine(a: &Args, slots: u32) -> Result<Engine, String> {
+    fn engine(a: &Args, slots: u32, all_logits: bool) -> Result<Engine, String> {
         publicompute_stage::engine::set_llama_logging(a.m.contains_key("log-llama"));
         Engine::load(&EngineOptions {
             model: a.richiesto("model")?,
@@ -342,6 +384,9 @@ mod execution {
             mtp: a.m.contains_key("mtp"),
             mtp_model: a.text("mtp-model").map(String::from),
             cache: a.cache()?,
+            offload_experts_cpu: a.experts_cpu_offload()?,
+            moe_cache: a.moe_cache_config()?,
+            all_logits,
         })
     }
 
@@ -454,7 +499,7 @@ mod execution {
         } else {
             Some(HeadLinks { next: a.richiesto("next")?, ascolta_token: a.richiesto("listen-token")? })
         };
-        let m = engine(a, slots)?;
+        let m = engine(a, slots, forzato)?;
         head::run(m, o, network.as_ref(), slots)
     }
 
@@ -507,7 +552,7 @@ mod execution {
         if a.text("draft-source").is_some() {
             return Err("--draft-source requires the head; use --mtp or --mtp-model on the tail".into());
         }
-        let m = engine(a, slots)?;
+        let m = engine(a, slots, false)?;
         stage::run(m, &o)
     }
 }
@@ -537,6 +582,10 @@ fn main() -> ExitCode {
         "compare" => compare(&args),
         "compare-experts" => compare_experts(&args),
         "calibrate" => publicompute_stage::calibration::comando(&args.pos, &args.m).map(|_| ExitCode::SUCCESS),
+        "probe-pcie" => {
+            println!("{}", publicompute_stage::pcie::probe_pcie_h2d_bytes_per_sec());
+            Ok(ExitCode::SUCCESS)
+        }
         #[cfg(feature = "llama")]
         "info" => execution::info(&args).map(|_| ExitCode::SUCCESS),
         #[cfg(feature = "llama")]
@@ -629,5 +678,239 @@ mod tests {
         let a = args(&["--room-id", "room-1"]).unwrap();
         assert_eq!(a.text("room-id"), Some("room-1"));
         assert!(args(&["--room-id"]).is_err());
+    }
+
+    #[test]
+    fn parse_accepts_offload_experts_cpu_flag() {
+        use publicompute_stage::offload::ExpertsCpuOffload;
+        let a = args(&["--offload-experts-cpu", "--slots", "2"]).unwrap();
+        assert!(a.m.contains_key("offload-experts-cpu"));
+        assert_eq!(a.experts_cpu_offload().unwrap(), ExpertsCpuOffload::AllTrunk);
+        assert_eq!(a.num::<u32>("slots", 0).unwrap(), 2);
+        let default = args(&["--slots", "2"]).unwrap();
+        assert!(!default.m.contains_key("offload-experts-cpu"));
+        assert_eq!(default.experts_cpu_offload().unwrap(), ExpertsCpuOffload::None);
+    }
+
+    #[test]
+    fn parse_accepts_offload_experts_cpu_layers() {
+        use publicompute_stage::offload::ExpertsCpuOffload;
+        let a = args(&["--offload-experts-cpu-layers", "24-40"]).unwrap();
+        assert_eq!(
+            a.experts_cpu_offload().unwrap(),
+            ExpertsCpuOffload::LayerRange { start: 24, end: 40 }
+        );
+    }
+
+    #[test]
+    fn parse_rejects_conflicting_offload_experts_flags() {
+        let err = args(&["--offload-experts-cpu", "--offload-experts-cpu-layers", "24-40"])
+            .err()
+            .unwrap();
+        assert_eq!(err, "--offload-experts-cpu and --offload-experts-cpu-layers are mutually exclusive");
+        let err_rev = args(&["--offload-experts-cpu-layers", "24-40", "--offload-experts-cpu"])
+            .err()
+            .unwrap();
+        assert_eq!(err_rev, "--offload-experts-cpu and --offload-experts-cpu-layers are mutually exclusive");
+    }
+
+    #[test]
+    fn parse_rejects_invalid_offload_experts_cpu_layers() {
+        assert_eq!(
+            args(&["--offload-experts-cpu-layers"]).err().unwrap(),
+            "missing value for --offload-experts-cpu-layers"
+        );
+        assert_eq!(
+            args(&["--offload-experts-cpu-layers", "--slots", "2"]).err().unwrap(),
+            "missing value for --offload-experts-cpu-layers"
+        );
+        for bad in ["24-24", "40-24", "24", "a-b", "1-2-3", "-1-5"] {
+            assert!(
+                args(&["--offload-experts-cpu-layers", bad]).is_err(),
+                "expected error for --offload-experts-cpu-layers {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_accepts_moe_cache_options_with_offload() {
+        use publicompute_stage::offload::MoeCacheConfig;
+        let def = args(&["--slots", "2"]).unwrap();
+        assert_eq!(def.moe_cache_config().unwrap(), MoeCacheConfig::default());
+
+        let all = args(&[
+            "--offload-experts-cpu",
+            "--moe-cache-mib",
+            "2048",
+            "--moe-cache-cpu-share",
+            "0.75",
+        ])
+        .unwrap();
+        assert_eq!(
+            all.moe_cache_config().unwrap(),
+            MoeCacheConfig {
+                size_mib: 2048,
+                cpu_share: 0.75,
+                ssd_streaming: false,
+                ram_size_mib: 0,
+            }
+        );
+
+        let range = args(&[
+            "--offload-experts-cpu-layers",
+            "10-20",
+            "--moe-cache-mib",
+            "1024",
+        ])
+        .unwrap();
+        assert_eq!(
+            range.moe_cache_config().unwrap(),
+            MoeCacheConfig {
+                size_mib: 1024,
+                cpu_share: 0.0,
+                ssd_streaming: false,
+                ram_size_mib: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_accepts_ssd_streaming_options_with_offload() {
+        use publicompute_stage::offload::MoeCacheConfig;
+        let all = args(&[
+            "--offload-experts-cpu",
+            "--moe-cache-mib",
+            "2048",
+            "--moe-cache-cpu-share",
+            "0.25",
+            "--ssd-streaming",
+            "--ram-expert-cache-mib",
+            "16384",
+        ])
+        .unwrap();
+        assert_eq!(
+            all.moe_cache_config().unwrap(),
+            MoeCacheConfig {
+                size_mib: 2048,
+                cpu_share: 0.25,
+                ssd_streaming: true,
+                ram_size_mib: 16384,
+            }
+        );
+
+        let range = args(&[
+            "--offload-experts-cpu-layers",
+            "8-24",
+            "--moe-cache-mib",
+            "1024",
+            "--ssd-streaming",
+            "--ram-expert-cache-mib",
+            "8192",
+        ])
+        .unwrap();
+        assert_eq!(
+            range.moe_cache_config().unwrap(),
+            MoeCacheConfig {
+                size_mib: 1024,
+                cpu_share: 0.0,
+                ssd_streaming: true,
+                ram_size_mib: 8192,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_rejects_invalid_ssd_streaming_combinations() {
+        let no_offload = args(&[
+            "--ssd-streaming",
+            "--moe-cache-mib",
+            "1024",
+            "--ram-expert-cache-mib",
+            "4096",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(
+            no_offload,
+            "--ssd-streaming requires --offload-experts-cpu or --offload-experts-cpu-layers"
+        );
+
+        let no_vram = args(&[
+            "--offload-experts-cpu",
+            "--ssd-streaming",
+            "--ram-expert-cache-mib",
+            "4096",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(
+            no_vram,
+            "--ssd-streaming requires a positive --moe-cache-mib"
+        );
+
+        let no_ram = args(&[
+            "--offload-experts-cpu",
+            "--ssd-streaming",
+            "--moe-cache-mib",
+            "1024",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(
+            no_ram,
+            "--ssd-streaming requires a positive --ram-expert-cache-mib"
+        );
+
+        let ram_without_ssd = args(&[
+            "--offload-experts-cpu",
+            "--moe-cache-mib",
+            "1024",
+            "--ram-expert-cache-mib",
+            "4096",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(
+            ram_without_ssd,
+            "--ram-expert-cache-mib requires --ssd-streaming"
+        );
+
+        assert_eq!(
+            args(&["--ram-expert-cache-mib"]).err().unwrap(),
+            "missing value for --ram-expert-cache-mib"
+        );
+        assert!(args(&["--ram-expert-cache-mib", "abc"]).is_err());
+        assert!(args(&["--ram-expert-cache-mib", "-1"]).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_invalid_moe_cache_combinations() {
+        let no_offload = args(&["--moe-cache-mib", "1024"]).err().unwrap();
+        assert!(
+            no_offload.contains("--moe-cache-mib requires --offload-experts-cpu"),
+            "{no_offload}"
+        );
+
+        let no_size = args(&["--offload-experts-cpu", "--moe-cache-cpu-share", "0.5"])
+            .err()
+            .unwrap();
+        assert!(
+            no_size.contains("--moe-cache-cpu-share requires a positive --moe-cache-mib"),
+            "{no_size}"
+        );
+
+        for bad in ["-0.1", "1.1", "NaN", "inf", "abc"] {
+            assert!(
+                args(&[
+                    "--offload-experts-cpu",
+                    "--moe-cache-mib",
+                    "1024",
+                    "--moe-cache-cpu-share",
+                    bad
+                ])
+                .is_err(),
+                "expected error for --moe-cache-cpu-share {bad}"
+            );
+        }
     }
 }

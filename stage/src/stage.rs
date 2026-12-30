@@ -1875,6 +1875,9 @@ mod test {
             mtp: true,
             mtp_model: None,
             cache: Default::default(),
+            offload_experts_cpu: Default::default(),
+            moe_cache: Default::default(),
+            all_logits: false,
         }).unwrap();
         let tokens = 0..engine.n_vocab as i32;
         let eog = tokens.clone().find(|&t| engine.e_eog(t)).unwrap();
@@ -2054,6 +2057,9 @@ mod test {
             mtp: true,
             mtp_model: None,
             cache: Default::default(),
+            offload_experts_cpu: Default::default(),
+            moe_cache: Default::default(),
+            all_logits: false,
         }).unwrap();
         let (n_vocab, n_embd, streams) = (engine.n_vocab, engine.n_embd, engine.stream_count);
         let token = (0..n_vocab as i32).find(|&t| !engine.e_eog(t)).unwrap();

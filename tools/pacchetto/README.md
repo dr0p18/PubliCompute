@@ -4,8 +4,9 @@ Builds `publicompute-linux-x86_64-<version>.tar.zst` and `SHA256SUMS`. Remote in
 
 ## Contents
 
-- `bin/`: `publicompute-agent`, `publicompute-stage` (with the `llama` feature), `llama-server` from the engine fork (the
-  patches in `engine/patches`, source tree checked by `engine/source.sh`), and the `publicompute` client;
+- `bin/`: `publicompute-agent`, `publicompute-stage` (with the `llama` feature, linked against the engine fork whose
+  patches live in `engine/patches` and whose source tree is checked by `engine/source.sh`), and the `publicompute`
+  client;
 - `lib/`: `libllama` and `libggml*` from the fork, plus the CUDA 12.8 runtime libraries (`libcudart`, `libcublas`,
   `libcublasLt`);
 - the binaries use `RPATH=$ORIGIN/../lib`, so the target machine only needs the NVIDIA driver (`libcuda.so.1`), not the
@@ -45,9 +46,7 @@ The installer compares numbered releases (major.minor.patch) with the active pac
 verification still applies. When the active package has a recorded digest, a remote archive with the same version
 and a different digest also requires explicit approval via this flag.
 
-The installer asks which model the agent should use. Set `PUBLICOMPUTE_MODEL=qwen4` or
-`PUBLICOMPUTE_MODEL=free` to choose non-interactively. Without a terminal or an explicit choice, the installer keeps the GPU free. The agent downloads
-the selected weights in the background and retains existing weights on disk during upgrades.
+The installer configures the agent service and retains existing weights on disk during upgrades.
 
 The installer and uninstaller share a lock under `/run/publicompute-agent-lock`. During migration they also honor a
 valid root-owned lock under `/run/lock` when the directory protects that entry from replacement by other users.

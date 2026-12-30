@@ -156,6 +156,20 @@ impl CacheConfig {
 /// Largest physical batch of a draft context.
 pub const MTP_MAX_UBATCH: u32 = 128;
 
+/// Maximum output rows requested from a main context in one batch.
+/// Normal serving only asks for logits on the final token of each sequence
+/// (plus draft verification rows), avoiding giant [n_batch, n_vocab] scratch buffers.
+pub fn main_context_outputs_max(per_ctx: u32, max_draft_tokens: u32, native_batch: u32, all_logits: bool) -> u32 {
+    if all_logits {
+        native_batch.max(1)
+    } else {
+        per_ctx
+            .saturating_mul(max_draft_tokens.saturating_add(1))
+            .max(1)
+            .min(native_batch.max(1))
+    }
+}
+
 /// Logical batch, physical batch and output rows of a draft context. A prompt
 /// block adds one row to the main batch and runs in small physical batches.
 /// Logits are requested for at most one row per sequence in the group, and
@@ -170,6 +184,22 @@ pub fn mtp_context_limits(n_batch: u32, per_ctx: u32) -> (u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_context_outputs_max_bounds_non_verifier_batches() {
+        // Verifier/replay or non-tail embedding extraction needs the full batch.
+        assert_eq!(main_context_outputs_max(1, 0, 512, true), 512);
+        assert_eq!(main_context_outputs_max(2, 4, 0, true), 1);
+
+        // Normal tail serving bounds rows to per_ctx * (draft + 1), clamped to native_batch.
+        assert_eq!(main_context_outputs_max(1, 0, 512, false), 1);
+        assert_eq!(main_context_outputs_max(2, 0, 512, false), 2);
+        assert_eq!(main_context_outputs_max(2, 4, 512, false), 10);
+        assert_eq!(main_context_outputs_max(4, 8, 512, false), 36);
+        assert_eq!(main_context_outputs_max(128, 8, 512, false), 512);
+        assert_eq!(main_context_outputs_max(0, 0, 512, false), 1);
+        assert_eq!(main_context_outputs_max(u32::MAX, u32::MAX, 512, false), 512);
+    }
 
     #[test]
     fn mtp_context_limits_bound_physical_batch_and_outputs() {

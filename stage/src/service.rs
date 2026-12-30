@@ -329,23 +329,38 @@ pub fn gemma4_conversation<'a>(msgs: impl IntoIterator<Item = &'a pb::Message>) 
     Ok(t)
 }
 
-/// Use the visible reply when the client sends a raw prefix delimited by think tags.
+/// Use the visible reply when the client sends a raw prefix delimited by reasoning tags.
 pub fn strip_reasoning(text: &mut String) {
-    if let Some((_, answer)) = text.split_once("</think>") {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("[THINK]") {
+        if let Some((_, answer)) = trimmed.split_once("[/THINK]") {
+            *text = answer.trim_start().to_owned();
+        } else {
+            text.clear();
+        }
+    } else if trimmed.starts_with("<think>") {
+        if let Some((_, answer)) = trimmed.split_once("</think>") {
+            *text = answer.trim_start().to_owned();
+        } else {
+            text.clear();
+        }
+    } else if let Some((_, answer)) = text.split_once("</think>").or_else(|| text.split_once("[/THINK]")) {
         *text = answer.trim_start().to_owned();
-    } else if text.trim_start().starts_with("<think>") {
-        text.clear();
     }
 }
 
 #[cfg(any(feature = "llama", test))]
 pub(crate) fn template_uses_think_tags(template: &str) -> bool {
-    template.contains("<think>") || template.contains("</think>")
+    template.contains("<think>")
+        || template.contains("</think>")
+        || template.contains("[THINK]")
+        || template.contains("[/THINK]")
 }
 
 #[cfg(any(feature = "llama", test))]
 pub(crate) fn is_qwen4_template(template: &str) -> bool {
-    template.contains("Reasoning effort is set to ") && template_uses_think_tags(template)
+    template.contains("Reasoning effort is set to ")
+        && (template.contains("<think>") || template.contains("</think>"))
 }
 
 #[cfg(any(feature = "llama", test))]
@@ -527,11 +542,16 @@ mod test {
             ("<think>private</think>\n  answer", "answer"),
             ("private</think> answer", "answer"),
             (" <think>interrupted", ""),
+            ("[THINK]private[/THINK]\n  answer", "answer"),
+            ("private[/THINK] answer", "answer"),
+            (" [THINK]interrupted", ""),
+            ("[THINK]mentions </think>[/THINK] answer", "answer"),
+            ("<think>mentions [/THINK]</think> answer", "answer"),
             ("already visible", "already visible"),
         ] {
             let mut text = raw.to_owned();
             strip_reasoning(&mut text);
-            assert_eq!(text, visible);
+            assert_eq!(text, visible, "{raw:?}");
         }
     }
 
@@ -550,6 +570,15 @@ mod test {
             assert_eq!(history[0].text, literal);
             assert_eq!(history[1].text, expected, "{template:?}");
         }
+        let mut mistral_history = [
+            m("user", "[THINK]keep user[/THINK] ok"),
+            m("assistant", "[THINK]drop thought[/THINK] visible"),
+        ];
+        assert!(template_uses_think_tags("[INST] {{ msg }} [/INST][THINK]"));
+        assert!(!is_qwen4_template("Reasoning effort is set to high. [THINK][/THINK]"));
+        strip_assistant_reasoning(&mut mistral_history, template_uses_think_tags("[THINK][/THINK]"));
+        assert_eq!(mistral_history[0].text, "[THINK]keep user[/THINK] ok");
+        assert_eq!(mistral_history[1].text, "visible");
     }
 
     #[test]

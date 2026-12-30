@@ -41,7 +41,7 @@ def identifier(text):
 
 
 class RoomFixture:
-    def __init__(self, model, architecture="llama", kind="standard"):
+    def __init__(self, model, architecture="llama", kind="custom"):
         self.model = model
         self.architecture = architecture
         self.kind = kind
@@ -133,7 +133,7 @@ class RoomFixture:
             info = f"publicompute/room/{direction}/1".encode()
             return AESGCM(HKDFExpand(hashes.SHA256(), 32, info).derive(key))
 
-        self.entries[meta["turn_id"]] = (expand("request"), expand("response"), transcript, ends, handler.headers["Cookie"])
+        self.entries[meta["turn_id"]] = (expand("request"), expand("response"), transcript, ends, handler.headers["Authorization"])
         offer = {"grant": b64(grant), "signature": b64(signature),
                  "head_key": b64(head_key), "head_signature": b64(proof)}
         if self.bad_offer in offer:
@@ -143,8 +143,8 @@ class RoomFixture:
     def stream(self, handler, record):
         assert handler.headers["Content-Type"] == "application/octet-stream"
         turn = handler.path.split("/")[-2]
-        key_in, key_out, transcript, ends, cookie = self.entries.pop(turn)
-        assert handler.headers["Cookie"] == cookie
+        key_in, key_out, transcript, ends, auth = self.entries.pop(turn)
+        assert handler.headers["Authorization"] == auth
         self.uploads.append(record)
         if self.upload_error:
             status, code = self.upload_error

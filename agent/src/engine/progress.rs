@@ -1,15 +1,8 @@
 //! A monotonic counter lets the coordinator tell useful work from heartbeats.
-//! It advances for processed prompt chunks, tokens and completed operations,
-//! and persists across leases. Phase and elapsed stall time let the coordinator
+//! It advances for tokens and completed operations. Phase lets the coordinator
 //! apply the deadline appropriate to the current work.
 
-use std::{
-    sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
-        Mutex,
-    },
-    time::{Duration, Instant},
-};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use publicompute_proto::node::LeasePhase;
 
@@ -57,7 +50,6 @@ pub struct Progress {
     seq: AtomicU64,
     phase: AtomicU8,
     prompt_processed: AtomicU64,
-    last: Mutex<Instant>,
 }
 
 impl Default for Progress {
@@ -66,24 +58,18 @@ impl Default for Progress {
             seq: AtomicU64::new(0),
             phase: AtomicU8::new(Phase::Starting as u8),
             prompt_processed: AtomicU64::new(0),
-            last: Mutex::new(Instant::now()),
         }
     }
 }
 
 impl Progress {
-    /// Record a completed unit of work and reset the stall clock.
+    /// Record a completed unit of work.
     pub fn tick(&self) {
         self.seq.fetch_add(1, Ordering::Relaxed);
-        *self.last.lock().unwrap() = Instant::now();
     }
 
     pub fn set_phase(&self, p: Phase) {
         self.phase.store(p as u8, Ordering::Relaxed);
-    }
-
-    pub fn set_prompt_processed(&self, n: u64) {
-        self.prompt_processed.store(n, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -92,18 +78,6 @@ impl Progress {
             seq: self.seq.load(Ordering::Relaxed),
             prompt_tokens_processed: self.prompt_processed.load(Ordering::Relaxed),
         }
-    }
-
-    pub fn since_last(&self) -> Duration {
-        self.last.lock().unwrap().elapsed()
-    }
-
-    /// Start a new lease in STARTING with a fresh stall clock. Keep the progress
-    /// counter monotonic across leases.
-    pub fn begin_work(&self) {
-        self.set_phase(Phase::Starting);
-        self.set_prompt_processed(0);
-        *self.last.lock().unwrap() = Instant::now();
     }
 }
 

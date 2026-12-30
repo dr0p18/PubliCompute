@@ -1,3 +1,5 @@
+//! Anthropic `/v1/messages` adapter: maps blocks, signed thinking, tools, errors, and SSE.
+
 use std::{
     io,
     sync::{atomic::AtomicBool, Mutex},
@@ -125,16 +127,14 @@ impl PromptInput {
         state.model(Some(&self.model))
     }
 
-    fn tools(&self, verbose: bool) -> Result<Tools, Error> {
+    fn tools(&self) -> Result<Tools, Error> {
         let mut functions = Vec::new();
         for entry in &self.tools {
             if !entry["input_schema"].is_object() {
+                // Skip server-side built-in tools (no input_schema).
                 if entry["input_schema"].is_null()
                     && entry["type"].as_str().is_some_and(|kind| kind != "custom")
                 {
-                    if verbose {
-                        eprintln!("Skipping a server-side tool without an input schema.");
-                    }
                     continue;
                 }
                 return Err(Error::invalid(
@@ -214,6 +214,7 @@ impl PromptInput {
         Ok(history)
     }
 
+    // Rough local estimate (2/7 tokens per JSON byte, min 1); avoids tokenizer dep.
     fn count_tokens(&self) -> Result<usize, Error> {
         let system_bytes = text_content(&self.system)?.len();
         let tools_bytes = if self.tools.is_empty() {
@@ -253,6 +254,7 @@ impl<'a> Assistant<'a> {
                         Some("thinking") => {
                             let text = field(block, "thinking")?;
                             let signature = field(block, "signature")?;
+                            // Drop signature if multiple thinking blocks disagree so replay falls back safely.
                             if assistant.thinking.is_none() {
                                 assistant.signature = Some(signature);
                             } else if assistant.signature != Some(signature) {
@@ -310,6 +312,7 @@ fn render_user(content: &Content, calls: &[ToolCall]) -> Result<String, Error> {
     for block in blocks {
         match block["type"].as_str() {
             Some("text") => {
+                // Flush buffered tool_results before text to preserve block order.
                 rendered.push_str(&fold_results(std::mem::take(&mut results), calls));
                 rendered.push_str(field(block, "text")?);
             }
@@ -385,7 +388,7 @@ pub(super) fn complete(
         return Err(Error::invalid("model must be a nonempty string."));
     }
     let model = state.chat_model(Some(&input.prompt.model), agent)?;
-    let tools = input.prompt.tools(state.verbose && model.target.room_id().is_none())?;
+    let tools = input.prompt.tools()?;
     let prompt = input.prepare(&model, &tools, &state.cache, state.strip_thinking)?;
     let mode = if matches!(input.thinking, Some(ThinkingMode::Disabled)) {
         ReasoningMode::Hide
@@ -423,6 +426,7 @@ fn error_payload(error: &Error) -> (u16, Value) {
     let (status, kind) = match (error.status, error.code.as_str()) {
         (400, _) => (400, "invalid_request_error"),
         (_, "too_many_chats" | "rate_limited") | (429, _) => (429, "rate_limit_error"),
+        // Map capacity/readiness errors to Anthropic's 529 overloaded_error.
         (_, "network_full" | "no_capacity" | "no_chain_ready" | "room_chain_not_ready")
         | (503 | 529, _) => (529, "overloaded_error"),
         (401, _) => (401, "authentication_error"),
@@ -535,6 +539,7 @@ impl<'a, 'b> Output<'a, 'b> {
             return Ok(());
         };
         if self.stream {
+            // Anthropic requires signature_delta before closing a thinking block.
             if block == Block::Thinking {
                 self.block_delta(json!({"type": "signature_delta", "signature": self.signature}))?;
             }
@@ -569,6 +574,7 @@ impl<'a, 'b> Output<'a, 'b> {
 
     fn emit_tool(&mut self, call: &ToolCall) -> io::Result<()> {
         self.close_block()?;
+        // Streamed tool_use starts with empty input {}, followed by input_json_delta.
         let mut content =
             json!({"type": "tool_use", "id": call.id, "name": call.name, "input": {}});
         if self.stream {
@@ -659,6 +665,7 @@ impl completion::Output for Output<'_, '_> {
     }
 }
 
+// Anthropic counts cache_read_input_tokens separately from input_tokens.
 fn usage(usage: &Usage) -> Value {
     let cached = usage.prompt_tokens_details.cached_tokens;
     json!({"input_tokens": usage.prompt_tokens.saturating_sub(cached),
@@ -687,12 +694,18 @@ mod tests {
     use super::*;
     use crate::serve::{
         cache::Transcript,
-        completion::{read_completion, Output as _, Redactor},
+        completion::{collect_completion, Chunk, End, Output as _, PromptUsage, Redactor},
     };
+    use publicompute_proto::room::Selection;
 
     fn model() -> Model {
         Model {
-            target: crate::room_chat::Target::Public("qwen4-35b-a3b".into()),
+            target: crate::room_chat::Target(Selection {
+                room_id: "private".into(),
+                model_id: "qwen4-35b-a3b".into(),
+                quantization: "Q4".into(),
+                weights_sha256: [1; 32],
+            }),
             architecture: None,
             scope: Default::default(),
         }
@@ -711,10 +724,9 @@ mod tests {
     }
 
     fn upstream(input: &Input, cache: &Mutex<TranscriptCache>, strip: bool) -> Value {
-        let tools = input.prompt.tools(false).unwrap();
+        let tools = input.prompt.tools().unwrap();
         let prompt = input.prepare(&model(), &tools, cache, strip).unwrap();
-        let super::super::prompt::Request::Public(body) = prompt.request else { panic!("expected a public request"); };
-        serde_json::from_slice(&body).unwrap()
+        serde_json::to_value(prompt.request).unwrap()
     }
 
     #[test]
@@ -731,7 +743,7 @@ mod tests {
             assert_eq!(
                 upstream(&input, &Mutex::default(), false),
                 json!({
-                    "model": model().id(), "stream": true, "max_tokens": 64,
+                    "max_tokens": 64,
                     "temperature": 0.4, "top_p": 0.9, "top_k": 27, "stop": ["a", "b", "c", "d"],
                     "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hello"}],
                 })
@@ -836,7 +848,7 @@ mod tests {
             (json!({"type":"tool", "name":"edit"}), true, true, false),
         ] {
             let prompt = input(json!({"tools": tools, "tool_choice": choice})).prompt;
-            let tools = prompt.tools(false).unwrap();
+            let tools = prompt.tools().unwrap();
             let text = tools.prompt().unwrap_or_default();
             assert_eq!(tools.required(), required);
             assert_eq!(text.contains("\"name\":\"edit\""), edit);
@@ -845,7 +857,7 @@ mod tests {
             assert!(!text.contains("web_search"));
         }
         let bad = input(json!({"tools": tools, "tool_choice":{"type":"tool","name":"web_search"}}));
-        assert!(bad.prompt.tools(false).is_err());
+        assert!(bad.prompt.tools().is_err());
     }
 
     #[test]
@@ -906,24 +918,30 @@ mod tests {
         let mut output = Output::new(&mut response, true, "claude-fixture".into(), 42);
         let tools = input(json!({"tools":[{"name":"edit","input_schema":{"type":"object"}}]}))
             .prompt
-            .tools(false)
+            .tools()
             .unwrap();
-        let stream = concat!(
-            ": keepalive\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"notes</think>ok\"}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"<tool_call>{\\\"name\\\":\\\"edit\\\",\\\"arguments\\\":{}}</tool_call>\"}}]}\n\n",
-            "data: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":22,\"completion_tokens\":4}}\n\n",
-            "data: [DONE]\n\n",
-        );
         output.start().unwrap();
-        let completion = read_completion(
-            stream.as_bytes(),
+        let completion = collect_completion(
             &model(),
             ReasoningMode::Separate,
             &tools,
             &mut Redactor::new("secret", "secret"),
             &mut output,
             &mpsc::channel().0,
+            |emit| {
+                emit(Chunk::Keepalive)?;
+                emit(Chunk::Text("notes</think>ok"))?;
+                emit(Chunk::Text("<tool_call>{\"name\":\"edit\",\"arguments\":{}}</tool_call>"))?;
+                Ok(End {
+                    reason: "stop".into(),
+                    usage: Usage {
+                        prompt_tokens: 22,
+                        completion_tokens: 4,
+                        prompt_tokens_details: PromptUsage { cached_tokens: 0 },
+                        ..Usage::default()
+                    },
+                })
+            },
         )
         .unwrap();
         output.finish(&completion).unwrap();

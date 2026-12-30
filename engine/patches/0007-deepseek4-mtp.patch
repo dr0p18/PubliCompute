@@ -1,8 +1,8 @@
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index 7ce297e19a85b2b48c5004ccf92b582a3d8f376e..147ef032f6f12866b568a4e0935e3aed5fe3d9fc 100644
+index bfd0b65..402a212 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -805,6 +805,9 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+@@ -818,6 +818,9 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
      { LLM_TENSOR_NEXTN_HC_HEAD_NORM,                     "blk.%d.nextn.hc_head_norm" },
      { LLM_TENSOR_NEXTN_HC_HEAD_DOWN,                     "blk.%d.nextn.hc_head_down" },
      { LLM_TENSOR_NEXTN_HC_HEAD_UP,                       "blk.%d.nextn.hc_head_up" },
@@ -12,7 +12,7 @@ index 7ce297e19a85b2b48c5004ccf92b582a3d8f376e..147ef032f6f12866b568a4e0935e3aed
      { LLM_TENSOR_ATTN_SUB_NORM,                          "blk.%d.attn_sub_norm" },
      { LLM_TENSOR_FFN_SUB_NORM,                           "blk.%d.ffn_sub_norm" },
      { LLM_TENSOR_DEC_OUTPUT_NORM,                        "dec.output_norm" },
-@@ -1302,6 +1305,9 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+@@ -1326,6 +1329,9 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
      {LLM_TENSOR_NEXTN_HC_HEAD_NORM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
      {LLM_TENSOR_NEXTN_HC_HEAD_DOWN,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
      {LLM_TENSOR_NEXTN_HC_HEAD_UP,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
@@ -23,10 +23,10 @@ index 7ce297e19a85b2b48c5004ccf92b582a3d8f376e..147ef032f6f12866b568a4e0935e3aed
      // latent projections feed ggml_mul_mat, the buft probe must use MUL_MAT to keep them on GPU
      {LLM_TENSOR_FFN_LATENT_DOWN,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index 9e7eb99aaea9e6da9f5cc5a4be9f299b3d2ae907..a10e1179affd2e117421c3bd9f5b0a5c15b1b87f 100644
+index 4c55e72..37a150d 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
-@@ -918,6 +918,9 @@ enum llm_tensor {
+@@ -936,6 +936,9 @@ enum llm_tensor {
      LLM_TENSOR_NEXTN_HC_HEAD_NORM, // qwen4exp: the MTP block's own hyper-connection mixer
      LLM_TENSOR_NEXTN_HC_HEAD_DOWN,
      LLM_TENSOR_NEXTN_HC_HEAD_UP,
@@ -37,10 +37,10 @@ index 9e7eb99aaea9e6da9f5cc5a4be9f299b3d2ae907..a10e1179affd2e117421c3bd9f5b0a5c
      LLM_TENSOR_MASKED_EMBD_ORDERING,
      LLM_TENSOR_HRM_Z_L_INIT,
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 32414040f94ecb0081ded63245eb3397daa753a7..91abe6a3e596cc02ee5166df4bb98a7c3c256f74 100644
+index 4af8ec8..c5d8356 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2518,7 +2518,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+@@ -2589,7 +2589,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                                 tn.tensor == LLM_TENSOR_HC_HEAD_SCALE ||
                                 (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & TENSOR_DUPLICATED));
  
@@ -50,7 +50,7 @@ index 32414040f94ecb0081ded63245eb3397daa753a7..91abe6a3e596cc02ee5166df4bb98a7c
                  (is_embd && !stage_head() && !tail_mtp) || (is_output && !stage_tail())) {
              flags |= TENSOR_SKIP | TENSOR_NOT_REQUIRED;
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 218bbfe28b2a6d53da6364982175b78664d657d8..768a5ebe5dc80db63fea9feabf413dcb93669423 100644
+index 3dd50a1..db4f8b7 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -256,6 +256,11 @@ struct llama_layer_nextn {
@@ -66,7 +66,7 @@ index 218bbfe28b2a6d53da6364982175b78664d657d8..768a5ebe5dc80db63fea9feabf413dcb
  
  struct llama_layer_switch_lora {
 diff --git a/src/llama.cpp b/src/llama.cpp
-index db58d04d99e2bfbbb86f61644d4f585caa8e4782..cefe279883d8d286212cb80079d10181a0b74c2e 100644
+index db58d04..cefe279 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
 @@ -366,8 +366,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
@@ -81,10 +81,10 @@ index db58d04d99e2bfbbb86f61644d4f585caa8e4782..cefe279883d8d286212cb80079d10181
                      const auto probe = LLM_TN(model->arch)(LLM_TENSOR_NEXTN_EH_PROJ, "weight", n_layer);
                      if (model->hparams.n_layer_nextn == 0 || ml.get_weight(probe.str().c_str()) == nullptr) {
 diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
-index 5e20e69805f5edffd76a831cdcea47358939b50e..c54b5267fc4340b3834295e183a91d28c8ce4ad1 100644
+index 885e17c..2a4d35c 100644
 --- a/src/models/deepseek4.cpp
 +++ b/src/models/deepseek4.cpp
-@@ -170,6 +170,14 @@ void llama_model_deepseek4::load_arch_tensors(llama_model_loader & ml) {
+@@ -171,6 +171,14 @@ void llama_model_deepseek4::load_arch_tensors(llama_model_loader & ml) {
              layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", i), {n_embd, n_vocab},    TENSOR_NOT_REQUIRED | flags);
              layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", i), {n_embd, n_vocab},    TENSOR_NOT_REQUIRED | flags);
              layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd},             TENSOR_NOT_REQUIRED | flags);
@@ -99,7 +99,7 @@ index 5e20e69805f5edffd76a831cdcea47358939b50e..c54b5267fc4340b3834295e183a91d28
          }
      }
  }
-@@ -1203,7 +1211,7 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
+@@ -1252,7 +1260,7 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
      llm_graph_context(params) {
      ggml_tensor * cur;
  
@@ -108,7 +108,7 @@ index 5e20e69805f5edffd76a831cdcea47358939b50e..c54b5267fc4340b3834295e183a91d28
      ggml_tensor * inp_pos = build_inp_pos();
      ggml_tensor * inp_out_ids = build_inp_out_ids();
      llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
-@@ -1470,7 +1478,13 @@ llama_model_deepseek4::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -1519,7 +1527,13 @@ llama_model_deepseek4::graph_mtp::graph_mtp(const llm_graph_params & params) :
  
      inpL = ggml_reshape_3d(ctx0, h_nextn, n_embd, hc, n_outputs);
  
@@ -124,7 +124,7 @@ index 5e20e69805f5edffd76a831cdcea47358939b50e..c54b5267fc4340b3834295e183a91d28
  
      ggml_tensor * head_norm_w = layer.nextn.shared_head_norm ? layer.nextn.shared_head_norm : model.output_norm;
 diff --git a/tools/publicompute-stage-test/stage-test.cpp b/tools/publicompute-stage-test/stage-test.cpp
-index a3a8af8ea3885fd93a073bd9e39cb10245d30d3b..5877236811ad80df9eb6fc087c760964c10bf338 100644
+index a3a8af8..5877236 100644
 --- a/tools/publicompute-stage-test/stage-test.cpp
 +++ b/tools/publicompute-stage-test/stage-test.cpp
 @@ -613,7 +613,7 @@ static int invalid_ranges_suite(const char * path, int n_layer, int n_nextn, int

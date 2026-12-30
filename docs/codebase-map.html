@@ -1,0 +1,2200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PubliCompute Node Repository - Codebase Map</title>
+<style>
+:root {
+  color-scheme: light;
+  --paper: #ffffff;
+  --ink: #0e0f12;
+  --panel: #f4f5f7;
+  --rule: #c6cad1;
+  --muted: #555960;
+  --body: #2c3038;
+  --signal: #c6ff3d;
+  --term-bg: #0e0f12;
+  --term-surface: #161920;
+  --term-line: #3a3f4a;
+  --term-text: #f4f5f7;
+  --term-muted: #a1a8b5;
+  --radius: 0;
+  --scanline: repeating-linear-gradient(0deg, rgba(255,255,255,.028) 0 1px, transparent 1px 3px);
+  --font-sans: "Helvetica Neue", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+
+  --bg: var(--paper);
+  --surface: var(--paper);
+  --surface-alt: var(--panel);
+  --text: var(--ink);
+  --text-body: var(--body);
+  --text-muted: var(--muted);
+  --border: var(--ink);
+  --border-soft: var(--rule);
+  --shadow-color: var(--ink);
+  --grid-dot: #d0d5dd;
+  --edge-color: #9ba3af;
+  --edge-active: var(--ink);
+  --svg-root-bg: var(--term-bg);
+  --svg-root-fg: var(--term-text);
+  --svg-root-muted: var(--term-muted);
+  --svg-doc-bg: var(--ink);
+  --svg-doc-fg: var(--paper);
+  --svg-doc-muted: #b8bec8;
+  --svg-sub-bg: var(--panel);
+  --svg-sub-fg: var(--ink);
+  --svg-sub-muted: var(--muted);
+  --svg-file-bg: var(--paper);
+  --svg-file-fg: var(--ink);
+  --svg-file-muted: var(--muted);
+  --svg-toggle-bg: var(--paper);
+  --svg-toggle-fg: var(--ink);
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: var(--term-bg);
+  --surface: var(--term-surface);
+  --surface-alt: #1d212a;
+  --text: var(--term-text);
+  --text-body: #d6dbe3;
+  --text-muted: var(--term-muted);
+  --border: var(--term-line);
+  --border-soft: #2a2f3a;
+  --shadow-color: #000000;
+  --grid-dot: #262b36;
+  --edge-color: #464d5c;
+  --edge-active: var(--signal);
+  --svg-root-bg: #161920;
+  --svg-root-fg: var(--term-text);
+  --svg-root-muted: var(--term-muted);
+  --svg-doc-bg: #222733;
+  --svg-doc-fg: var(--term-text);
+  --svg-doc-muted: var(--term-muted);
+  --svg-sub-bg: #181c24;
+  --svg-sub-fg: var(--term-text);
+  --svg-sub-muted: var(--term-muted);
+  --svg-file-bg: #12151b;
+  --svg-file-fg: var(--term-text);
+  --svg-file-muted: var(--term-muted);
+  --svg-toggle-bg: var(--term-bg);
+  --svg-toggle-fg: var(--term-text);
+}
+* {
+  box-sizing: border-box;
+  border-radius: var(--radius);
+}
+html, body {
+  margin: 0;
+  padding: 0;
+}
+body {
+  font-family: var(--font-sans);
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.4;
+  font-size: 13px;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+code, .mono {
+  font-family: var(--font-mono);
+}
+button, input {
+  font-family: inherit;
+}
+.hidden {
+  display: none !important;
+}
+
+/* Terminal top status bar */
+.topbar {
+  background: var(--term-bg);
+  background-image: var(--scanline);
+  color: var(--term-text);
+  border-bottom: 2px solid var(--ink);
+  flex-shrink: 0;
+}
+html[data-theme="dark"] .topbar {
+  border-bottom-color: var(--term-line);
+}
+.topbar-inner {
+  padding: 10px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 240px;
+}
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--term-line);
+  flex-shrink: 0;
+  display: block;
+}
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.live-dot {
+  width: 7px;
+  height: 7px;
+  background: var(--signal);
+  display: inline-block;
+  flex-shrink: 0;
+}
+.brand h1 {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--term-text);
+}
+.brand p {
+  margin: 2px 0 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--term-muted);
+}
+.stats-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.stat-card {
+  background: var(--term-surface);
+  border: 1px solid var(--term-line);
+  padding: 4px 9px;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.stat-val {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--signal);
+  font-variant-numeric: tabular-nums;
+}
+.stat-lbl {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--term-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+/* Controls strip */
+.controls {
+  background: var(--bg);
+  border-bottom: 1px solid var(--border-soft);
+  padding: 9px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+.view-switch {
+  display: inline-flex;
+  align-items: stretch;
+  margin-right: 4px;
+}
+.view-switch .btn + .btn {
+  margin-left: -1px;
+}
+.btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  padding: 5px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn:hover {
+  background: var(--surface-alt);
+}
+.btn:focus-visible {
+  outline: 2px solid var(--border);
+  outline-offset: 2px;
+}
+.btn.active {
+  background: var(--signal);
+  color: var(--ink);
+  border: 2px solid var(--ink);
+  box-shadow: 3px 3px 0 var(--shadow-color);
+  position: relative;
+  z-index: 2;
+}
+.search-wrap {
+  position: relative;
+  flex: 1 1 240px;
+  max-width: 420px;
+}
+.search-wrap input {
+  width: 100%;
+  padding: 5px 54px 5px 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  outline: none;
+}
+.search-wrap input::placeholder {
+  color: var(--text-muted);
+}
+.search-wrap input:focus {
+  border-width: 2px;
+  padding: 4px 53px 4px 9px;
+}
+.search-hint {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  border: 1px solid var(--border-soft);
+  padding: 0 5px;
+  pointer-events: none;
+}
+.toolbar-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--border-soft);
+  margin: 0 2px;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.chip {
+  border: 1px solid var(--border-soft);
+  background: var(--surface-alt);
+  color: var(--text-body);
+  padding: 3px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.chip:hover {
+  border-color: var(--border);
+  color: var(--text);
+}
+.chip.active {
+  background: var(--signal);
+  border: 1.5px solid var(--ink);
+  color: var(--ink);
+  box-shadow: 3px 3px 0 var(--shadow-color);
+}
+.chip .cnt {
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+.match-count {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Main workspace */
+.layout {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 368px;
+  gap: 14px;
+  padding: 12px 16px 16px;
+  min-height: 0;
+  align-items: stretch;
+}
+.stage-panel {
+  border: 2px solid var(--border);
+  background: var(--surface);
+  box-shadow: 4px 4px 0 var(--shadow-color);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 540px;
+  height: calc(100vh - 168px);
+}
+
+/* Graph view */
+.graph-hud {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--surface-alt);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.graph-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text);
+}
+.sw {
+  width: 9px;
+  height: 9px;
+  border: 1px solid var(--border);
+  display: inline-block;
+}
+.sw-root { background: var(--svg-root-bg); }
+.sw-doc { background: var(--svg-doc-bg); }
+.sw-sub { background: var(--svg-sub-bg); }
+.sw-file { background: var(--svg-file-bg); }
+.sw-sig { background: var(--signal); border-color: var(--ink); }
+.graph-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.zoom-readout {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  min-width: 44px;
+  text-align: center;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.hud-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.hud-btn:hover {
+  background: var(--signal);
+  color: var(--ink);
+  border-color: var(--ink);
+}
+.graph-canvas-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+#treeSvg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+#treeSvg.dragging {
+  cursor: grabbing;
+}
+.svg-node {
+  cursor: pointer;
+}
+.svg-node:hover .node-hover-stroke {
+  stroke-width: 2.2;
+}
+.svg-toggle {
+  cursor: pointer;
+}
+.svg-toggle:hover rect {
+  fill: var(--signal);
+  stroke: var(--ink);
+}
+.svg-toggle:hover text {
+  fill: var(--ink);
+}
+.graph-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.graph-hint-bar {
+  padding: 4px 10px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--surface-alt);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Outline view */
+.outline-wrap {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 14px;
+}
+.root-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 2px solid var(--border);
+  background: var(--term-bg);
+  background-image: var(--scanline);
+  color: var(--term-text);
+  cursor: pointer;
+  box-shadow: 3px 3px 0 var(--shadow-color);
+}
+.root-card.selected {
+  background: var(--signal);
+  background-image: none;
+  color: var(--ink);
+  border-color: var(--ink);
+}
+.root-card.selected .root-sub {
+  color: var(--ink);
+}
+.root-title {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.root-sub {
+  font-size: 12px;
+  color: var(--term-muted);
+  margin-top: 2px;
+}
+.tree-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 22px;
+  position: relative;
+}
+.tree-list::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  top: 0;
+  bottom: 12px;
+  width: 1px;
+  background: var(--border-soft);
+}
+.tree-item {
+  position: relative;
+  margin-top: 6px;
+}
+.tree-item::before {
+  content: "";
+  position: absolute;
+  left: -14px;
+  top: 17px;
+  width: 14px;
+  height: 1px;
+  background: var(--border-soft);
+}
+.node-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  min-width: 0;
+}
+.node-row:hover {
+  background: var(--surface-alt);
+  border-color: var(--border-soft);
+}
+.doc-row {
+  border: 1.5px solid var(--border);
+  background: var(--surface-alt);
+  padding: 7px 10px;
+}
+.sub-row {
+  border: 1px solid var(--border-soft);
+  background: var(--surface);
+  padding: 5px 8px;
+}
+.file-row {
+  padding: 4px 8px;
+  border: 1px solid transparent;
+}
+.node-row.matched {
+  border-left: 4px solid var(--signal);
+  border-color: var(--ink);
+  border-left-color: var(--signal);
+}
+.node-row.selected {
+  background: var(--signal);
+  border: 1.5px solid var(--ink);
+  color: var(--ink);
+  box-shadow: 3px 3px 0 var(--shadow-color);
+}
+.node-row.selected .node-desc,
+.node-row.selected .file-dir {
+  color: var(--ink);
+}
+.node-row.selected .tag,
+.node-row.selected .pill {
+  background: var(--ink);
+  color: var(--signal);
+  border-color: var(--ink);
+}
+.toggle-btn {
+  width: 22px;
+  height: 20px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+}
+.toggle-btn:hover {
+  background: var(--ink);
+  color: var(--signal);
+}
+.spacer {
+  width: 22px;
+  flex-shrink: 0;
+}
+.tag {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 2px 5px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+.tag-doc {
+  background: var(--ink);
+  color: var(--paper);
+  border-color: var(--ink);
+}
+html[data-theme="dark"] .tag-doc {
+  background: var(--term-text);
+  color: var(--term-bg);
+  border-color: var(--term-text);
+}
+.node-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.node-line {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.node-title {
+  font-weight: 700;
+  font-size: 12.5px;
+}
+.file-name {
+  font-weight: 700;
+  font-size: 12px;
+}
+.file-dir {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.node-desc {
+  color: var(--text-body);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text);
+  background: var(--surface-alt);
+  border: 1px solid var(--border-soft);
+  padding: 1px 6px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.root-card .pill {
+  background: var(--term-surface);
+  color: var(--term-text);
+  border-color: var(--term-line);
+}
+.root-card.selected .pill {
+  background: var(--ink);
+  color: var(--signal);
+  border-color: var(--ink);
+}
+.pill-warn {
+  border-color: var(--border);
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.pill-ref {
+  border-color: var(--border);
+  font-weight: 700;
+}
+.empty-state {
+  padding: 28px 16px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+/* Terminal Inspector (always dark cyberpunk terminal) */
+.inspector {
+  background: var(--term-bg);
+  background-image: var(--scanline);
+  color: var(--term-text);
+  border: 2px solid var(--ink);
+  box-shadow: 4px 4px 0 var(--shadow-color);
+  display: flex;
+  flex-direction: column;
+  min-height: 540px;
+  height: calc(100vh - 168px);
+}
+html[data-theme="dark"] .inspector {
+  border-color: var(--term-line);
+}
+.insp-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  background: var(--term-surface);
+  border-bottom: 1px solid var(--term-line);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--term-muted);
+  flex-shrink: 0;
+}
+.insp-topbar .left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--term-text);
+  font-weight: 700;
+}
+.insp-scroll {
+  padding: 14px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+}
+.insp-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.term-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 2px 6px;
+  border: 1px solid var(--term-line);
+  color: var(--term-text);
+  background: var(--term-surface);
+}
+.term-tag-sig {
+  background: var(--signal);
+  color: var(--ink);
+  border-color: var(--signal);
+}
+.insp-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--term-text);
+  word-break: break-word;
+  line-height: 1.25;
+}
+.path-bar {
+  margin-top: 9px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--term-surface);
+  border: 1px solid var(--term-line);
+  padding: 5px 8px;
+}
+.path-bar code {
+  font-size: 11px;
+  color: var(--signal);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+}
+.copy-btn {
+  border: 1px solid var(--term-line);
+  background: var(--term-bg);
+  color: var(--term-text);
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.copy-btn:hover {
+  background: var(--signal);
+  color: var(--ink);
+  border-color: var(--signal);
+}
+.insp-section {
+  margin-top: 13px;
+  padding-top: 11px;
+  border-top: 1px solid var(--term-line);
+}
+.insp-section h3 {
+  margin: 0 0 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--term-muted);
+}
+.insp-text {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--term-text);
+  line-height: 1.45;
+}
+.insp-header-quote {
+  margin: 0;
+  padding: 7px 10px;
+  border-left: 3px solid var(--signal);
+  background: var(--term-surface);
+  font-size: 12px;
+  color: var(--term-muted);
+  line-height: 1.45;
+}
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.metric-box {
+  background: var(--term-surface);
+  border: 1px solid var(--term-line);
+  padding: 7px 9px;
+}
+.metric-box .k {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--term-muted);
+}
+.metric-box .v {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--term-text);
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+}
+.crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--term-muted);
+}
+.link-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 3px;
+  margin: 0;
+  color: var(--term-text);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--term-line);
+  text-underline-offset: 2px;
+}
+.link-btn:hover {
+  background: var(--signal);
+  color: var(--ink);
+  text-decoration: none;
+}
+.ref-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ref-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  padding: 2px 0;
+  border-bottom: 1px solid #222630;
+}
+.ref-list li:last-child {
+  border-bottom: none;
+}
+.ref-list .loc {
+  font-family: var(--font-mono);
+  color: var(--term-muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+.areas-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+.area-cell {
+  background: var(--term-surface);
+  border: 1px solid var(--term-line);
+  padding: 4px 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--term-muted);
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.area-cell b {
+  color: var(--term-text);
+}
+
+@media (max-width: 980px) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+  .stage-panel {
+    height: 68vh;
+    min-height: 440px;
+  }
+  .inspector {
+    height: auto;
+    min-height: 320px;
+    max-height: none;
+  }
+  .match-count {
+    margin-left: 0;
+    width: 100%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><rect width="16" height="16" fill="#0e0f12"/><path fill="#c6ff3d" d="M2 3h4v1h-4zM10 3h4v1h-4zM2 4h1v1h-1zM5 4h1v1h-1zM10 4h1v1h-1zM13 4h1v1h-1zM2 5h1v1h-1zM5 5h6v1h-6zM13 5h1v1h-1zM2 6h4v1h-4zM10 6h4v1h-4zM3 7h1v1h-1zM12 7h1v1h-1zM4 8h1v1h-1zM11 8h1v1h-1zM5 9h1v1h-1zM10 9h1v1h-1zM6 10h4v1h-4zM6 11h1v1h-1zM9 11h1v1h-1zM6 12h1v1h-1zM9 12h1v1h-1zM6 13h4v1h-4z"/></svg>
+      <div>
+        <div class="brand-title-row">
+          <span class="live-dot" aria-hidden="true"></span>
+          <h1 id="pageTitle"></h1>
+        </div>
+        <p id="pageSubtitle"></p>
+      </div>
+    </div>
+    <div class="stats-strip" id="statsStrip"></div>
+  </div>
+</header>
+
+<section class="controls" aria-label="Map controls">
+  <div class="controls-row">
+    <div class="view-switch" role="group" aria-label="View mode">
+      <button class="btn active" id="viewGraphBtn" data-view="graph" type="button">Graph</button>
+      <button class="btn" id="viewOutlineBtn" data-view="outline" type="button">Outline</button>
+    </div>
+    <div class="search-wrap">
+      <input id="searchInput" type="search" placeholder="Filter path, doc, summary... (Enter = focus)" aria-label="Filter map">
+      <span class="search-hint">/</span>
+    </div>
+    <span class="toolbar-sep" aria-hidden="true"></span>
+    <button class="btn" id="expandAllBtn" type="button">Expand all</button>
+    <button class="btn" id="collapseSubsBtn" type="button">Subsystems</button>
+    <button class="btn" id="collapseDocsBtn" type="button">Docs only</button>
+    <button class="btn" id="themeBtn" type="button">Dark term</button>
+  </div>
+  <div class="controls-row">
+    <div class="chips" id="layerChips"></div>
+    <div class="match-count" id="matchCount"></div>
+  </div>
+</section>
+
+<main class="layout">
+  <section class="stage-panel" aria-label="Codebase tree view">
+    <div id="graphView" style="display:flex;flex-direction:column;flex:1 1 auto;min-height:0;">
+      <div class="graph-hud">
+        <div class="graph-meta">
+          <span class="legend-item"><i class="sw sw-root"></i>Root</span>
+          <span class="legend-item"><i class="sw sw-doc"></i>Doc</span>
+          <span class="legend-item"><i class="sw sw-sub"></i>Subsystem</span>
+          <span class="legend-item"><i class="sw sw-file"></i>File</span>
+          <span class="legend-item"><i class="sw sw-sig"></i>Active</span>
+        </div>
+        <div class="graph-actions">
+          <button class="hud-btn" id="zoomOutBtn" type="button" aria-label="Zoom out">-</button>
+          <span class="zoom-readout" id="zoomReadout">100%</span>
+          <button class="hud-btn" id="zoomInBtn" type="button" aria-label="Zoom in">+</button>
+          <button class="hud-btn" id="fitBtn" type="button">Fit</button>
+        </div>
+      </div>
+      <div class="graph-canvas-wrap" id="graphWrap">
+        <svg id="treeSvg" role="img" aria-label="Interactive horizontal documentation to source tree graph">
+          <defs>
+            <pattern id="gridPattern" width="24" height="24" patternUnits="userSpaceOnUse">
+              <rect id="gridDot" x="0" y="0" width="2" height="2" fill="#d0d5dd"></rect>
+            </pattern>
+          </defs>
+          <rect width="100%" height="100%" fill="url(#gridPattern)"></rect>
+          <g id="treeViewport">
+            <g id="edgesLayer"></g>
+            <g id="nodesLayer"></g>
+          </g>
+        </svg>
+        <div class="graph-empty hidden" id="graphEmpty">No matching nodes</div>
+      </div>
+      <div class="graph-hint-bar">
+        <span>Drag pan / Wheel zoom / Click node / [+N] expand branch</span>
+        <span>Keys: / search, Enter focus, F fit, +/- zoom</span>
+      </div>
+    </div>
+    <div id="outlineView" class="outline-wrap hidden">
+      <div id="treeRoot"></div>
+    </div>
+  </section>
+
+  <aside class="inspector" aria-label="Node inspector">
+    <div class="insp-topbar">
+      <span class="left"><span class="live-dot" aria-hidden="true"></span>Inspector</span>
+      <span id="inspKindLabel">ROOT</span>
+    </div>
+    <div class="insp-scroll" id="inspectorBody"></div>
+  </aside>
+</main>
+
+<script id="docmap-data" type="application/json">{"layers":[{"id":"doc","label":"Doc"},{"id":"proto","label":"Proto"},{"id":"agent","label":"Agent"},{"id":"stage","label":"Stage"},{"id":"client","label":"Client"},{"id":"web","label":"Web UI"},{"id":"engine","label":"Engine"},{"id":"tools","label":"Tools"},{"id":"config","label":"Config"}],"parent_docs":[{"cross_refs":["beta-guide","engine-guide","serve-guide"],"doc_loc":67,"exists":true,"file_count":96,"header":"Process map, transport boundaries, MoE memory tiers, and invariants for the PubliCompute node repository (`v0.6.0`).","id":"architecture","layer":"doc","layer_label":"Doc","loc":59464,"optional":true,"path":"docs/architecture.md","subsystems":[{"file_count":9,"files":[{"binary":false,"bytes":2418,"cross_refs":[],"dir":"proto/publicompute/common/v1","exists":true,"header":"Shared types used in enrollment, work assignments, and status messages.","layer":"proto","layer_label":"Proto","loc":84,"name":"common.proto","path":"proto/publicompute/common/v1/common.proto","summary":"Shared enums, primitives, slot reports."},{"binary":false,"bytes":1732,"cross_refs":[],"dir":"proto/publicompute/node/v1","exists":true,"header":"Boot attestation ties a session to a TPM identity and a measured system state.","layer":"proto","layer_label":"Proto","loc":57,"name":"attestation.proto","path":"proto/publicompute/node/v1/attestation.proto","summary":"Node attestation challenge/response."},{"binary":false,"bytes":7344,"cross_refs":[],"dir":"proto/publicompute/node/v1","exists":true,"header":"The coordinator assigns each stage a layer range, its neighbors, and the settings it needs to join the chain.","layer":"proto","layer_label":"Proto","loc":165,"name":"chain.proto","path":"proto/publicompute/node/v1/chain.proto","summary":"Chain topology, layer ranges, peer endpoints."},{"binary":false,"bytes":3098,"cross_refs":[],"dir":"proto/publicompute/node/v1","exists":true,"header":"Enrollment runs on one bidirectional QUIC stream.","layer":"proto","layer_label":"Proto","loc":88,"name":"enrollment.proto","path":"proto/publicompute/node/v1/enrollment.proto","summary":"Node enrollment and TLS cert issuance."},{"binary":false,"bytes":6132,"cross_refs":[],"dir":"proto/publicompute/node/v1","exists":true,"header":"Hardware capacity and host policy inform scheduling.","layer":"proto","layer_label":"Proto","loc":176,"name":"hardware.proto","path":"proto/publicompute/node/v1/hardware.proto","summary":"GPU, VRAM, RAM, CPU, network specs."},{"binary":false,"bytes":12510,"cross_refs":[],"dir":"proto/publicompute/node/v1","exists":true,"header":"The node opens the control stream first on a mutually authenticated QUIC connection.","layer":"proto","layer_label":"Proto","loc":343,"name":"session.proto","path":"proto/publicompute/node/v1/session.proto","summary":"mTLS QUIC control stream and lease lifecycle."},{"binary":false,"bytes":6487,"cross_refs":[],"dir":"proto/publicompute/node/v1","exists":true,"header":"Offers and renewals travel on the control stream.","layer":"proto","layer_label":"Proto","loc":209,"name":"work.proto","path":"proto/publicompute/node/v1/work.proto","summary":"Work leases, slot events, room relay frames."},{"binary":false,"bytes":8350,"cross_refs":[],"dir":"proto/publicompute/stage/v1","exists":true,"header":"Stage links use one TCP connection per stream.","layer":"proto","layer_label":"Proto","loc":238,"name":"stage.proto","path":"proto/publicompute/stage/v1/stage.proto","summary":"Inter-stage activations, tokens, cache acks."},{"binary":false,"bytes":4296,"cross_refs":[],"dir":"proto/publicompute/stage/service/v1","exists":true,"header":"Local interface between the node agent and the head in service mode.","layer":"proto","layer_label":"Proto","loc":143,"name":"service.proto","path":"proto/publicompute/stage/service/v1/service.proto","summary":"Head stage local service pipe RPCs."}],"id":"proto-contracts","layer":"proto","layer_label":"Proto","loc":1503,"summary":"Wire schemas: coordinator, agent, stage.","title":"Protocol Contracts (Protobuf)"},{"file_count":15,"files":[{"binary":false,"bytes":636,"cross_refs":[],"dir":"proto/rust","exists":true,"header":"","layer":"config","layer_label":"Config","loc":26,"name":"Cargo.toml","path":"proto/rust/Cargo.toml","summary":"Crate manifest: publicompute-proto."},{"binary":false,"bytes":908,"cross_refs":[],"dir":"proto/rust","exists":true,"header":"Compile the shared schemas with the Rust protobuf compiler so a build needs only the schema files and Cargo dependencies.","layer":"proto","layer_label":"Proto","loc":26,"name":"build.rs","path":"proto/rust/build.rs","summary":"Compile .proto via protox + prost-build."},{"binary":false,"bytes":1203,"cross_refs":[],"dir":"proto/rust/src","exists":true,"header":"Generated message types and length-delimited stream framing.","layer":"proto","layer_label":"Proto","loc":39,"name":"lib.rs","path":"proto/rust/src/lib.rs","summary":"Crate root: proto, wire, room, Merkle exports."},{"binary":false,"bytes":2367,"cross_refs":[],"dir":"proto/rust/src","exists":true,"header":"A frame starts with a varint payload length followed by one protobuf message.","layer":"proto","layer_label":"Proto","loc":64,"name":"wire.rs","path":"proto/rust/src/wire.rs","summary":"Length-prefixed frame codec and bounds."},{"binary":false,"bytes":40616,"cross_refs":["beta-guide","serve-guide"],"dir":"proto/rust/src","exists":true,"header":"End-to-end encryption between a room member and the first host of a private chain.","layer":"proto","layer_label":"Proto","loc":1156,"name":"room.rs","path":"proto/rust/src/room.rs","summary":"ROOM_E2E_V1 client-to-head encryption."},{"binary":false,"bytes":23100,"cross_refs":[],"dir":"proto/rust/src/room","exists":true,"header":"","layer":"proto","layer_label":"Proto","loc":581,"name":"tests.rs","path":"proto/rust/src/room/tests.rs","summary":"ROOM_E2E_V1 crypto, replay, pin unit tests."},{"binary":false,"bytes":10454,"cross_refs":[],"dir":"proto/rust/src","exists":true,"header":"Per-tensor Merkle integrity for peer-to-peer GGUF chunk seeding (`pc-gguf-merkle-v1`).","layer":"proto","layer_label":"Proto","loc":285,"name":"gguf_merkle.rs","path":"proto/rust/src/gguf_merkle.rs","summary":"GGUF slice Merkle hashing and proof verify."},{"binary":false,"bytes":18219,"cross_refs":[],"dir":"proto/rust/tests","exists":true,"header":"The control-stream fixture from proto/wire checks that both implementations agree on framing and message decoding.","layer":"proto","layer_label":"Proto","loc":463,"name":"golden.rs","path":"proto/rust/tests/golden.rs","summary":"Control stream and Merkle golden tests."},{"binary":false,"bytes":2893,"cross_refs":[],"dir":"proto/rust/tests","exists":true,"header":"Private room messages must encode to the same bytes here and in proto/wire.","layer":"proto","layer_label":"Proto","loc":63,"name":"room.rs","path":"proto/rust/tests/room.rs","summary":"ROOM_E2E_V1 cross-language interop tests."},{"binary":true,"bytes":382,"cross_refs":[],"dir":"proto/testdata","exists":true,"header":"","layer":"proto","layer_label":"Proto","loc":0,"name":"control_stream.bin","path":"proto/testdata/control_stream.bin","summary":"Binary control stream fixture."},{"binary":false,"bytes":314,"cross_refs":[],"dir":"proto/testdata","exists":true,"header":"","layer":"proto","layer_label":"Proto","loc":7,"name":"gguf_merkle.json","path":"proto/testdata/gguf_merkle.json","summary":"GGUF Merkle root and proof vectors."},{"binary":false,"bytes":6742,"cross_refs":[],"dir":"proto/testdata","exists":true,"header":"","layer":"proto","layer_label":"Proto","loc":106,"name":"room.json","path":"proto/testdata/room.json","summary":"Room key and turn metadata fixture."},{"binary":false,"bytes":202,"cross_refs":[],"dir":"proto/testdata","exists":true,"header":"","layer":"proto","layer_label":"Proto","loc":8,"name":"room_frames.hex","path":"proto/testdata/room_frames.hex","summary":"Hex-encoded ROOM_E2E_V1 frame vectors."},{"binary":false,"bytes":7309,"cross_refs":[],"dir":"proto/testdata/logic","exists":true,"header":"","layer":"proto","layer_label":"Proto","loc":450,"name":"vectors.json","path":"proto/testdata/logic/vectors.json","summary":"Shared wire/commitment vectors."},{"binary":false,"bytes":1343,"cross_refs":[],"dir":"proto/testdata/logic","exists":true,"header":"","layer":"proto","layer_label":"Proto","loc":32,"name":"ours.json","path":"proto/testdata/logic/ours.json","summary":"Reference encoding vectors."}],"id":"proto-rust","layer":"proto","layer_label":"Proto","loc":3306,"summary":"Generated prost types, framing, ROOM_E2E_V1, GGUF Merkle, golden vectors.","title":"Rust Wire Framing, Room E2E \u0026 Merkle"},{"file_count":14,"files":[{"binary":false,"bytes":2264,"cross_refs":[],"dir":"agent","exists":true,"header":"","layer":"config","layer_label":"Config","loc":63,"name":"Cargo.toml","path":"agent/Cargo.toml","summary":"Crate manifest: publicompute-agent."},{"binary":false,"bytes":29588,"cross_refs":[],"dir":"agent/src","exists":true,"header":"The agent enrolls with the coordinator, advertises local capacity and runs stage processes for coordinator assignments.","layer":"agent","layer_label":"Agent","loc":722,"name":"main.rs","path":"agent/src/main.rs","summary":"Agent entry: enroll, advertise, supervise stages."},{"binary":false,"bytes":15633,"cross_refs":[],"dir":"agent/src","exists":true,"header":"The data directory holds the ECDSA P-256 signing key separately from the serialized enrollment response.","layer":"agent","layer_label":"Agent","loc":372,"name":"identity.rs","path":"agent/src/identity.rs","summary":"Local Ed25519 keypair storage and signing."},{"binary":false,"bytes":3101,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Enrollment exchanges a certificate request and proof of work for the node certificate.","layer":"agent","layer_label":"Agent","loc":75,"name":"enroll.rs","path":"agent/src/enroll.rs","summary":"Coordinator enrollment and TLS cert fetch."},{"binary":false,"bytes":75558,"cross_refs":["beta-guide"],"dir":"agent/src","exists":true,"header":"The local control protocol uses one JSON line per request and reply.","layer":"agent","layer_label":"Agent","loc":1825,"name":"control.rs","path":"agent/src/control.rs","summary":"JSON-lines Unix socket control server."},{"binary":false,"bytes":10953,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Contribution preferences persist independently of the coordinator connection.","layer":"agent","layer_label":"Agent","loc":284,"name":"contribution.rs","path":"agent/src/contribution.rs","summary":"Contribution state and seat accounting."},{"binary":false,"bytes":38116,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Enrollment and session handshakes report the available CPU, memory, storage, operating system and accelerators.","layer":"agent","layer_label":"Agent","loc":1019,"name":"hardware.rs","path":"agent/src/hardware.rs","summary":"CPU, AVX2, RAM, disk, OS probes."},{"binary":false,"bytes":20611,"cross_refs":[],"dir":"agent/src","exists":true,"header":"The agent queries the driver utility in a child process for inventory and telemetry.","layer":"agent","layer_label":"Agent","loc":579,"name":"gpu.rs","path":"agent/src/gpu.rs","summary":"NVIDIA GPU, VRAM, compute cap, driver probe."},{"binary":false,"bytes":32503,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Measure the host's line without sending bulk traffic to the coordinator.","layer":"agent","layer_label":"Agent","loc":965,"name":"network.rs","path":"agent/src/network.rs","summary":"QUIC endpoint, TLS config, keepalives."},{"binary":false,"bytes":11208,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Classify UDP reachability with two STUN binding requests from the same socket to different ports.","layer":"agent","layer_label":"Agent","loc":311,"name":"nat.rs","path":"agent/src/nat.rs","summary":"Reachability and NAT diagnostic probes."},{"binary":false,"bytes":3044,"cross_refs":[],"dir":"agent/src","exists":true,"header":"The agent uses QUIC with TLS 1.3 and trusts only the configured coordinator CA.","layer":"agent","layer_label":"Agent","loc":78,"name":"transport.rs","path":"agent/src/transport.rs","summary":"Stream and datagram transport helpers."},{"binary":false,"bytes":2879,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Length-prefixed protobuf messages let consecutive frames share one QUIC stream.","layer":"agent","layer_label":"Agent","loc":95,"name":"framed.rs","path":"agent/src/framed.rs","summary":"Async framed protobuf reader/writer."},{"binary":false,"bytes":54937,"cross_refs":[],"dir":"agent/src","exists":true,"header":"The bridge carries stage TCP connections through a peer endpoint so stages can communicate across NAT.","layer":"agent","layer_label":"Agent","loc":1300,"name":"bridge.rs","path":"agent/src/bridge.rs","summary":"Stream bridge: peer links \u003c-\u003e local stage."},{"binary":false,"bytes":15414,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Echo a bounded sequence on a separate protocol so a probe cannot reach a stage.","layer":"agent","layer_label":"Agent","loc":477,"name":"peer_echo.rs","path":"agent/src/peer_echo.rs","summary":"Peer loopback and RTT echo probe."}],"id":"agent-core","layer":"agent","layer_label":"Agent","loc":8165,"summary":"Daemon entry, Ed25519 enrollment, control socket, hardware probe, QUIC/NAT.","title":"Agent Daemon, Identity \u0026 Networking"},{"file_count":20,"files":[{"binary":false,"bytes":70809,"cross_refs":[],"dir":"agent/src","exists":true,"header":"The control stream carries offers, lease updates and heartbeats.","layer":"agent","layer_label":"Agent","loc":1589,"name":"session.rs","path":"agent/src/session.rs","summary":"Control-stream loop: heartbeats, offers, leases."},{"binary":false,"bytes":21354,"cross_refs":["beta-guide","serve-guide"],"dir":"agent/src/session","exists":true,"header":"`ROOM_E2E_V1` turn handler: key exchange, prompt upload, sealed decode, verified slot release.","layer":"agent","layer_label":"Agent","loc":472,"name":"room.rs","path":"agent/src/session/room.rs","summary":"Room turn relay to local head stage."},{"binary":false,"bytes":7342,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Model file roles, SHA-256 weight fingerprinting, symlink-safe I/O, and HTTPS download policy.","layer":"agent","layer_label":"Agent","loc":225,"name":"models.rs","path":"agent/src/models.rs","summary":"Model catalog, hash verify, slice-first scheduler."},{"binary":false,"bytes":66906,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Custom model cache under `models_dir/custom/\u003c16-hex-fp\u003e/` (`stage_*.gguf`, `.json` sidecars, PLE/MTP files).","layer":"agent","layer_label":"Agent","loc":1909,"name":"custom_cache.rs","path":"agent/src/custom_cache.rs","summary":"Custom room weight cache and cleanup."},{"binary":false,"bytes":249773,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Partial GGUF reader and slice-first stage recomposer.","layer":"agent","layer_label":"Agent","loc":6975,"name":"gguf_partial.rs","path":"agent/src/gguf_partial.rs","summary":"HTTP range downloader for GGUF layer slices."},{"binary":false,"bytes":23341,"cross_refs":[],"dir":"agent/src","exists":true,"header":"Verified peer-to-peer GGUF chunk seeding over the existing iroh/QUIC endpoint (`ALPN = \"publicompute/gguf-seed/1\"`).","layer":"agent","layer_label":"Agent","loc":630,"name":"gguf_seed.rs","path":"agent/src/gguf_seed.rs","summary":"Background full-model fetch and peer seed state."},{"binary":false,"bytes":170969,"cross_refs":[],"dir":"agent/src","exists":true,"header":"The coordinator assigns one stage to the agent.","layer":"agent","layer_label":"Agent","loc":3831,"name":"stages.rs","path":"agent/src/stages.rs","summary":"Stage subprocess supervision and restarts."},{"binary":false,"bytes":28495,"cross_refs":[],"dir":"agent/src/stages","exists":true,"header":"Custom room stage preparation, caching, and background full-model completion.","layer":"agent","layer_label":"Agent","loc":759,"name":"custom.rs","path":"agent/src/stages/custom.rs","summary":"Custom room stage spawn and flag isolation."},{"binary":false,"bytes":37336,"cross_refs":[],"dir":"agent/src/stages","exists":true,"header":"`ROOM_E2E_V1` capability verification, grant admission, and head request routing.","layer":"agent","layer_label":"Agent","loc":792,"name":"room.rs","path":"agent/src/stages/room.rs","summary":"Room head pipe wiring to stage process."},{"binary":false,"bytes":153,"cross_refs":[],"dir":"agent/src/engine","exists":true,"header":"Process supervision, streaming output, progress and telemetry helpers for stages.","layer":"agent","layer_label":"Agent","loc":6,"name":"mod.rs","path":"agent/src/engine/mod.rs","summary":"Engine supervisor module exports."},{"binary":false,"bytes":4778,"cross_refs":[],"dir":"agent/src/engine","exists":true,"header":"Stage children run in their own process group.","layer":"agent","layer_label":"Agent","loc":120,"name":"managed.rs","path":"agent/src/engine/managed.rs","summary":"Managed child lifecycle, logs, shutdown."},{"binary":false,"bytes":2655,"cross_refs":[],"dir":"agent/src/engine","exists":true,"header":"Dual-bounded (item count + byte budget) non-blocking output queue with sticky saturation.","layer":"agent","layer_label":"Agent","loc":94,"name":"output.rs","path":"agent/src/engine/output.rs","summary":"Stage stdout/stderr structured line parser."},{"binary":false,"bytes":2600,"cross_refs":[],"dir":"agent/src/engine","exists":true,"header":"A monotonic counter lets the coordinator tell useful work from heartbeats.","layer":"agent","layer_label":"Agent","loc":98,"name":"progress.rs","path":"agent/src/engine/progress.rs","summary":"Download/load progress aggregation."},{"binary":false,"bytes":3955,"cross_refs":[],"dir":"agent/src/engine","exists":true,"header":"Request counters track both process-lifetime and cumulative totals for heartbeats.","layer":"agent","layer_label":"Agent","loc":119,"name":"stats.rs","path":"agent/src/engine/stats.rs","summary":"Stage throughput, memory, KV stats."},{"binary":false,"bytes":11110,"cross_refs":[],"dir":"agent/src/bin","exists":true,"header":"Stage process fixture for exercising supervision and the head service protocol.","layer":"agent","layer_label":"Agent","loc":269,"name":"fake_stage.rs","path":"agent/src/bin/fake_stage.rs","summary":"CPU mock stage binary for tests."},{"binary":false,"bytes":3157,"cross_refs":[],"dir":"agent/src/bin","exists":true,"header":"Standalone CLI wrapper around `gguf_partial` for local GGUF inspection and layer-range slicing.","layer":"agent","layer_label":"Agent","loc":116,"name":"gguf_slice.rs","path":"agent/src/bin/gguf_slice.rs","summary":"CLI tool to inspect/slice GGUF layer ranges."},{"binary":false,"bytes":37100,"cross_refs":[],"dir":"agent/src","exists":true,"header":"These opt-in integration tests run a two-stage chain both over direct TCP and through two agents using an in-process relay.","layer":"agent","layer_label":"Agent","loc":738,"name":"bridge_stage_tests.rs","path":"agent/src/bridge_stage_tests.rs","summary":"Stream bridge tests with fake_stage."},{"binary":false,"bytes":62034,"cross_refs":[],"dir":"agent/src/session/tests","exists":true,"header":"","layer":"agent","layer_label":"Agent","loc":1593,"name":"custom_tests.rs","path":"agent/src/session/tests/custom_tests.rs","summary":"Custom room lease and teardown tests."},{"binary":false,"bytes":45496,"cross_refs":[],"dir":"agent/src/session/tests","exists":true,"header":"","layer":"agent","layer_label":"Agent","loc":1142,"name":"room_tests.rs","path":"agent/src/session/tests/room_tests.rs","summary":"Room head routing and slot report tests."},{"binary":false,"bytes":17558,"cross_refs":[],"dir":"agent/tests","exists":true,"header":"","layer":"agent","layer_label":"Agent","loc":448,"name":"startup.rs","path":"agent/tests/startup.rs","summary":"Agent startup, flag, socket tests."}],"id":"agent-sessions-models","layer":"agent","layer_label":"Agent","loc":21925,"summary":"Leases, room relay, slice-first GGUF fetch, stage supervision, tests.","title":"Sessions, Models \u0026 Stage Management"},{"file_count":26,"files":[{"binary":false,"bytes":810,"cross_refs":[],"dir":"stage","exists":true,"header":"","layer":"config","layer_label":"Config","loc":27,"name":"Cargo.toml","path":"stage/Cargo.toml","summary":"Crate manifest: publicompute-stage."},{"binary":false,"bytes":1597,"cross_refs":[],"dir":"stage","exists":true,"header":"Embed the native engine's library directory in the runtime search path when the llama feature is enabled.","layer":"stage","layer_label":"Stage","loc":30,"name":"build.rs","path":"stage/build.rs","summary":"Conditional native engine link config."},{"binary":false,"bytes":9860,"cross_refs":[],"dir":"stage/src","exists":true,"header":"A stage evaluates a contiguous layer range in an inference chain.","layer":"stage","layer_label":"Stage","loc":252,"name":"lib.rs","path":"stage/src/lib.rs","summary":"Stage library module exports."},{"binary":false,"bytes":43826,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Stage command line. Subcommands run a layer range in a chain, run the reference in one process, replay tokens, or compare recorded outputs.","layer":"stage","layer_label":"Stage","loc":916,"name":"main.rs","path":"stage/src/main.rs","summary":"Stage binary entry and CLI flags."},{"binary":false,"bytes":101359,"cross_refs":[],"dir":"stage/src","exists":true,"header":"A stage has one compute thread and separate stream readers and writers.","layer":"stage","layer_label":"Stage","loc":2277,"name":"stage.rs","path":"stage/src/stage.rs","summary":"Compute thread and decoupled stream loops."},{"binary":false,"bytes":166157,"cross_refs":[],"dir":"stage/src","exists":true,"header":"The head assigns slots, sends prefill blocks and generation steps, and commits tokens returned by the tail.","layer":"stage","layer_label":"Stage","loc":3576,"name":"head.rs","path":"stage/src/head.rs","summary":"Tokenization, prompt ingest, reply assembly."},{"binary":false,"bytes":37483,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Local service for the head over inherited pipes or a loopback socket.","layer":"stage","layer_label":"Stage","loc":911,"name":"service.rs","path":"stage/src/service.rs","summary":"Head local service pipe request dispatch."},{"binary":false,"bytes":49139,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Own the native engine and the contexts for a contiguous range of layers.","layer":"stage","layer_label":"Stage","loc":1073,"name":"engine.rs","path":"stage/src/engine.rs","summary":"Safe facade over llama-sys and simulator."},{"binary":false,"bytes":26334,"cross_refs":[],"dir":"stage/src","exists":true,"header":"The head owns the authoritative transcript.","layer":"stage","layer_label":"Stage","loc":681,"name":"conversation.rs","path":"stage/src/conversation.rs","summary":"Sequence state, prefix tracking, cancel."},{"binary":false,"bytes":45023,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Each stage reserves context memory by conversation and attempt.","layer":"stage","layer_label":"Stage","loc":1117,"name":"slot.rs","path":"stage/src/slot.rs","summary":"Concurrent execution slot pool."},{"binary":false,"bytes":12518,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Requested and effective attention cache settings, validated without the native engine.","layer":"stage","layer_label":"Stage","loc":308,"name":"kv_cache.rs","path":"stage/src/kv_cache.rs","summary":"KV allocation, rollback, eviction, tracking."},{"binary":false,"bytes":12281,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Head-side parked KV prefix cache.","layer":"stage","layer_label":"Stage","loc":361,"name":"parking.rs","path":"stage/src/parking.rs","summary":"Conversation state park/restore."},{"binary":false,"bytes":17206,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Expert CPU offload configuration and tensor override pattern builders.","layer":"stage","layer_label":"Stage","loc":480,"name":"offload.rs","path":"stage/src/offload.rs","summary":"VRAM/RAM expert offload budgets."},{"binary":false,"bytes":5561,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Expert routing traces use one JSONL record per conversation, step, and layer.","layer":"stage","layer_label":"Stage","loc":151,"name":"experts.rs","path":"stage/src/experts.rs","summary":"JSONL expert routing trace writer."},{"binary":false,"bytes":31571,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Drafting puts consecutive rows of one conversation in a group step.","layer":"stage","layer_label":"Stage","loc":761,"name":"draft.rs","path":"stage/src/draft.rs","summary":"Speculative drafting and MTP verify loop."},{"binary":false,"bytes":58404,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Shared sampling for the tail, reference, and verifier.","layer":"stage","layer_label":"Stage","loc":1374,"name":"sampling.rs","path":"stage/src/sampling.rs","summary":"Tail sampling: temp, top-p, top-k, seed."},{"binary":false,"bytes":21146,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Write one JSONL record per conversation and a JSON run summary.","layer":"stage","layer_label":"Stage","loc":502,"name":"output.rs","path":"stage/src/output.rs","summary":"UTF-8 boundary hold and stop sequences."},{"binary":false,"bytes":32186,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Admission state shared by the head and the single-process reference.","layer":"stage","layer_label":"Stage","loc":769,"name":"admission.rs","path":"stage/src/admission.rs","summary":"Memory/load admission control."},{"binary":false,"bytes":2828,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Count discarded traffic and rejected link epochs for the head's summary.","layer":"stage","layer_label":"Stage","loc":76,"name":"safeguards.rs","path":"stage/src/safeguards.rs","summary":"Bounds checks for tensors, batches, frames."},{"binary":false,"bytes":31258,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Estimate throughput for each number of in-flight groups.","layer":"stage","layer_label":"Stage","loc":678,"name":"calibration.rs","path":"stage/src/calibration.rs","summary":"Startup throughput and memory calibration."},{"binary":false,"bytes":10512,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Engine-independent probe for sustained host-to-device PCIe bandwidth.","layer":"stage","layer_label":"Stage","loc":306,"name":"pcie.rs","path":"stage/src/pcie.rs","summary":"PCIe bandwidth and transfer probes."},{"binary":false,"bytes":89248,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Each stage stream has a TCP connection and uses a varint length prefix for one protobuf message.","layer":"stage","layer_label":"Stage","loc":1949,"name":"network.rs","path":"stage/src/network.rs","summary":"Inter-stage activation/token streams."},{"binary":false,"bytes":54876,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Stage links with credentials use mutual TLS 1.3.","layer":"stage","layer_label":"Stage","loc":1196,"name":"tls.rs","path":"stage/src/tls.rs","summary":"mTLS config for peer stage links."},{"binary":false,"bytes":7012,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Record process-wide time by phase in nanoseconds.","layer":"stage","layer_label":"Stage","loc":201,"name":"timings.rs","path":"stage/src/timings.rs","summary":"Prefill, decode, queue latency timings."},{"binary":false,"bytes":13925,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Replay the tail's seeded samples with the verifier's logits and count disagreements.","layer":"stage","layer_label":"Stage","loc":319,"name":"seed_check.rs","path":"stage/src/seed_check.rs","summary":"Deterministic seed/logit parity helper."},{"binary":false,"bytes":51733,"cross_refs":[],"dir":"stage/src","exists":true,"header":"Drive the head and stage state machines with a seeded clock and message queues.","layer":"stage","layer_label":"Stage","loc":1175,"name":"simulator.rs","path":"stage/src/simulator.rs","summary":"CPU mock engine for tests without GPU."}],"id":"stage-worker","layer":"stage","layer_label":"Stage","loc":21466,"summary":"Layer-range compute worker, VRAM/RAM offload, MTP drafting, peer streaming.","title":"GPU Pipeline Stage Worker"},{"file_count":12,"files":[{"binary":false,"bytes":283,"cross_refs":[],"dir":"stage/llama-sys","exists":true,"header":"","layer":"config","layer_label":"Config","loc":12,"name":"Cargo.toml","path":"stage/llama-sys/Cargo.toml","summary":"Crate manifest: llama-sys."},{"binary":false,"bytes":2607,"cross_refs":[],"dir":"stage/llama-sys","exists":true,"header":"Bind the native inference interface from headers in PUBLICOMPUTE_LLAMA_DIR and link the shared libraries in PUBLICOMPUTE_LLAMA_LIB.","layer":"stage","layer_label":"Stage","loc":56,"name":"build.rs","path":"stage/llama-sys/build.rs","summary":"Bindgen generation and libllama/libggml link."},{"binary":false,"bytes":63,"cross_refs":[],"dir":"stage/llama-sys","exists":true,"header":"","layer":"stage","layer_label":"Stage","loc":3,"name":"wrapper.h","path":"stage/llama-sys/wrapper.h","summary":"C wrapper header for stage APIs."},{"binary":false,"bytes":309,"cross_refs":[],"dir":"stage/llama-sys/src","exists":true,"header":"Raw native bindings. The stage crate owns the safe wrappers and the lifetimes of objects allocated through this interface.","layer":"stage","layer_label":"Stage","loc":6,"name":"lib.rs","path":"stage/llama-sys/src/lib.rs","summary":"Raw unsafe bindings to native engine."},{"binary":false,"bytes":677,"cross_refs":[],"dir":"stage/llama-sys/tests","exists":true,"header":"Check that the native ABI exposes writable layer bounds and that their defaults select the full layer range.","layer":"stage","layer_label":"Stage","loc":20,"name":"layer_range.rs","path":"stage/llama-sys/tests/layer_range.rs","summary":"FFI half-open layer range tests."},{"binary":false,"bytes":2999,"cross_refs":[],"dir":"stage/tests/support","exists":true,"header":"","layer":"stage","layer_label":"Stage","loc":68,"name":"mod.rs","path":"stage/tests/support/mod.rs","summary":"Shared stage test fixtures."},{"binary":false,"bytes":7310,"cross_refs":[],"dir":"stage/tests","exists":true,"header":"Set PUBLICOMPUTE_MINI_GGUF to the mini Qwen hybrid model for f16 cache tests.","layer":"stage","layer_label":"Stage","loc":213,"name":"attention_cache.rs","path":"stage/tests/attention_cache.rs","summary":"Attention cache sizing and rollback tests."},{"binary":false,"bytes":6943,"cross_refs":[],"dir":"stage/tests","exists":true,"header":"Check recurrent state rewind with a small weight fixture.","layer":"stage","layer_label":"Stage","loc":151,"name":"draft_deepseek.rs","path":"stage/tests/draft_deepseek.rs","summary":"DeepSeek-style MTP draft parity tests."},{"binary":false,"bytes":11781,"cross_refs":[],"dir":"stage/tests","exists":true,"header":"Exercise draft rewind with a small CPU-loaded weight fixture.","layer":"stage","layer_label":"Stage","loc":261,"name":"draft_engine.rs","path":"stage/tests/draft_engine.rs","summary":"Engine draft/verify loop simulator tests."},{"binary":false,"bytes":32172,"cross_refs":[],"dir":"stage/tests","exists":true,"header":"Exercise the tail engine's draft context on small weight fixtures.","layer":"stage","layer_label":"Stage","loc":661,"name":"draft_mtp.rs","path":"stage/tests/draft_mtp.rs","summary":"MTP draft acceptance and rollback tests."},{"binary":false,"bytes":9528,"cross_refs":[],"dir":"stage/tests","exists":true,"header":"Prompt lookup without a draft model must not change the output.","layer":"stage","layer_label":"Stage","loc":222,"name":"lookup_parity.rs","path":"stage/tests/lookup_parity.rs","summary":"Prompt-lookup cache parity tests."},{"binary":false,"bytes":57277,"cross_refs":[],"dir":"stage/tests","exists":true,"header":"Native parity over the real stage and service links.","layer":"stage","layer_label":"Stage","loc":1426,"name":"parked_parity.rs","path":"stage/tests/parked_parity.rs","summary":"Parked/restored token parity tests."}],"id":"stage-ffi-tests","layer":"stage","layer_label":"Stage","loc":3099,"summary":"llama.cpp C FFI crate and stage parity test suites.","title":"Native FFI Bindings \u0026 Stage Parity Tests"}],"summary":"QUIC control stream, ROOM_E2E_V1 crypto, agent orchestration, partial GGUF slicing, stage pipeline.","title":"System Architecture \u0026 Protocol"},{"cross_refs":["architecture","serve-guide","windows-guide"],"doc_loc":95,"exists":true,"file_count":17,"header":"No account required. `publicompute-agent` generates a local Ed25519 node identity on install; every Chain uses `ROOM_E2E_V1` end-to-end encryption.","id":"beta-guide","layer":"doc","layer_label":"Doc","loc":11440,"optional":false,"path":"docs/beta-tester-guide.md","subsystems":[{"file_count":7,"files":[{"binary":false,"bytes":742,"cross_refs":[],"dir":"client","exists":true,"header":"","layer":"config","layer_label":"Config","loc":28,"name":"Cargo.toml","path":"client/Cargo.toml","summary":"Crate manifest: publicompute."},{"binary":false,"bytes":71421,"cross_refs":[],"dir":"client/src","exists":true,"header":"Interactive TUI (Home, Dashboard, Settings, lobby/join/create, embedded Web UI) and one-shot CLI dispatch over the local agent socket.","layer":"client","layer_label":"Client","loc":1819,"name":"main.rs","path":"client/src/main.rs","summary":"CLI dispatch and live dashboard entry."},{"binary":false,"bytes":51142,"cross_refs":[],"dir":"client/src","exists":true,"header":"Pure terminal frame renderer: builds width-clamped ANSI rows with zero I/O.","layer":"client","layer_label":"Client","loc":1271,"name":"render.rs","path":"client/src/render.rs","summary":"TUI layout: status, lobby, progress bars."},{"binary":false,"bytes":20600,"cross_refs":[],"dir":"client/src","exists":true,"header":"Deserializes agent status snapshots and maps health, room, and download state to prioritized status lines and tones.","layer":"client","layer_label":"Client","loc":566,"name":"status.rs","path":"client/src/status.rs","summary":"Node/chain status snapshot formatting."},{"binary":false,"bytes":60453,"cross_refs":[],"dir":"client/src","exists":true,"header":"E2E room HTTP operations (lobby, create, preview, join, limits, leave/delete, kick, rotate-code), lucky mode, and local cache cleanup via the agent socket.","layer":"client","layer_label":"Client","loc":1661,"name":"custom.rs","path":"client/src/custom.rs","summary":"Lobby, create, join, slice-first commands."},{"binary":false,"bytes":17256,"cross_refs":["architecture"],"dir":"client/src","exists":true,"header":"Unix control socket client: one JSON line per request with deadline-bounded nonblocking I/O, plus streaming `follow` status subscriptions.","layer":"client","layer_label":"Client","loc":450,"name":"sock.rs","path":"client/src/sock.rs","summary":"JSON-lines Unix socket client for agent."},{"binary":false,"bytes":14765,"cross_refs":[],"dir":"client/src","exists":true,"header":"`publicompute update` empties the node, then runs the installer that came with the installed release.","layer":"client","layer_label":"Client","loc":376,"name":"update.rs","path":"client/src/update.rs","summary":"Release check and upgrade prompt."}],"id":"client-cli-tui","layer":"client","layer_label":"Client","loc":6171,"summary":"CLI dispatch, TUI renderer, status snapshots, room commands, updater.","title":"Client Entrypoint, Dashboard \u0026 Control Socket"},{"file_count":6,"files":[{"binary":false,"bytes":31865,"cross_refs":[],"dir":"client/src","exists":true,"header":"Streaming encrypted room chat and coordinator HTTP calls authenticated by the local node key.","layer":"client","layer_label":"Client","loc":836,"name":"chat.rs","path":"client/src/chat.rs","summary":"Chat command wiring and turn loop."},{"binary":false,"bytes":3615,"cross_refs":[],"dir":"client/src/chat","exists":true,"header":"API origin validation (HTTPS off loopback) and node token redaction.","layer":"client","layer_label":"Client","loc":107,"name":"session.rs","path":"client/src/chat/session.rs","summary":"History, turn state, cancellation."},{"binary":false,"bytes":14131,"cross_refs":[],"dir":"client/src/chat","exists":true,"header":"Bounded SSE line reader, thinking indicator, and reasoning tag splitter (`\u003cthink\u003e` / `[THINK]`).","layer":"client","layer_label":"Client","loc":409,"name":"stream.rs","path":"client/src/chat/stream.rs","summary":"Stream parser: reasoning vs answer."},{"binary":false,"bytes":11151,"cross_refs":[],"dir":"client/src/chat","exists":true,"header":"Nonblocking TTY I/O, signal guards, alternate-screen chat intro, masked input, and ANSI control-sequence escaping.","layer":"client","layer_label":"Client","loc":330,"name":"terminal.rs","path":"client/src/chat/terminal.rs","summary":"Incremental terminal output and input."},{"binary":false,"bytes":17410,"cross_refs":["architecture","serve-guide"],"dir":"client/src","exists":true,"header":"Destination discovery and the authenticated HTTP transport for room chat.","layer":"client","layer_label":"Client","loc":426,"name":"room_chat.rs","path":"client/src/room_chat.rs","summary":"ROOM_E2E_V1 turn send and pin verify."},{"binary":false,"bytes":15097,"cross_refs":[],"dir":"client/src/room_chat","exists":true,"header":"","layer":"client","layer_label":"Client","loc":365,"name":"tests.rs","path":"client/src/room_chat/tests.rs","summary":"Room client handshake and error tests."}],"id":"client-chat-rooms","layer":"client","layer_label":"Client","loc":2473,"summary":"Streaming chat, reasoning modes, ROOM_E2E_V1 turn handling.","title":"Interactive Chat \u0026 Room E2E Client"},{"file_count":4,"files":[{"binary":false,"bytes":62868,"cross_refs":[],"dir":"client/src","exists":true,"header":"","layer":"client","layer_label":"Client","loc":1436,"name":"tests.rs","path":"client/src/tests.rs","summary":"CLI, status, dashboard unit tests."},{"binary":false,"bytes":27565,"cross_refs":[],"dir":"client/tests","exists":true,"header":"","layer":"client","layer_label":"Client","loc":824,"name":"custom.rs","path":"client/tests/custom.rs","summary":"Custom room and lobby CLI tests."},{"binary":false,"bytes":13918,"cross_refs":[],"dir":"client/tests","exists":true,"header":"","layer":"client","layer_label":"Client","loc":313,"name":"chat_reasoning.rs","path":"client/tests/chat_reasoning.rs","summary":"Chunk-boundary reasoning tag tests."},{"binary":false,"bytes":9642,"cross_refs":[],"dir":"client/tests","exists":true,"header":"A loopback coordinator and head with independent room protocol encoding.","layer":"client","layer_label":"Client","loc":223,"name":"room_fixture.py","path":"client/tests/room_fixture.py","summary":"Loopback ROOM_E2E_V1 Python test fixture."}],"id":"client-tests","layer":"client","layer_label":"Client","loc":2796,"summary":"CLI rendering, reasoning split, room CLI, Python fixture tests.","title":"Client Unit \u0026 Integration Tests"}],"summary":"Zero-account beta guide: install, 4-choice lobby, slice-first download, ROOM_E2E_V1 CLI.","title":"Interactive CLI, TUI \u0026 Room UX"},{"cross_refs":["architecture","beta-guide"],"doc_loc":137,"exists":true,"file_count":16,"header":"No account or login required.","id":"serve-guide","layer":"doc","layer_label":"Doc","loc":6952,"optional":false,"path":"docs/publicompute-serve.md","subsystems":[{"file_count":10,"files":[{"binary":false,"bytes":18833,"cross_refs":[],"dir":"client/src","exists":true,"header":"Loopback HTTP server bridging OpenAI/Anthropic APIs and Web UI to E2E room inference.","layer":"client","layer_label":"Client","loc":537,"name":"serve.rs","path":"client/src/serve.rs","summary":"Module wiring and serve entrypoint."},{"binary":false,"bytes":23647,"cross_refs":[],"dir":"client/src/serve","exists":true,"header":"Loopback HTTP/1.1 parser/writer: enforces framing, Host/Origin/Sec-Fetch-Site, and API key auth.","layer":"client","layer_label":"Client","loc":681,"name":"http.rs","path":"client/src/serve/http.rs","summary":"Loopback HTTP, auth, routes, SSE stream."},{"binary":false,"bytes":19262,"cross_refs":[],"dir":"client/src/serve","exists":true,"header":"OpenAI `/v1/chat/completions` adapter: normalizes history, tools, reasoning, and SSE.","layer":"client","layer_label":"Client","loc":546,"name":"openai.rs","path":"client/src/serve/openai.rs","summary":"OpenAI /v1/chat/completions \u0026 /v1/models."},{"binary":false,"bytes":36057,"cross_refs":[],"dir":"client/src/serve","exists":true,"header":"Anthropic `/v1/messages` adapter: maps blocks, signed thinking, tools, errors, and SSE.","layer":"client","layer_label":"Client","loc":1010,"name":"anthropic.rs","path":"client/src/serve/anthropic.rs","summary":"Anthropic /v1/messages \u0026 count_tokens."},{"binary":false,"bytes":18688,"cross_refs":[],"dir":"client/src/serve","exists":true,"header":"Shared streaming completion pipeline: room reservation, deadlines, redaction, reasoning split, tool parsing, and transcript caching.","layer":"client","layer_label":"Client","loc":578,"name":"completion.rs","path":"client/src/serve/completion.rs","summary":"Shared turn execution over room/chain."},{"binary":false,"bytes":5981,"cross_refs":[],"dir":"client/src/serve","exists":true,"header":"Shared prompt assembly, sampling validation, prefix hashing, and tool-result folding.","layer":"client","layer_label":"Client","loc":185,"name":"prompt.rs","path":"client/src/serve/prompt.rs","summary":"Templates, reasoning modes, history trim."},{"binary":false,"bytes":17642,"cross_refs":[],"dir":"client/src/serve","exists":true,"header":"Deterministic tool prompt serializer and streaming XML/Hermes-JSON call parser.","layer":"client","layer_label":"Client","loc":483,"name":"tools.rs","path":"client/src/serve/tools.rs","summary":"Tool schemas and streaming call parser."},{"binary":false,"bytes":11295,"cross_refs":[],"dir":"client/src/serve","exists":true,"header":"Expiring LRU transcript cache for exact raw-byte replay, isolated by destination scope.","layer":"client","layer_label":"Client","loc":361,"name":"cache.rs","path":"client/src/serve/cache.rs","summary":"Prefix cache keyed by id/room/model."},{"binary":false,"bytes":10127,"cross_refs":[],"dir":"client/src/serve","exists":true,"header":"Embedded chat Web UI and allow-listed loopback proxy for E2E room turns.","layer":"client","layer_label":"Client","loc":286,"name":"ui.rs","path":"client/src/serve/ui.rs","summary":"Embedded UI routes and security headers."},{"binary":false,"bytes":25970,"cross_refs":[],"dir":"client/tests","exists":true,"header":"Exercise the real serve command with a local coordinator, mock agent socket, and ROOM_E2E_V1.","layer":"client","layer_label":"Client","loc":551,"name":"serve_loopback.py","path":"client/tests/serve_loopback.py","summary":"Loopback OpenAI/Anthropic/room tests."}],"id":"serve-gateway","layer":"client","layer_label":"Client","loc":5218,"summary":"Loopback server: Anthropic Messages, OpenAI Chat, tools, prefix cache.","title":"Local OpenAI \u0026 Anthropic HTTP Gateway"},{"file_count":6,"files":[{"binary":false,"bytes":9275,"cross_refs":[],"dir":"web/chat","exists":true,"header":"","layer":"web","layer_label":"Web UI","loc":69,"name":"index.html","path":"web/chat/index.html","summary":"Static chat HTML shell."},{"binary":false,"bytes":10629,"cross_refs":[],"dir":"web/chat","exists":true,"header":"PubliCompute local chat \u2014 mobile-first, no third-party fonts or scripts.","layer":"web","layer_label":"Web UI","loc":141,"name":"style.css","path":"web/chat/style.css","summary":"Responsive layout and theme CSS."},{"binary":false,"bytes":9327,"cross_refs":[],"dir":"web/chat","exists":true,"header":"PubliCompute chat \u2014 pure helpers (no DOM): Markdown renderer and ROOM_E2E_V1 destinations.","layer":"web","layer_label":"Web UI","loc":190,"name":"lib.js","path":"web/chat/lib.js","summary":"Pure helpers: markdown, SSE, state."},{"binary":false,"bytes":27415,"cross_refs":["architecture"],"dir":"web/chat","exists":true,"header":"PubliCompute chat: end-to-end encrypted private rooms (ROOM_E2E_V1).","layer":"web","layer_label":"Web UI","loc":654,"name":"room.js","path":"web/chat/room.js","summary":"Zero-DOM ROOM_E2E_V1 crypto state machine."},{"binary":false,"bytes":31954,"cross_refs":[],"dir":"web/chat","exists":true,"header":"PubliCompute local chat UI \u2014 zero-account ROOM_E2E_V1 client served on loopback.","layer":"web","layer_label":"Web UI","loc":679,"name":"script.js","path":"web/chat/script.js","summary":"DOM controller, fetch streams, room wiring."},{"binary":false,"bytes":458,"cross_refs":[],"dir":"web/chat","exists":true,"header":"","layer":"web","layer_label":"Web UI","loc":1,"name":"favicon.svg","path":"web/chat/favicon.svg","summary":"Chat UI vector favicon."}],"id":"web-chat-ui","layer":"web","layer_label":"Web UI","loc":1734,"summary":"Static chat UI with pure-JS ROOM_E2E_V1 state machine.","title":"Browser Chat \u0026 Room E2E Web UI"}],"summary":"Loopback OpenAI/Anthropic HTTP gateway for coding agents and static browser chat UI.","title":"Local HTTP Gateway \u0026 Browser Web UI"},{"cross_refs":["architecture","packaging-guide"],"doc_loc":53,"exists":true,"file_count":25,"header":"Pinned upstream `llama.cpp` revision plus `patches/*.patch` for loading and running half-open layer ranges (`head`, `middle`, `tail`).","id":"engine-guide","layer":"doc","layer_label":"Doc","loc":6111,"optional":false,"path":"engine/README.md","subsystems":[{"file_count":3,"files":[{"binary":false,"bytes":141,"cross_refs":[],"dir":"engine","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":3,"name":"BASE","path":"engine/BASE","summary":"Upstream URL, commit hash, expected tree."},{"binary":false,"bytes":1078,"cross_refs":[],"dir":"engine","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":21,"name":"LICENSE","path":"engine/LICENSE","summary":"MIT license for patch series."},{"binary":false,"bytes":2438,"cross_refs":[],"dir":"engine","exists":true,"header":"Reconstruct and verify the pinned engine sources at DEST.","layer":"engine","layer_label":"Engine","loc":67,"name":"source.sh","path":"engine/source.sh","summary":"Fetch, apply patches, verify tree hash."}],"id":"engine-meta","layer":"engine","layer_label":"Engine","loc":91,"summary":"Commit lock, MIT license, patch replay script.","title":"Pinned Upstream \u0026 Reconstruction"},{"file_count":9,"files":[{"binary":false,"bytes":14613,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":314,"name":"0001-stages-core.patch","path":"engine/patches/0001-stages-core.patch","summary":"Core head/mid/tail stage API and split."},{"binary":false,"bytes":945,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":16,"name":"0002-stages-partial-batch-split.patch","path":"engine/patches/0002-stages-partial-batch-split.patch","summary":"Partial batch splitting across stages."},{"binary":false,"bytes":52305,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":983,"name":"0003-tools-stage-test.patch","path":"engine/patches/0003-tools-stage-test.patch","summary":"llama-publicompute-stage-test CPU tool."},{"binary":false,"bytes":11655,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":267,"name":"0008-server-held-utf8.patch","path":"engine/patches/0008-server-held-utf8.patch","summary":"Hold incomplete UTF-8 token bytes."},{"binary":false,"bytes":5240,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":111,"name":"0009-context-effective-attention-cache.patch","path":"engine/patches/0009-context-effective-attention-cache.patch","summary":"Effective attention KV-cache tracking."},{"binary":false,"bytes":19780,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":404,"name":"0013-partial-gguf-guards.patch","path":"engine/patches/0013-partial-gguf-guards.patch","summary":"Guards for sliced partial GGUF loads."},{"binary":false,"bytes":1778,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":38,"name":"0018-cuda-long-cache-fast-lane.patch","path":"engine/patches/0018-cuda-long-cache-fast-lane.patch","summary":"Optional CUDA f16 K/V fast lane."},{"binary":false,"bytes":12208,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":225,"name":"0019-shared-moe-cache.patch","path":"engine/patches/0019-shared-moe-cache.patch","summary":"Shared MoE expert cache tier."},{"binary":false,"bytes":42291,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":809,"name":"0022-moe-cache-ssd-tier.patch","path":"engine/patches/0022-moe-cache-ssd-tier.patch","summary":"SSD streaming backing tier for MoE cache."}],"id":"engine-patches-core","layer":"engine","layer_label":"Engine","loc":3167,"summary":"Core stage split, partial GGUF guards, CUDA fast lane, MoE cache tiers.","title":"Stage Execution, Cache \u0026 Runtime Patches"},{"file_count":13,"files":[{"binary":false,"bytes":4831,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":112,"name":"0004-qwen35moe-stages.patch","path":"engine/patches/0004-qwen35moe-stages.patch","summary":"Qwen3.5 MoE stage split."},{"binary":false,"bytes":6559,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":137,"name":"0005-deepseek4-stages.patch","path":"engine/patches/0005-deepseek4-stages.patch","summary":"DeepSeek 4 stage split."},{"binary":false,"bytes":5252,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":101,"name":"0006-qwen35moe-mtp.patch","path":"engine/patches/0006-qwen35moe-mtp.patch","summary":"Qwen3.5 MoE MTP support."},{"binary":false,"bytes":9763,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":149,"name":"0007-deepseek4-mtp.patch","path":"engine/patches/0007-deepseek4-mtp.patch","summary":"DeepSeek 4 MTP support."},{"binary":false,"bytes":41139,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":817,"name":"0010-qwen4exp-stages.patch","path":"engine/patches/0010-qwen4exp-stages.patch","summary":"Qwen4 exp stage split."},{"binary":false,"bytes":7516,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":145,"name":"0011-qwen4-fused-mtp.patch","path":"engine/patches/0011-qwen4-fused-mtp.patch","summary":"Qwen4 fused MTP execution."},{"binary":false,"bytes":17479,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":337,"name":"0012-qwen4-optional-ple-split.patch","path":"engine/patches/0012-qwen4-optional-ple-split.patch","summary":"Qwen4 optional PLE split."},{"binary":false,"bytes":20199,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":383,"name":"0014-llama-stages.patch","path":"engine/patches/0014-llama-stages.patch","summary":"Llama stage split."},{"binary":false,"bytes":3128,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":69,"name":"0015-qwen3-stages.patch","path":"engine/patches/0015-qwen3-stages.patch","summary":"Qwen3 dense stage split."},{"binary":false,"bytes":2852,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":58,"name":"0016-qwen3moe-stages.patch","path":"engine/patches/0016-qwen3moe-stages.patch","summary":"Qwen3 MoE stage split."},{"binary":false,"bytes":4348,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":82,"name":"0017-mistral3-stages.patch","path":"engine/patches/0017-mistral3-stages.patch","summary":"Mistral3 stage split."},{"binary":false,"bytes":14871,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":315,"name":"0020-kimi-k31-stages.patch","path":"engine/patches/0020-kimi-k31-stages.patch","summary":"Kimi K3.1 stage split."},{"binary":false,"bytes":8244,"cross_refs":[],"dir":"engine/patches","exists":true,"header":"","layer":"engine","layer_label":"Engine","loc":148,"name":"0021-nemochonk-stages.patch","path":"engine/patches/0021-nemochonk-stages.patch","summary":"Nemochonk stage split."}],"id":"engine-patches-arch","layer":"engine","layer_label":"Engine","loc":2853,"summary":"Per-architecture stage boundaries and MTP support.","title":"Model Architecture Stage Patches"}],"summary":"Pinned llama.cpp commit and patches for layer-range stages, MoE cache, MTP.","title":"Native Engine Patch Series"},{"cross_refs":["engine-guide","windows-guide"],"doc_loc":59,"exists":true,"file_count":4,"header":"Builds `publicompute-linux-x86_64-\u003cversion\u003e.tar.zst` and `SHA256SUMS`.","id":"packaging-guide","layer":"doc","layer_label":"Doc","loc":331,"optional":false,"path":"tools/pacchetto/README.md","subsystems":[{"file_count":4,"files":[{"binary":false,"bytes":707,"cross_refs":[],"dir":"tools/pacchetto","exists":true,"header":"Use a glibc baseline that lets the packaged binaries run on supported Linux distributions.","layer":"tools","layer_label":"Tools","loc":14,"name":"Containerfile","path":"tools/pacchetto/Containerfile","summary":"Ubuntu 22.04 + CUDA 12.8 build image."},{"binary":false,"bytes":7930,"cross_refs":[],"dir":"tools/pacchetto","exists":true,"header":"Build the Linux archive and its SHA-256 manifest in a container.","layer":"tools","layer_label":"Tools","loc":158,"name":"build-linux.sh","path":"tools/pacchetto/build-linux.sh","summary":"Build engine, Rust bins, tar.zst, SHA256SUMS."},{"binary":false,"bytes":768,"cross_refs":[],"dir":"tools/pacchetto","exists":true,"header":"","layer":"tools","layer_label":"Tools","loc":19,"name":"firma.sh","path":"tools/pacchetto/firma.sh","summary":"Sign SHA256SUMS with offline Ed25519 key."},{"binary":false,"bytes":4894,"cross_refs":[],"dir":"tools/pacchetto","exists":true,"header":"Check the packaged binaries on the oldest supported Ubuntu runtime.","layer":"tools","layer_label":"Tools","loc":140,"name":"prova-pacchetto.sh","path":"tools/pacchetto/prova-pacchetto.sh","summary":"Clean-container archive smoke test."}],"id":"linux-packaging","layer":"tools","layer_label":"Tools","loc":331,"summary":"Container build, smoke check, offline manifest signing.","title":"Release Archive Build \u0026 Verification"}],"summary":"Ubuntu 22.04 CUDA build container, tar.zst archive checks, Ed25519 signing.","title":"Linux Packaging \u0026 Release Signing"},{"cross_refs":["beta-guide","packaging-guide"],"doc_loc":74,"exists":true,"file_count":7,"header":"Run the PubliCompute node agent, CLI/TUI, private encrypted rooms, and `publicompute serve` on Windows 10/11 using **WSL2 + NVIDIA CUDA-on-WSL2**.","id":"windows-guide","layer":"doc","layer_label":"Doc","loc":2170,"optional":false,"path":"docs/windows-wsl2-guide.md","subsystems":[{"file_count":7,"files":[{"binary":false,"bytes":29542,"cross_refs":[],"dir":"","exists":true,"header":"Install the Linux package, configure the agent service and enroll a node.","layer":"tools","layer_label":"Tools","loc":686,"name":"install.sh","path":"install.sh","summary":"POSIX installer: verify sig, probe HW, enroll."},{"binary":false,"bytes":1072,"cross_refs":[],"dir":"tools/install","exists":true,"header":"","layer":"tools","layer_label":"Tools","loc":33,"name":"publicompute-agent.service","path":"tools/install/publicompute-agent.service","summary":"systemd unit for publicompute-agent."},{"binary":false,"bytes":5838,"cross_refs":[],"dir":"tools/install","exists":true,"header":"Stop and remove the service under the same lock used by installation.","layer":"tools","layer_label":"Tools","loc":146,"name":"uninstall.sh","path":"tools/install/uninstall.sh","summary":"Locked uninstaller for unit and bins."},{"binary":false,"bytes":15826,"cross_refs":[],"dir":"tools/install","exists":true,"header":"Install PubliCompute on Windows via WSL2 (Ubuntu 24.04 + NVIDIA CUDA-on-WSL2).","layer":"tools","layer_label":"Tools","loc":368,"name":"install-windows-wsl2.ps1","path":"tools/install/install-windows-wsl2.ps1","summary":"PowerShell WSL2 setup, .wslconfig, shim."},{"binary":false,"bytes":2023,"cross_refs":[],"dir":"tools/install","exists":true,"header":"","layer":"tools","layer_label":"Tools","loc":49,"name":"test_windows_wsl2.py","path":"tools/install/test_windows_wsl2.py","summary":"Windows WSL2 script unit tests."},{"binary":false,"bytes":22363,"cross_refs":[],"dir":"tools/install","exists":true,"header":"Exercise install and uninstall with Podman.","layer":"tools","layer_label":"Tools","loc":494,"name":"prova-install.sh","path":"tools/install/prova-install.sh","summary":"Loopback fresh install smoke test."},{"binary":false,"bytes":18645,"cross_refs":[],"dir":"tools/install","exists":true,"header":"Exercise `publicompute update` end to end with Podman.","layer":"tools","layer_label":"Tools","loc":394,"name":"prova-update.sh","path":"tools/install/prova-update.sh","summary":"Loopback upgrade and version test."}],"id":"install-scripts","layer":"tools","layer_label":"Tools","loc":2170,"summary":"Signed installer, systemd unit, PowerShell WSL2 wrapper, tests.","title":"Install, Upgrade \u0026 Uninstall Tooling"}],"summary":"Linux systemd and Windows CUDA-on-WSL2 setup, RAM tuning, uninstall.","title":"Linux \u0026 Windows WSL2 Installers"},{"cross_refs":["agents-guide","architecture"],"doc_loc":51,"exists":true,"file_count":4,"header":"Pick an item from the [community TODO](README.md#community-todo) or a reproducible bug.","id":"contributing","layer":"doc","layer_label":"Doc","loc":5743,"optional":false,"path":"CONTRIBUTING.md","subsystems":[{"file_count":4,"files":[{"binary":false,"bytes":804,"cross_refs":[],"dir":"","exists":true,"header":"","layer":"config","layer_label":"Config","loc":31,"name":"Cargo.toml","path":"Cargo.toml","summary":"Workspace members, deps, dev profiles."},{"binary":false,"bytes":129343,"cross_refs":[],"dir":"","exists":true,"header":"","layer":"config","layer_label":"Config","loc":5308,"name":"Cargo.lock","path":"Cargo.lock","summary":"Locked Rust dependency graph."},{"binary":false,"bytes":9723,"cross_refs":[],"dir":"","exists":true,"header":"","layer":"config","layer_label":"Config","loc":176,"name":"LICENSE","path":"LICENSE","summary":"Apache-2.0 workspace license."},{"binary":false,"bytes":14917,"cross_refs":[],"dir":"","exists":true,"header":"\u003cp align=\"center\"\u003e \u003cimg src=\"logo.svg\" alt=\"PubliCompute logo\" width=\"160\"\u003e \u003c/p\u003e","layer":"doc","layer_label":"Doc","loc":228,"name":"README.md","path":"README.md","summary":"Overview, quick start, community TODO."}],"id":"workspace-root","layer":"config","layer_label":"Config","loc":5743,"summary":"Workspace config, lockfile, license, README.","title":"Cargo Workspace, License \u0026 Overview"}],"summary":"Test commands, PR rules, Cargo workspace root.","title":"Contributor Onboarding \u0026 Workspace"},{"cross_refs":["architecture","contributing"],"doc_loc":50,"exists":true,"file_count":3,"header":"Orientation for coding agents and contributors in the PubliCompute node repo (`v0.6.0`).","id":"agents-guide","layer":"doc","layer_label":"Doc","loc":4080,"optional":true,"path":"AGENTS.md","subsystems":[{"file_count":3,"files":[{"binary":false,"bytes":34026,"cross_refs":[],"dir":"tools/docmap","exists":true,"header":"","layer":"config","layer_label":"Config","loc":966,"name":"manifest.json","path":"tools/docmap/manifest.json","summary":"Parent doc -\u003e subsystem -\u003e file map."},{"binary":false,"bytes":98290,"cross_refs":[],"dir":"tools/docmap","exists":true,"header":"Zero-dependency HTML tree-map generator: Parent Docs -\u003e Child Source Files.","layer":"tools","layer_label":"Tools","loc":2875,"name":"generate.py","path":"tools/docmap/generate.py","summary":"Stdlib Python HTML tree-map generator."},{"binary":false,"bytes":10160,"cross_refs":[],"dir":"tools/docmap","exists":true,"header":"Unit tests for the zero-dependency HTML tree-map generator.","layer":"tools","layer_label":"Tools","loc":239,"name":"test_generate.py","path":"tools/docmap/test_generate.py","summary":"Coverage, determinism, leak unit tests."}],"id":"docmap-tooling","layer":"tools","layer_label":"Tools","loc":4080,"summary":"Manifest, generator, tests for docs/codebase-map.html.","title":"Zero-Dependency HTML Tree-Map Generator"}],"summary":"Agent repo guide and HTML tree-map generator.","title":"Coding-Agent Onboarding \u0026 Doc Map"}],"root_description":"Zero-account distributed inference node: proto, agent, stage, CLI/TUI, HTTP gateway, web UI, engine patches, installers.","stats":{"areas":[{"files":34,"loc":30090,"name":"agent"},{"files":38,"loc":24565,"name":"stage"},{"files":27,"loc":16658,"name":"client"},{"files":5,"loc":6429,"name":"root"},{"files":25,"loc":6111,"name":"engine"},{"files":13,"loc":5895,"name":"tools"},{"files":24,"loc":4809,"name":"proto"},{"files":6,"loc":1734,"name":"web"}],"child_files":172,"layer_counts":{"agent":33,"client":26,"config":9,"doc":1,"engine":25,"proto":23,"stage":36,"tools":13,"web":6},"parent_docs":8,"subsystems":18,"total_loc":96291},"subtitle":"Parent Docs -\u003e Child Source Files","title":"PubliCompute Node Repository"}</script>
+<script>
+(function () {
+  "use strict";
+
+  const DATA = JSON.parse(document.getElementById("docmap-data").textContent);
+
+  const LAYOUT = {
+    colX: [0, 324, 684, 1056],
+    w: [248, 278, 290, 308],
+    h: [76, 62, 52, 36],
+    toggleW: 36,
+    toggleH: 18,
+    gapFile: 7,
+    gapSub: 10,
+    gapDoc: 18,
+    fitPad: 34,
+  };
+
+  const state = {
+    view: "graph",
+    query: "",
+    layer: "all",
+    selectedKey: "root",
+    expanded: new Set(),
+    cam: { x: 24, y: 24, k: 0.72 },
+    hasFitted: false,
+  };
+
+  // Initial state: Root -> Parent Docs -> Subsystems visible cleanly.
+  for (const doc of DATA.parent_docs) {
+    state.expanded.add("doc:" + doc.id);
+  }
+
+  const index = new Map();
+  const docById = new Map();
+  let lastGraphNodes = new Map();
+  let lastFirstMatchKey = null;
+  let panAnimRaf = 0;
+
+  index.set("root", { kind: "root", key: "root", node: DATA, parentKey: null });
+  for (const doc of DATA.parent_docs) {
+    const docKey = "doc:" + doc.id;
+    docById.set(doc.id, doc);
+    index.set(docKey, { kind: "doc", key: docKey, node: doc, parentKey: "root" });
+    for (const sub of doc.subsystems) {
+      const subKey = "sub:" + sub.id;
+      index.set(subKey, { kind: "sub", key: subKey, node: sub, doc, parentKey: docKey });
+      for (const file of sub.files) {
+        const fileKey = "file:" + file.path;
+        index.set(fileKey, { kind: "file", key: fileKey, node: file, doc, sub, parentKey: subKey });
+      }
+    }
+  }
+
+  function esc(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function trunc(str, max) {
+    const s = String(str == null ? "" : str);
+    if (s.length <= max) return s;
+    return s.slice(0, Math.max(0, max - 2)) + "..";
+  }
+
+  function fmtNum(n) {
+    return Number(n || 0).toLocaleString("en-US");
+  }
+
+  function fmtBytes(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KiB";
+    return (n / (1024 * 1024)).toFixed(2) + " MiB";
+  }
+
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function isDark() {
+    return document.documentElement.getAttribute("data-theme") === "dark";
+  }
+
+  function initTheme() {
+    let saved = "";
+    try {
+      saved = localStorage.getItem("docmap-theme") || "";
+    } catch (_) {}
+    // Default strictly to light laboratory theme unless user explicitly chose dark.
+    applyTheme(saved === "dark" ? "dark" : "light", false);
+  }
+
+  function applyTheme(theme, rerender) {
+    document.documentElement.setAttribute("data-theme", theme);
+    const btn = document.getElementById("themeBtn");
+    btn.textContent = theme === "dark" ? "Light lab" : "Dark term";
+    const gridDot = document.getElementById("gridDot");
+    if (gridDot) {
+      gridDot.setAttribute("fill", theme === "dark" ? "#262b36" : "#d0d5dd");
+    }
+    try {
+      localStorage.setItem("docmap-theme", theme);
+    } catch (_) {}
+    if (rerender !== false && state.view === "graph") {
+      renderGraph();
+    }
+  }
+
+  function setView(view) {
+    state.view = view === "outline" ? "outline" : "graph";
+    const graphBtn = document.getElementById("viewGraphBtn");
+    const outlineBtn = document.getElementById("viewOutlineBtn");
+    const graphView = document.getElementById("graphView");
+    const outlineView = document.getElementById("outlineView");
+    graphBtn.classList.toggle("active", state.view === "graph");
+    outlineBtn.classList.toggle("active", state.view === "outline");
+    graphView.classList.toggle("hidden", state.view !== "graph");
+    outlineView.classList.toggle("hidden", state.view !== "outline");
+    if (state.view === "graph") {
+      renderGraph();
+      if (!state.hasFitted) fitToViewport(false);
+    } else {
+      renderOutline();
+    }
+  }
+
+  function renderHeader() {
+    document.getElementById("pageTitle").textContent = DATA.title;
+    document.getElementById("pageSubtitle").textContent = DATA.subtitle;
+    const s = DATA.stats;
+    const statsHtml = [
+      { v: fmtNum(s.parent_docs), l: "Docs" },
+      { v: fmtNum(s.subsystems), l: "Subsystems" },
+      { v: fmtNum(s.child_files), l: "Files" },
+      { v: fmtNum(s.total_loc), l: "LOC" },
+    ].map(function (item) {
+      return '<div class="stat-card"><span class="stat-val">' + esc(item.v) + '</span><span class="stat-lbl">' + esc(item.l) + '</span></div>';
+    }).join("");
+    document.getElementById("statsStrip").innerHTML = statsHtml;
+  }
+
+  function renderChips() {
+    const chips = [{ id: "all", label: "All", count: DATA.stats.child_files }];
+    for (const layer of DATA.layers) {
+      const count = DATA.stats.layer_counts[layer.id] || 0;
+      if (count > 0) {
+        chips.push({ id: layer.id, label: layer.label, count: count });
+      }
+    }
+    const html = chips.map(function (c) {
+      const active = state.layer === c.id ? " active" : "";
+      return '<button type="button" class="chip' + active + '" data-layer="' + esc(c.id) + '">' + esc(c.label) + ' <span class="cnt">' + fmtNum(c.count) + '</span></button>';
+    }).join("");
+    document.getElementById("layerChips").innerHTML = html;
+  }
+
+  function fileDirectMatch(file, doc, sub, q) {
+    if (state.layer !== "all" && file.layer !== state.layer) return false;
+    if (!q) return true;
+    const hay = [file.path, file.summary, file.header, file.layer_label, sub.title, doc.title, doc.path].join(" ").toLowerCase();
+    return hay.indexOf(q) !== -1;
+  }
+
+  function buildFilteredModel() {
+    const q = state.query.trim().toLowerCase();
+    const filtering = q.length > 0 || state.layer !== "all";
+    let visibleFiles = 0;
+    let visibleDocs = 0;
+    let visibleSubs = 0;
+    let firstMatchKey = null;
+
+    const docs = [];
+    for (const doc of DATA.parent_docs) {
+      const docKey = "doc:" + doc.id;
+      const docTextMatch = q.length > 0 && (doc.title + " " + doc.path + " " + doc.summary + " " + doc.header).toLowerCase().indexOf(q) !== -1;
+      const subs = [];
+      let docFileCount = 0;
+
+      for (const sub of doc.subsystems) {
+        const subKey = "sub:" + sub.id;
+        const subTextMatch = q.length > 0 && (sub.title + " " + sub.summary + " " + sub.layer_label).toLowerCase().indexOf(q) !== -1;
+        const files = [];
+
+        for (const file of sub.files) {
+          if (state.layer !== "all" && file.layer !== state.layer) continue;
+          const fileKey = "file:" + file.path;
+          const isDirectFile = q.length > 0 && [file.path, file.name, file.summary, file.header, file.layer_label].join(" ").toLowerCase().indexOf(q) !== -1;
+          const keep = !q || isDirectFile || (subTextMatch && state.layer === "all") || (docTextMatch && state.layer === "all") || fileDirectMatch(file, doc, sub, q);
+          if (!keep) continue;
+          files.push({ data: file, key: fileKey, matched: q.length > 0 && isDirectFile });
+          if (q.length > 0 && isDirectFile && !firstMatchKey) {
+            firstMatchKey = fileKey;
+          }
+        }
+
+        if (files.length === 0) continue;
+        visibleSubs += 1;
+        visibleFiles += files.length;
+        docFileCount += files.length;
+        if (q.length > 0 && subTextMatch && !firstMatchKey) firstMatchKey = subKey;
+        subs.push({
+          data: sub,
+          key: subKey,
+          matched: q.length > 0 && subTextMatch,
+          files: files,
+        });
+      }
+
+      if (subs.length === 0) continue;
+      visibleDocs += 1;
+      if (q.length > 0 && docTextMatch && !firstMatchKey) firstMatchKey = docKey;
+      docs.push({
+        data: doc,
+        key: docKey,
+        matched: q.length > 0 && docTextMatch,
+        fileCount: docFileCount,
+        subs: subs,
+      });
+    }
+
+    if (filtering && !firstMatchKey && docs.length > 0) {
+      firstMatchKey = docs[0].subs[0].files[0].key;
+    }
+
+    return {
+      q: q,
+      filtering: filtering,
+      docs: docs,
+      visibleDocs: visibleDocs,
+      visibleSubs: visibleSubs,
+      visibleFiles: visibleFiles,
+      firstMatchKey: firstMatchKey,
+    };
+  }
+
+  function updateMatchCount(model) {
+    const el = document.getElementById("matchCount");
+    if (model.filtering) {
+      el.textContent = fmtNum(model.visibleFiles) + " / " + fmtNum(DATA.stats.child_files) + " files (" + fmtNum(model.visibleDocs) + " docs)";
+    } else {
+      el.textContent = fmtNum(DATA.stats.parent_docs) + " docs / " + fmtNum(DATA.stats.subsystems) + " sub / " + fmtNum(DATA.stats.child_files) + " files";
+    }
+  }
+
+  function ancestorSet(key) {
+    const set = new Set();
+    let cur = index.get(key);
+    while (cur) {
+      set.add(cur.key);
+      cur = cur.parentKey ? index.get(cur.parentKey) : null;
+    }
+    return set;
+  }
+
+  function computeGraphLayout(model) {
+    const nodes = [];
+    const nodeMap = new Map();
+    const edges = [];
+
+    const docNodes = [];
+    for (const d of model.docs) {
+      const docExpanded = model.filtering || state.expanded.has(d.key);
+      const subNodes = [];
+      if (docExpanded) {
+        for (const s of d.subs) {
+          const subExpanded = model.filtering || state.expanded.has(s.key);
+          const fileNodes = [];
+          if (subExpanded) {
+            for (const f of s.files) {
+              const fn = {
+                kind: "file",
+                level: 3,
+                key: f.key,
+                data: f.data,
+                matched: f.matched,
+                dimmed: model.q.length > 0 && !f.matched && !s.matched && !d.matched,
+                x: LAYOUT.colX[3],
+                y: 0,
+                w: LAYOUT.w[3],
+                h: LAYOUT.h[3],
+                subtreeH: LAYOUT.h[3],
+                children: [],
+                hiddenCount: 0,
+                expanded: false,
+                parentKey: s.key,
+              };
+              fileNodes.push(fn);
+            }
+          }
+
+          let subSubtreeH = LAYOUT.h[2];
+          if (fileNodes.length > 0) {
+            const sum = fileNodes.reduce(function (a, c) { return a + c.subtreeH; }, 0) + LAYOUT.gapFile * (fileNodes.length - 1);
+            subSubtreeH = Math.max(LAYOUT.h[2], sum);
+          }
+
+          const sn = {
+            kind: "sub",
+            level: 2,
+            key: s.key,
+            data: s.data,
+            matched: s.matched,
+            dimmed: model.q.length > 0 && !s.matched && !d.matched && !s.files.some(function (f) { return f.matched; }),
+            x: LAYOUT.colX[2],
+            y: 0,
+            w: LAYOUT.w[2],
+            h: LAYOUT.h[2],
+            subtreeH: subSubtreeH,
+            children: fileNodes,
+            hiddenCount: subExpanded ? 0 : s.files.length,
+            totalChildren: s.files.length,
+            expanded: subExpanded,
+            parentKey: d.key,
+          };
+          subNodes.push(sn);
+        }
+      }
+
+      let docSubtreeH = LAYOUT.h[1];
+      if (subNodes.length > 0) {
+        const sum = subNodes.reduce(function (a, c) { return a + c.subtreeH; }, 0) + LAYOUT.gapSub * (subNodes.length - 1);
+        docSubtreeH = Math.max(LAYOUT.h[1], sum);
+      }
+
+      const dn = {
+        kind: "doc",
+        level: 1,
+        key: d.key,
+        data: d.data,
+        fileCount: d.fileCount,
+        matched: d.matched,
+        dimmed: false,
+        x: LAYOUT.colX[1],
+        y: 0,
+        w: LAYOUT.w[1],
+        h: LAYOUT.h[1],
+        subtreeH: docSubtreeH,
+        children: subNodes,
+        hiddenCount: docExpanded ? 0 : d.subs.length,
+        totalChildren: d.subs.length,
+        expanded: docExpanded,
+        parentKey: "root",
+      };
+      docNodes.push(dn);
+    }
+
+    let rootSubtreeH = LAYOUT.h[0];
+    if (docNodes.length > 0) {
+      const sum = docNodes.reduce(function (a, c) { return a + c.subtreeH; }, 0) + LAYOUT.gapDoc * (docNodes.length - 1);
+      rootSubtreeH = Math.max(LAYOUT.h[0], sum);
+    }
+
+    const rootNode = {
+      kind: "root",
+      level: 0,
+      key: "root",
+      data: DATA,
+      matched: false,
+      dimmed: false,
+      x: LAYOUT.colX[0],
+      y: 0,
+      w: LAYOUT.w[0],
+      h: LAYOUT.h[0],
+      subtreeH: rootSubtreeH,
+      children: docNodes,
+      hiddenCount: 0,
+      totalChildren: docNodes.length,
+      expanded: true,
+      parentKey: null,
+    };
+
+    function gapForLevel(level) {
+      if (level === 0) return LAYOUT.gapDoc;
+      if (level === 1) return LAYOUT.gapSub;
+      return LAYOUT.gapFile;
+    }
+
+    function place(node, topY) {
+      if (node.children.length === 0) {
+        node.y = Math.round(topY + (node.subtreeH - node.h) / 2);
+      } else {
+        const gap = gapForLevel(node.level);
+        const total = node.children.reduce(function (a, c) { return a + c.subtreeH; }, 0) + gap * (node.children.length - 1);
+        let cursor = topY + (node.subtreeH - total) / 2;
+        for (const child of node.children) {
+          place(child, cursor);
+          cursor += child.subtreeH + gap;
+        }
+        const first = node.children[0];
+        const last = node.children[node.children.length - 1];
+        const center = ((first.y + first.h / 2) + (last.y + last.h / 2)) / 2;
+        node.y = Math.round(center - node.h / 2);
+      }
+      nodes.push(node);
+      nodeMap.set(node.key, node);
+      for (const child of node.children) {
+        edges.push({ from: node, to: child });
+      }
+    }
+
+    if (docNodes.length > 0) {
+      place(rootNode, 0);
+    }
+
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of nodes) {
+      const right = n.x + n.w + (n.totalChildren > 0 && n.level > 0 ? LAYOUT.toggleW : 0) + 6;
+      if (n.x < minX) minX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (right > maxX) maxX = right;
+      if (n.y + n.h + 6 > maxY) maxY = n.y + n.h + 6;
+    }
+    if (!isFinite(minX)) {
+      minX = 0; minY = 0; maxX = 400; maxY = 200;
+    }
+
+    return {
+      nodes: nodes,
+      nodeMap: nodeMap,
+      edges: edges,
+      bounds: { minX: minX, minY: minY, maxX: maxX, maxY: maxY, w: maxX - minX, h: maxY - minY },
+    };
+  }
+
+  function applyCamera() {
+    const vp = document.getElementById("treeViewport");
+    vp.setAttribute("transform", "translate(" + state.cam.x.toFixed(1) + "," + state.cam.y.toFixed(1) + ") scale(" + state.cam.k.toFixed(4) + ")");
+    document.getElementById("zoomReadout").textContent = Math.round(state.cam.k * 100) + "%";
+  }
+
+  function animateCamera(target, duration) {
+    if (panAnimRaf) {
+      cancelAnimationFrame(panAnimRaf);
+      panAnimRaf = 0;
+    }
+    if (!duration || prefersReducedMotion()) {
+      state.cam = { x: target.x, y: target.y, k: target.k };
+      applyCamera();
+      return;
+    }
+    const start = { x: state.cam.x, y: state.cam.y, k: state.cam.k };
+    const t0 = performance.now();
+    function step(now) {
+      const p = Math.min(1, (now - t0) / duration);
+      const ease = 1 - Math.pow(1 - p, 3);
+      state.cam.x = start.x + (target.x - start.x) * ease;
+      state.cam.y = start.y + (target.y - start.y) * ease;
+      state.cam.k = start.k + (target.k - start.k) * ease;
+      applyCamera();
+      if (p < 1) {
+        panAnimRaf = requestAnimationFrame(step);
+      } else {
+        panAnimRaf = 0;
+      }
+    }
+    panAnimRaf = requestAnimationFrame(step);
+  }
+
+  function fitToViewport(animate) {
+    const wrap = document.getElementById("graphWrap");
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) return;
+    const model = buildFilteredModel();
+    const layout = computeGraphLayout(model);
+    if (layout.nodes.length === 0) return;
+    const b = layout.bounds;
+    const pad = LAYOUT.fitPad;
+    const sx = (rect.width - pad * 2) / b.w;
+    const sy = (rect.height - pad * 2) / b.h;
+    const k = Math.max(0.22, Math.min(1.08, Math.min(sx, sy)));
+    const x = (rect.width - b.w * k) / 2 - b.minX * k;
+    const y = (rect.height - b.h * k) / 2 - b.minY * k;
+    state.hasFitted = true;
+    animateCamera({ x: x, y: y, k: k }, animate ? 190 : 0);
+  }
+
+  function centerNode(key, animate) {
+    const n = lastGraphNodes.get(key);
+    if (!n) return;
+    const wrap = document.getElementById("graphWrap");
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) return;
+    const targetK = Math.max(state.cam.k, n.kind === "file" ? 0.86 : 0.72);
+    const k = Math.min(1.4, targetK);
+    const cx = n.x + n.w / 2;
+    const cy = n.y + n.h / 2;
+    const x = rect.width / 2 - cx * k;
+    const y = rect.height / 2 - cy * k;
+    animateCamera({ x: x, y: y, k: k }, animate ? 210 : 0);
+  }
+
+  function zoomAt(factor, clientX, clientY) {
+    const svg = document.getElementById("treeSvg");
+    const rect = svg.getBoundingClientRect();
+    const px = clientX != null ? clientX - rect.left : rect.width / 2;
+    const py = clientY != null ? clientY - rect.top : rect.height / 2;
+    const oldK = state.cam.k;
+    const newK = Math.max(0.22, Math.min(2.4, oldK * factor));
+    const wx = (px - state.cam.x) / oldK;
+    const wy = (py - state.cam.y) / oldK;
+    state.cam.k = newK;
+    state.cam.x = px - wx * newK;
+    state.cam.y = py - wy * newK;
+    applyCamera();
+  }
+
+  function renderGraph() {
+    const model = buildFilteredModel();
+    updateMatchCount(model);
+    lastFirstMatchKey = model.firstMatchKey;
+    const emptyEl = document.getElementById("graphEmpty");
+    const edgesLayer = document.getElementById("edgesLayer");
+    const nodesLayer = document.getElementById("nodesLayer");
+
+    if (model.docs.length === 0) {
+      lastGraphNodes = new Map();
+      edgesLayer.innerHTML = "";
+      nodesLayer.innerHTML = "";
+      emptyEl.classList.remove("hidden");
+      return;
+    }
+    emptyEl.classList.add("hidden");
+
+    const layout = computeGraphLayout(model);
+    lastGraphNodes = layout.nodeMap;
+    const activePath = ancestorSet(state.selectedKey);
+    const dark = isDark();
+    const ink = "#0e0f12";
+    const sig = "#c6ff3d";
+    const shadowCol = dark ? "#000000" : ink;
+    const edgeIdle = dark ? "#464d5c" : "#a3aab5";
+    const edgeActive = dark ? sig : ink;
+    const borderStroke = dark ? "#3a3f4a" : ink;
+
+    const idleEdges = [];
+    const activeEdges = [];
+    for (const e of layout.edges) {
+      const fromRight = e.from.x + e.from.w + (e.from.totalChildren > 0 && e.from.level > 0 ? LAYOUT.toggleW : 0);
+      const y1 = Math.round(e.from.y + e.from.h / 2) + 0.5;
+      const x2 = e.to.x;
+      const y2 = Math.round(e.to.y + e.to.h / 2) + 0.5;
+      const midX = Math.round((fromRight + x2) / 2) + 0.5;
+      const d = "M " + fromRight + " " + y1 + " H " + midX + " V " + y2 + " H " + x2;
+      const onPath = activePath.has(e.from.key) && activePath.has(e.to.key);
+      if (onPath) {
+        activeEdges.push('<path d="' + d + '" fill="none" stroke="' + edgeActive + '" stroke-width="2.2" shape-rendering="crispEdges"></path>');
+      } else {
+        const op = e.to.dimmed ? ' opacity="0.28"' : "";
+        idleEdges.push('<path d="' + d + '" fill="none" stroke="' + edgeIdle + '" stroke-width="1.2"' + op + ' shape-rendering="crispEdges"></path>');
+      }
+    }
+    edgesLayer.innerHTML = idleEdges.join("") + activeEdges.join("");
+
+    const nodeParts = [];
+    for (const n of layout.nodes) {
+      const sel = n.key === state.selectedKey;
+      const op = n.dimmed && !sel ? ' opacity="0.38"' : "";
+      const mono = 'ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace';
+      const sans = '"Helvetica Neue", "Segoe UI", system-ui, -apple-system, sans-serif';
+
+      if (n.kind === "root") {
+        const bg = sel ? sig : (dark ? "#161920" : ink);
+        const fg = sel ? ink : "#f4f5f7";
+        const muted = sel ? ink : "#a1a8b5";
+        const stroke = sel ? ink : borderStroke;
+        nodeParts.push(
+          '<g class="svg-node" data-gselect="root" role="button" tabindex="0" aria-label="' + esc(DATA.title) + '">' +
+          '<title>' + esc(DATA.title + " - " + DATA.root_description) + '</title>' +
+          '<rect x="' + (n.x + 4) + '" y="' + (n.y + 4) + '" width="' + n.w + '" height="' + n.h + '" fill="' + shadowCol + '"></rect>' +
+          '<rect class="node-hover-stroke" x="' + n.x + '" y="' + n.y + '" width="' + n.w + '" height="' + n.h + '" fill="' + bg + '" stroke="' + stroke + '" stroke-width="2"></rect>' +
+          '<rect x="' + (n.x + 12) + '" y="' + (n.y + 13) + '" width="7" height="7" fill="' + (sel ? ink : sig) + '"></rect>' +
+          '<text x="' + (n.x + 25) + '" y="' + (n.y + 20) + '" font-family="' + esc(mono) + '" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="' + (sel ? ink : sig) + '">ROOT REPOSITORY</text>' +
+          '<text x="' + (n.x + 12) + '" y="' + (n.y + 42) + '" font-family="' + esc(sans) + '" font-size="13" font-weight="700" fill="' + fg + '">' + esc(trunc(DATA.title, 28)) + '</text>' +
+          '<text x="' + (n.x + 12) + '" y="' + (n.y + 60) + '" font-family="' + esc(mono) + '" font-size="10" fill="' + muted + '">' + esc(DATA.stats.parent_docs + " DOCS / " + DATA.stats.subsystems + " SUB / " + DATA.stats.child_files + " FILES") + '</text>' +
+          '</g>'
+        );
+      } else if (n.kind === "doc") {
+        const doc = n.data;
+        const bg = sel ? sig : (dark ? "#222733" : ink);
+        const fg = sel ? ink : "#f4f5f7";
+        const muted = sel ? ink : "#b8bec8";
+        const tagBg = sel ? ink : sig;
+        const tagFg = sel ? sig : ink;
+        const stroke = sel ? ink : (n.matched ? sig : borderStroke);
+        const sw = sel || n.matched ? 2 : 1.5;
+        const toggleLabel = n.expanded ? "[-]" : "[+" + n.hiddenCount + "]";
+        const tx = n.x + n.w;
+        const ty = Math.round(n.y + (n.h - LAYOUT.toggleH) / 2);
+        nodeParts.push(
+          '<g class="svg-node" data-gselect="' + esc(n.key) + '" role="button" tabindex="0"' + op + ' aria-label="' + esc(doc.title) + '">' +
+          '<title>' + esc(doc.title + " (" + doc.path + ") - " + doc.summary) + '</title>' +
+          '<rect x="' + (n.x + 3) + '" y="' + (n.y + 3) + '" width="' + n.w + '" height="' + n.h + '" fill="' + shadowCol + '"></rect>' +
+          '<rect class="node-hover-stroke" x="' + n.x + '" y="' + n.y + '" width="' + n.w + '" height="' + n.h + '" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + sw + '"></rect>' +
+          (n.matched && !sel ? '<rect x="' + n.x + '" y="' + n.y + '" width="4" height="' + n.h + '" fill="' + sig + '"></rect>' : '') +
+          '<rect x="' + (n.x + 10) + '" y="' + (n.y + 10) + '" width="30" height="14" fill="' + tagBg + '"></rect>' +
+          '<text x="' + (n.x + 25) + '" y="' + (n.y + 20) + '" text-anchor="middle" font-family="' + esc(mono) + '" font-size="8.5" font-weight="700" fill="' + tagFg + '">DOC</text>' +
+          '<text x="' + (n.x + 46) + '" y="' + (n.y + 21) + '" font-family="' + esc(sans) + '" font-size="12" font-weight="700" fill="' + fg + '">' + esc(trunc(doc.title, 26)) + '</text>' +
+          '<text x="' + (n.x + 10) + '" y="' + (n.y + 42) + '" font-family="' + esc(mono) + '" font-size="9.5" fill="' + muted + '">' + esc(trunc(doc.path, 26)) + '</text>' +
+          '<text x="' + (n.x + n.w - 10) + '" y="' + (n.y + 54) + '" text-anchor="end" font-family="' + esc(mono) + '" font-size="9" font-weight="700" fill="' + muted + '">' + esc(n.fileCount + " FILES / " + fmtNum(doc.loc) + " LOC") + '</text>' +
+          '<g class="svg-toggle" data-gtoggle="' + esc(n.key) + '">' +
+          '<rect x="' + tx + '" y="' + ty + '" width="' + LAYOUT.toggleW + '" height="' + LAYOUT.toggleH + '" fill="' + (dark ? "#0e0f12" : "#ffffff") + '" stroke="' + borderStroke + '" stroke-width="1.3"></rect>' +
+          '<text x="' + (tx + LAYOUT.toggleW / 2) + '" y="' + (ty + 12.5) + '" text-anchor="middle" font-family="' + esc(mono) + '" font-size="9.5" font-weight="700" fill="' + (dark ? "#f4f5f7" : ink) + '">' + esc(toggleLabel) + '</text>' +
+          '</g></g>'
+        );
+      } else if (n.kind === "sub") {
+        const sub = n.data;
+        const bg = sel ? sig : (dark ? "#181c24" : "#f4f5f7");
+        const fg = sel ? ink : (dark ? "#f4f5f7" : ink);
+        const muted = sel ? ink : (dark ? "#a1a8b5" : "#555960");
+        const stroke = sel ? ink : (n.matched && dark ? sig : borderStroke);
+        const sw = sel || n.matched ? 2 : 1.5;
+        const layerText = sub.layer_label.toUpperCase();
+        const badgeW = Math.max(38, layerText.length * 6.4 + 10);
+        const toggleLabel = n.expanded ? "[-]" : "[+" + n.hiddenCount + "]";
+        const tx = n.x + n.w;
+        const ty = Math.round(n.y + (n.h - LAYOUT.toggleH) / 2);
+        nodeParts.push(
+          '<g class="svg-node" data-gselect="' + esc(n.key) + '" role="button" tabindex="0"' + op + ' aria-label="' + esc(sub.title) + '">' +
+          '<title>' + esc(sub.title + " - " + sub.summary) + '</title>' +
+          '<rect x="' + (n.x + 2) + '" y="' + (n.y + 2) + '" width="' + n.w + '" height="' + n.h + '" fill="' + shadowCol + '"></rect>' +
+          '<rect class="node-hover-stroke" x="' + n.x + '" y="' + n.y + '" width="' + n.w + '" height="' + n.h + '" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + sw + '"></rect>' +
+          (n.matched && !sel ? '<rect x="' + (n.x + 1) + '" y="' + (n.y + 1) + '" width="5" height="' + (n.h - 2) + '" fill="' + sig + '"></rect>' : '') +
+          '<rect x="' + (n.x + 9) + '" y="' + (n.y + 8) + '" width="' + badgeW + '" height="14" fill="' + (sel ? ink : (dark ? "#0e0f12" : "#ffffff")) + '" stroke="' + (sel ? ink : borderStroke) + '" stroke-width="1"></rect>' +
+          '<text x="' + (n.x + 9 + badgeW / 2) + '" y="' + (n.y + 18) + '" text-anchor="middle" font-family="' + esc(mono) + '" font-size="8.5" font-weight="700" fill="' + (sel ? sig : fg) + '">' + esc(layerText) + '</text>' +
+          '<text x="' + (n.x + n.w - 9) + '" y="' + (n.y + 18) + '" text-anchor="end" font-family="' + esc(mono) + '" font-size="9" fill="' + muted + '">' + esc(n.totalChildren + "F / " + fmtNum(sub.loc) + "L") + '</text>' +
+          '<text x="' + (n.x + 9) + '" y="' + (n.y + 39) + '" font-family="' + esc(sans) + '" font-size="11.5" font-weight="700" fill="' + fg + '">' + esc(trunc(sub.title, 34)) + '</text>' +
+          '<g class="svg-toggle" data-gtoggle="' + esc(n.key) + '">' +
+          '<rect x="' + tx + '" y="' + ty + '" width="' + LAYOUT.toggleW + '" height="' + LAYOUT.toggleH + '" fill="' + (dark ? "#0e0f12" : "#ffffff") + '" stroke="' + borderStroke + '" stroke-width="1.3"></rect>' +
+          '<text x="' + (tx + LAYOUT.toggleW / 2) + '" y="' + (ty + 12.5) + '" text-anchor="middle" font-family="' + esc(mono) + '" font-size="9.5" font-weight="700" fill="' + (dark ? "#f4f5f7" : ink) + '">' + esc(toggleLabel) + '</text>' +
+          '</g></g>'
+        );
+      } else {
+        const file = n.data;
+        const bg = sel ? sig : (dark ? "#12151b" : "#ffffff");
+        const fg = sel ? ink : (dark ? "#f4f5f7" : ink);
+        const muted = sel ? ink : (dark ? "#a1a8b5" : "#555960");
+        const stroke = sel ? ink : (n.matched && dark ? sig : borderStroke);
+        const sw = sel || n.matched ? 1.8 : 1;
+        const metric = file.binary ? fmtBytes(file.bytes) : fmtNum(file.loc) + "L";
+        const layerText = file.layer.toUpperCase();
+        const badgeW = Math.max(36, layerText.length * 5.8 + 8);
+        nodeParts.push(
+          '<g class="svg-node" data-gselect="' + esc(n.key) + '" role="button" tabindex="0"' + op + ' aria-label="' + esc(file.path) + '">' +
+          '<title>' + esc(file.path + " - " + file.summary) + '</title>' +
+          (sel ? '<rect x="' + (n.x + 2) + '" y="' + (n.y + 2) + '" width="' + n.w + '" height="' + n.h + '" fill="' + shadowCol + '"></rect>' : '') +
+          '<rect class="node-hover-stroke" x="' + n.x + '" y="' + n.y + '" width="' + n.w + '" height="' + n.h + '" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + sw + '"></rect>' +
+          (n.matched && !sel ? '<rect x="' + (n.x + 1) + '" y="' + (n.y + 1) + '" width="4" height="' + (n.h - 2) + '" fill="' + sig + '"></rect>' : '') +
+          '<rect x="' + (n.x + 7) + '" y="' + (n.y + 10) + '" width="' + badgeW + '" height="16" fill="' + (sel ? ink : (dark ? "#1d212a" : "#f4f5f7")) + '" stroke="' + (sel ? ink : (dark ? "#3a3f4a" : "#c6cad1")) + '" stroke-width="1"></rect>' +
+          '<text x="' + (n.x + 7 + badgeW / 2) + '" y="' + (n.y + 21) + '" text-anchor="middle" font-family="' + esc(mono) + '" font-size="8" font-weight="700" fill="' + (sel ? sig : muted) + '">' + esc(layerText) + '</text>' +
+          '<text x="' + (n.x + badgeW + 13) + '" y="' + (n.y + 22) + '" font-family="' + esc(mono) + '" font-size="11" font-weight="700" fill="' + fg + '">' + esc(trunc(file.name, 26)) + '</text>' +
+          '<text x="' + (n.x + n.w - 8) + '" y="' + (n.y + 22) + '" text-anchor="end" font-family="' + esc(mono) + '" font-size="9.5" fill="' + muted + '">' + esc(metric) + '</text>' +
+          '</g>'
+        );
+      }
+    }
+    nodesLayer.innerHTML = nodeParts.join("");
+    applyCamera();
+  }
+
+  function renderOutline() {
+    const model = buildFilteredModel();
+    updateMatchCount(model);
+    lastFirstMatchKey = model.firstMatchKey;
+
+    const rootSel = state.selectedKey === "root" ? " selected" : "";
+    let out = '<div class="root-card' + rootSel + '" data-select="root" role="button" tabindex="0">';
+    out += '<div><div class="root-title">' + esc(DATA.title) + '</div><div class="root-sub">' + esc(DATA.root_description) + '</div></div>';
+    out += '<div class="pills"><span class="pill">' + fmtNum(DATA.stats.parent_docs) + ' docs</span><span class="pill">' + fmtNum(DATA.stats.child_files) + ' files</span></div>';
+    out += '</div>';
+
+    if (model.docs.length === 0) {
+      out += '<div class="empty-state">No matching nodes.</div>';
+      document.getElementById("treeRoot").innerHTML = out;
+      return;
+    }
+
+    let docsHtml = "";
+    for (const d of model.docs) {
+      const doc = d.data;
+      const docExpanded = model.filtering || state.expanded.has(d.key);
+      const docSel = state.selectedKey === d.key ? " selected" : "";
+      const docMatch = d.matched && !docSel ? " matched" : "";
+      let subsHtml = "";
+
+      if (docExpanded) {
+        for (const s of d.subs) {
+          const sub = s.data;
+          const subExpanded = model.filtering || state.expanded.has(s.key);
+          const subSel = state.selectedKey === s.key ? " selected" : "";
+          const subMatch = s.matched && !subSel ? " matched" : "";
+
+          subsHtml += '<li class="tree-item">';
+          subsHtml += '<div class="node-row sub-row' + subSel + subMatch + '" data-select="' + esc(s.key) + '">';
+          subsHtml += '<button type="button" class="toggle-btn" data-toggle="' + esc(s.key) + '" aria-expanded="' + (subExpanded ? "true" : "false") + '" aria-label="Toggle ' + esc(sub.title) + '">' + (subExpanded ? "-" : "+") + '</button>';
+          subsHtml += '<span class="tag">' + esc(sub.layer_label) + '</span>';
+          subsHtml += '<div class="node-main"><div class="node-line"><span class="node-title">' + esc(sub.title) + '</span></div>';
+          subsHtml += '<div class="node-desc">' + esc(sub.summary) + '</div></div>';
+          subsHtml += '<div class="pills"><span class="pill">' + fmtNum(s.files.length) + ' files</span><span class="pill">' + fmtNum(sub.loc) + ' LOC</span></div>';
+          subsHtml += '</div>';
+
+          if (subExpanded) {
+            subsHtml += '<ul class="tree-list">';
+            for (const f of s.files) {
+              const file = f.data;
+              const fileSel = state.selectedKey === f.key ? " selected" : "";
+              const fileMatch = f.matched && !fileSel ? " matched" : "";
+              const metric = file.binary ? fmtBytes(file.bytes) : fmtNum(file.loc) + " LOC";
+              subsHtml += '<li class="tree-item">';
+              subsHtml += '<div class="node-row file-row' + fileSel + fileMatch + '" data-select="' + esc(f.key) + '">';
+              subsHtml += '<span class="spacer"></span>';
+              subsHtml += '<span class="tag">' + esc(file.layer_label) + '</span>';
+              subsHtml += '<div class="node-main"><div class="node-line"><span class="file-name mono">' + esc(file.name) + '</span>';
+              if (file.dir) subsHtml += '<span class="file-dir mono">' + esc(file.dir + "/") + '</span>';
+              subsHtml += '</div><div class="node-desc">' + esc(file.summary) + '</div></div>';
+              subsHtml += '<div class="pills">';
+              if (file.cross_refs.length > 0) {
+                subsHtml += '<span class="pill pill-ref">' + file.cross_refs.length + ' ref</span>';
+              }
+              subsHtml += '<span class="pill">' + esc(metric) + '</span></div>';
+              subsHtml += '</div></li>';
+            }
+            subsHtml += '</ul>';
+          }
+          subsHtml += '</li>';
+        }
+      }
+
+      docsHtml += '<li class="tree-item">';
+      docsHtml += '<div class="node-row doc-row' + docSel + docMatch + '" data-select="' + esc(d.key) + '">';
+      docsHtml += '<button type="button" class="toggle-btn" data-toggle="' + esc(d.key) + '" aria-expanded="' + (docExpanded ? "true" : "false") + '" aria-label="Toggle ' + esc(doc.title) + '">' + (docExpanded ? "-" : "+") + '</button>';
+      docsHtml += '<span class="tag tag-doc">Doc</span>';
+      docsHtml += '<div class="node-main"><div class="node-line"><span class="node-title">' + esc(doc.title) + '</span>';
+      docsHtml += '<span class="file-dir mono">' + esc(doc.path) + '</span></div>';
+      docsHtml += '<div class="node-desc">' + esc(doc.summary) + '</div></div>';
+      docsHtml += '<div class="pills">';
+      if (!doc.exists) docsHtml += '<span class="pill pill-warn">Export</span>';
+      docsHtml += '<span class="pill">' + fmtNum(d.fileCount) + ' files</span>';
+      docsHtml += '<span class="pill">' + fmtNum(doc.loc) + ' LOC</span></div></div>';
+      if (docExpanded) {
+        docsHtml += '<ul class="tree-list">' + subsHtml + '</ul>';
+      }
+      docsHtml += '</li>';
+    }
+
+    out += '<ul class="tree-list">' + docsHtml + '</ul>';
+    document.getElementById("treeRoot").innerHTML = out;
+  }
+
+  function renderActiveView() {
+    if (state.view === "graph") {
+      renderGraph();
+    } else {
+      renderOutline();
+    }
+  }
+
+  function renderPathBar(pathText) {
+    return '<div class="path-bar"><code title="' + esc(pathText) + '">' + esc(pathText) + '</code><button type="button" class="copy-btn" data-copy="' + esc(pathText) + '">Copy</button></div>';
+  }
+
+  function renderInspector() {
+    const entry = index.get(state.selectedKey) || index.get("root");
+    const box = document.getElementById("inspectorBody");
+    const kindLbl = document.getElementById("inspKindLabel");
+    let html = "";
+
+    if (entry.kind === "root") {
+      kindLbl.textContent = "ROOT";
+      const s = DATA.stats;
+      html += '<div class="insp-head"><span class="term-tag term-tag-sig">Root</span></div>';
+      html += '<h2 class="insp-title">' + esc(DATA.title) + '</h2>';
+      html += '<div class="insp-section"><h3>Overview</h3><p class="insp-text">' + esc(DATA.root_description) + '</p></div>';
+      html += '<div class="insp-section"><h3>Totals</h3><div class="metrics-grid">';
+      html += '<div class="metric-box"><div class="k">Parent Docs</div><div class="v">' + fmtNum(s.parent_docs) + '</div></div>';
+      html += '<div class="metric-box"><div class="k">Subsystems</div><div class="v">' + fmtNum(s.subsystems) + '</div></div>';
+      html += '<div class="metric-box"><div class="k">Child Files</div><div class="v">' + fmtNum(s.child_files) + '</div></div>';
+      html += '<div class="metric-box"><div class="k">Total LOC</div><div class="v">' + fmtNum(s.total_loc) + '</div></div>';
+      html += '</div></div>';
+      html += '<div class="insp-section"><h3>Areas (Files / LOC)</h3><div class="areas-grid">';
+      for (const area of s.areas) {
+        html += '<div class="area-cell"><b>' + esc(area.name) + '</b><span>' + fmtNum(area.files) + ' / ' + fmtNum(area.loc) + '</span></div>';
+      }
+      html += '</div></div>';
+      html += '<div class="insp-section"><h3>Parent Documents</h3><ul class="ref-list">';
+      for (const doc of DATA.parent_docs) {
+        html += '<li><button type="button" class="link-btn" data-jump="doc:' + esc(doc.id) + '">' + esc(doc.title) + '</button><span class="loc">' + fmtNum(doc.file_count) + ' files</span></li>';
+      }
+      html += '</ul></div>';
+    } else if (entry.kind === "doc") {
+      kindLbl.textContent = "PARENT DOC";
+      const doc = entry.node;
+      html += '<div class="insp-head"><span class="term-tag term-tag-sig">Parent Doc</span>';
+      if (!doc.exists) html += '<span class="term-tag">Exported</span>';
+      html += '</div>';
+      html += '<h2 class="insp-title">' + esc(doc.title) + '</h2>';
+      html += renderPathBar(doc.path);
+      html += '<div class="insp-section"><h3>Breadcrumbs</h3><div class="crumbs"><button type="button" class="link-btn" data-jump="root">Root</button><span>/</span><span>' + esc(doc.title) + '</span></div></div>';
+      html += '<div class="insp-section"><h3>Summary</h3><p class="insp-text">' + esc(doc.summary) + '</p></div>';
+      if (doc.header) {
+        html += '<div class="insp-section"><h3>Doc Lead</h3><p class="insp-header-quote">' + esc(doc.header) + '</p></div>';
+      }
+      html += '<div class="insp-section"><h3>Metrics</h3><div class="metrics-grid">';
+      html += '<div class="metric-box"><div class="k">Doc LOC</div><div class="v">' + (doc.exists ? fmtNum(doc.doc_loc) : "N/A") + '</div></div>';
+      html += '<div class="metric-box"><div class="k">Child Files</div><div class="v">' + fmtNum(doc.file_count) + '</div></div>';
+      html += '<div class="metric-box"><div class="k">Subsystems</div><div class="v">' + fmtNum(doc.subsystems.length) + '</div></div>';
+      html += '<div class="metric-box"><div class="k">Child LOC</div><div class="v">' + fmtNum(doc.loc) + '</div></div>';
+      html += '</div></div>';
+      html += '<div class="insp-section"><h3>Subsystems</h3><ul class="ref-list">';
+      for (const sub of doc.subsystems) {
+        html += '<li><button type="button" class="link-btn" data-jump="sub:' + esc(sub.id) + '">' + esc(sub.title) + '</button><span class="loc">' + fmtNum(sub.file_count) + ' files</span></li>';
+      }
+      html += '</ul></div>';
+      if (doc.cross_refs.length > 0) {
+        html += '<div class="insp-section"><h3>Related Docs</h3><ul class="ref-list">';
+        for (const refId of doc.cross_refs) {
+          const refDoc = docById.get(refId);
+          if (!refDoc) continue;
+          html += '<li><button type="button" class="link-btn" data-jump="doc:' + esc(refDoc.id) + '">' + esc(refDoc.title) + '</button><span class="loc">' + esc(refDoc.path) + '</span></li>';
+        }
+        html += '</ul></div>';
+      }
+    } else if (entry.kind === "sub") {
+      kindLbl.textContent = "SUBSYSTEM";
+      const sub = entry.node;
+      const doc = entry.doc;
+      html += '<div class="insp-head"><span class="term-tag term-tag-sig">' + esc(sub.layer_label) + '</span><span class="term-tag">Subsystem</span></div>';
+      html += '<h2 class="insp-title">' + esc(sub.title) + '</h2>';
+      html += '<div class="insp-section"><h3>Breadcrumbs</h3><div class="crumbs"><button type="button" class="link-btn" data-jump="root">Root</button><span>/</span><button type="button" class="link-btn" data-jump="doc:' + esc(doc.id) + '">' + esc(doc.title) + '</button><span>/</span><span>' + esc(sub.title) + '</span></div></div>';
+      html += '<div class="insp-section"><h3>Role</h3><p class="insp-text">' + esc(sub.summary) + '</p></div>';
+      html += '<div class="insp-section"><h3>Metrics</h3><div class="metrics-grid">';
+      html += '<div class="metric-box"><div class="k">Files</div><div class="v">' + fmtNum(sub.file_count) + '</div></div>';
+      html += '<div class="metric-box"><div class="k">LOC</div><div class="v">' + fmtNum(sub.loc) + '</div></div>';
+      html += '</div></div>';
+      html += '<div class="insp-section"><h3>Child Files</h3><ul class="ref-list">';
+      for (const file of sub.files) {
+        const m = file.binary ? fmtBytes(file.bytes) : fmtNum(file.loc) + " LOC";
+        html += '<li><button type="button" class="link-btn mono" data-jump="file:' + esc(file.path) + '">' + esc(file.name) + '</button><span class="loc">' + esc(m) + '</span></li>';
+      }
+      html += '</ul></div>';
+    } else if (entry.kind === "file") {
+      kindLbl.textContent = "CHILD FILE";
+      const file = entry.node;
+      const sub = entry.sub;
+      const doc = entry.doc;
+      html += '<div class="insp-head"><span class="term-tag term-tag-sig">' + esc(file.layer_label) + '</span><span class="term-tag">Child File</span></div>';
+      html += '<h2 class="insp-title mono">' + esc(file.name) + '</h2>';
+      html += renderPathBar(file.path);
+      html += '<div class="insp-section"><h3>Breadcrumbs</h3><div class="crumbs"><button type="button" class="link-btn" data-jump="root">Root</button><span>/</span><button type="button" class="link-btn" data-jump="doc:' + esc(doc.id) + '">' + esc(doc.title) + '</button><span>/</span><button type="button" class="link-btn" data-jump="sub:' + esc(sub.id) + '">' + esc(sub.title) + '</button></div></div>';
+      html += '<div class="insp-section"><h3>Role</h3><p class="insp-text">' + esc(file.summary) + '</p></div>';
+      if (file.header) {
+        html += '<div class="insp-section"><h3>File Header</h3><p class="insp-header-quote">' + esc(file.header) + '</p></div>';
+      }
+      html += '<div class="insp-section"><h3>Metrics</h3><div class="metrics-grid">';
+      html += '<div class="metric-box"><div class="k">' + (file.binary ? "Type" : "Lines (LOC)") + '</div><div class="v">' + (file.binary ? "Binary" : fmtNum(file.loc)) + '</div></div>';
+      html += '<div class="metric-box"><div class="k">Size</div><div class="v">' + esc(fmtBytes(file.bytes)) + '</div></div>';
+      html += '</div></div>';
+      if (file.cross_refs.length > 0) {
+        html += '<div class="insp-section"><h3>Cross-Refs</h3><ul class="ref-list">';
+        for (const refId of file.cross_refs) {
+          const refDoc = docById.get(refId);
+          if (!refDoc) continue;
+          html += '<li><button type="button" class="link-btn" data-jump="doc:' + esc(refDoc.id) + '">' + esc(refDoc.title) + '</button><span class="loc">' + esc(refDoc.path) + '</span></li>';
+        }
+        html += '</ul></div>';
+      }
+      const siblings = sub.files.filter(function (f) { return f.path !== file.path; });
+      if (siblings.length > 0) {
+        html += '<div class="insp-section"><h3>Siblings (' + fmtNum(siblings.length) + ')</h3><ul class="ref-list">';
+        for (const sib of siblings) {
+          const m = sib.binary ? fmtBytes(sib.bytes) : fmtNum(sib.loc) + " LOC";
+          html += '<li><button type="button" class="link-btn mono" data-jump="file:' + esc(sib.path) + '">' + esc(sib.name) + '</button><span class="loc">' + esc(m) + '</span></li>';
+        }
+        html += '</ul></div>';
+      }
+    }
+
+    box.innerHTML = html;
+  }
+
+  function jumpTo(key) {
+    const entry = index.get(key);
+    if (!entry) return;
+    state.selectedKey = key;
+    if (entry.doc) state.expanded.add("doc:" + entry.doc.id);
+    if (entry.sub) state.expanded.add("sub:" + entry.sub.id);
+    if (entry.kind === "doc") state.expanded.add("doc:" + entry.node.id);
+    if (entry.kind === "sub") state.expanded.add("sub:" + entry.node.id);
+    renderActiveView();
+    renderInspector();
+    if (state.view === "graph") {
+      centerNode(key, true);
+    } else {
+      const target = document.querySelector('#outlineView [data-select="' + CSS.escape(key) + '"]');
+      if (target) target.scrollIntoView({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    }
+  }
+
+  function toggleExpand(key) {
+    if (state.expanded.has(key)) {
+      state.expanded.delete(key);
+    } else {
+      state.expanded.add(key);
+    }
+    renderActiveView();
+  }
+
+  // Pan & zoom pointer interactions on SVG canvas
+  (function bindPanZoom() {
+    const svg = document.getElementById("treeSvg");
+    let dragging = false;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    let originX = 0;
+    let originY = 0;
+
+    svg.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0) return;
+      if (e.target.closest("[data-gtoggle]")) return;
+      if (panAnimRaf) {
+        cancelAnimationFrame(panAnimRaf);
+        panAnimRaf = 0;
+      }
+      dragging = true;
+      moved = false;
+      startX = e.clientX;
+      startY = e.clientY;
+      originX = state.cam.x;
+      originY = state.cam.y;
+    });
+
+    window.addEventListener("pointermove", function (e) {
+      if (!dragging) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+      moved = true;
+      svg.classList.add("dragging");
+      state.cam.x = originX + dx;
+      state.cam.y = originY + dy;
+      applyCamera();
+    });
+
+    window.addEventListener("pointerup", function () {
+      if (!dragging) return;
+      dragging = false;
+      svg.classList.remove("dragging");
+    });
+
+    svg.addEventListener("click", function (e) {
+      if (moved) {
+        moved = false;
+        return;
+      }
+      const toggle = e.target.closest("[data-gtoggle]");
+      if (toggle) {
+        e.stopPropagation();
+        toggleExpand(toggle.getAttribute("data-gtoggle"));
+        return;
+      }
+      const node = e.target.closest("[data-gselect]");
+      if (node) {
+        state.selectedKey = node.getAttribute("data-gselect");
+        renderGraph();
+        renderInspector();
+      }
+    });
+
+    svg.addEventListener("dblclick", function (e) {
+      if (e.target.closest("[data-gtoggle]")) return;
+      const node = e.target.closest("[data-gselect]");
+      if (!node) return;
+      const key = node.getAttribute("data-gselect");
+      if (key.indexOf("doc:") === 0 || key.indexOf("sub:") === 0) {
+        toggleExpand(key);
+      }
+    });
+
+    svg.addEventListener("wheel", function (e) {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      zoomAt(factor, e.clientX, e.clientY);
+    }, { passive: false });
+  })();
+
+  document.getElementById("viewGraphBtn").addEventListener("click", function () { setView("graph"); });
+  document.getElementById("viewOutlineBtn").addEventListener("click", function () { setView("outline"); });
+  document.getElementById("zoomInBtn").addEventListener("click", function () { zoomAt(1.2); });
+  document.getElementById("zoomOutBtn").addEventListener("click", function () { zoomAt(1 / 1.2); });
+  document.getElementById("fitBtn").addEventListener("click", function () { fitToViewport(true); });
+
+  document.getElementById("searchInput").addEventListener("input", function (e) {
+    state.query = e.target.value;
+    renderActiveView();
+  });
+
+  document.getElementById("searchInput").addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && lastFirstMatchKey) {
+      e.preventDefault();
+      jumpTo(lastFirstMatchKey);
+    }
+  });
+
+  document.getElementById("layerChips").addEventListener("click", function (e) {
+    const btn = e.target.closest("[data-layer]");
+    if (!btn) return;
+    state.layer = btn.getAttribute("data-layer");
+    renderChips();
+    renderActiveView();
+    if (state.view === "graph") fitToViewport(true);
+  });
+
+  document.getElementById("expandAllBtn").addEventListener("click", function () {
+    for (const doc of DATA.parent_docs) {
+      state.expanded.add("doc:" + doc.id);
+      for (const sub of doc.subsystems) {
+        state.expanded.add("sub:" + sub.id);
+      }
+    }
+    renderActiveView();
+    if (state.view === "graph") fitToViewport(true);
+  });
+
+  document.getElementById("collapseSubsBtn").addEventListener("click", function () {
+    state.expanded.clear();
+    for (const doc of DATA.parent_docs) {
+      state.expanded.add("doc:" + doc.id);
+    }
+    renderActiveView();
+    if (state.view === "graph") fitToViewport(true);
+  });
+
+  document.getElementById("collapseDocsBtn").addEventListener("click", function () {
+    state.expanded.clear();
+    renderActiveView();
+    if (state.view === "graph") fitToViewport(true);
+  });
+
+  document.getElementById("themeBtn").addEventListener("click", function () {
+    applyTheme(isDark() ? "light" : "dark", true);
+  });
+
+  document.getElementById("treeRoot").addEventListener("click", function (e) {
+    const toggle = e.target.closest("[data-toggle]");
+    if (toggle) {
+      e.stopPropagation();
+      toggleExpand(toggle.getAttribute("data-toggle"));
+      return;
+    }
+    const row = e.target.closest("[data-select]");
+    if (!row) return;
+    state.selectedKey = row.getAttribute("data-select");
+    renderOutline();
+    renderInspector();
+  });
+
+  document.getElementById("inspectorBody").addEventListener("click", function (e) {
+    const jump = e.target.closest("[data-jump]");
+    if (jump) {
+      jumpTo(jump.getAttribute("data-jump"));
+      return;
+    }
+    const copy = e.target.closest("[data-copy]");
+    if (copy) {
+      const value = copy.getAttribute("data-copy");
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(value).then(function () {
+          copy.textContent = "Copied";
+          setTimeout(function () { copy.textContent = "Copy"; }, 1100);
+        }).catch(function () {});
+      }
+    }
+  });
+
+  document.addEventListener("keydown", function (e) {
+    const input = document.getElementById("searchInput");
+    const typing = document.activeElement === input;
+    if (e.key === "/" && !typing) {
+      e.preventDefault();
+      input.focus();
+    } else if (e.key === "Escape" && typing) {
+      input.value = "";
+      state.query = "";
+      input.blur();
+      renderActiveView();
+      if (state.view === "graph") fitToViewport(true);
+    } else if (!typing && state.view === "graph") {
+      if (e.key === "f" || e.key === "F") {
+        fitToViewport(true);
+      } else if (e.key === "+" || e.key === "=") {
+        zoomAt(1.2);
+      } else if (e.key === "-") {
+        zoomAt(1 / 1.2);
+      }
+    }
+  });
+
+  window.addEventListener("resize", function () {
+    if (state.view === "graph" && !state.hasFitted) {
+      fitToViewport(false);
+    }
+  });
+
+  initTheme();
+  renderHeader();
+  renderChips();
+  renderInspector();
+  renderGraph();
+  requestAnimationFrame(function () {
+    fitToViewport(false);
+  });
+})();
+</script>
+</body>
+</html>

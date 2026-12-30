@@ -1,3 +1,5 @@
+//! `ROOM_E2E_V1` capability verification, grant admission, and head request routing.
+
 use super::{Attivo, HeadConnection, Role, StageAssign, Stages};
 use anyhow::{ensure, Context, Result};
 use prost::Message;
@@ -104,6 +106,8 @@ impl Stages {
         i.attivo.as_ref().is_some_and(|active| !active.room_id.is_empty())
     }
 
+    // Verify offer bounds, pinned coordinator signature, active head/lease/identity,
+    // P-256 client key, clock window, seat-only member tag, and nonce replay cache.
     pub fn admit_room(&self, lease_id: &str, offer: RoomTurn, seen: &mut HashMap<[u8; 32], u64>, now: u64) -> Result<RoomHead> {
         ensure!(offer.grant.len() <= 2048 && offer.signature.len() == 64
             && matches!(offer.affinity_owner.len(), 0 | 16) && matches!(offer.member_key.len(), 0 | 16), "invalid room offer");
@@ -155,6 +159,7 @@ impl Stages {
     }
 }
 
+// Require exact match on room, chain, epoch, ctx, model, digest, and live capability expiry.
 fn room_matches(active: &Attivo, grant: &Grant, now: u64) -> bool {
     !active.closing && active.role == Role::Head && matches!(active.last.state(), State::Ready | State::Running)
         && active.room_id == grant.room_id && active.chain_id == grant.chain_id && active.epoch == grant.assign_epoch
@@ -714,28 +719,45 @@ mod tests {
     async fn room_assignment_renewal_and_error_scrubbing() {
         let dir = tempdir("room-renew-scrub");
         let world = RoomWorld::new(&dir);
+        let hf = crate::gguf_partial::tests::HfMock::layers(Duration::ZERO, crate::gguf_partial::tests::HfReply::Normal).await;
+        let cache = crate::custom_cache::CustomCache::open(&dir, &dir.join("models"), Duration::from_millis(50), || {}).await.unwrap();
         let head_id = world.node_identity("head-node");
         let mut cfg = cfg_test(&dir);
         cfg.ca_path = Some(world.ca_pem.clone());
+        cfg.custom_cache = Some(cache.clone());
+        cfg.http_client = Some(hf.client());
+        cfg.models_dir = dir.join("models");
         let stages = Stages::new(cfg.clone());
         world.configure(&stages, &head_id);
         let (tx, mut rx) = mpsc::channel(16);
         stages.connect_peer(tx);
 
+        let sha = hf.model.weights_sha256.clone();
+        let attach = |mut a: StageAssign| {
+            a.model = Some(hf.model.clone());
+            a.custom_source = Some(hf.source.clone());
+            a
+        };
         let now = crate::network::unix_seconds() as i64;
-        let assign = room_assign(&world, "room-chain", "room-1", 1, 1, now + 60, &[7; 32]);
+        let assign = attach(room_assign(&world, "room-chain", "room-1", 1, 1, now + 60, &sha));
         stages.queue_assignment(assign.clone());
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
+        loop {
+            let st = prossimo(&mut rx).await.state();
+            if st == State::Loading {
+                break;
+            }
+            assert_eq!(st, State::Downloading);
+        }
         assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
         assert!(!dir.join("log/stage-room-chain-1.log").exists(), "room stages must not write stderr logs");
 
         // Coherent renewal extending capability expiry succeeds and keeps stage running.
-        let extended = room_assign(&world, "room-chain", "room-1", 1, 1, now + 3600, &[7; 32]);
+        let extended = attach(room_assign(&world, "room-chain", "room-1", 1, 1, now + 3600, &sha));
         stages.queue_assignment(extended);
         assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
 
         // Renewal changing room_id fails with scrubbed error and closes room admission.
-        let tampered = room_assign(&world, "room-chain", "room-2", 1, 1, now + 7200, &[7; 32]);
+        let tampered = attach(room_assign(&world, "room-chain", "room-2", 1, 1, now + 7200, &sha));
         stages.queue_assignment(tampered);
         let failed = prossimo(&mut rx).await;
         assert_eq!(failed.state(), State::Failed);
@@ -753,9 +775,15 @@ mod tests {
         world.configure(&bad_stages, &head_id);
         let (tx2, mut rx2) = mpsc::channel(16);
         bad_stages.connect_peer(tx2);
-        let assign2 = room_assign(&world, "room-bad", "room-1", 1, 1, now + 3600, &[7; 32]);
+        let assign2 = attach(room_assign(&world, "room-bad", "room-1", 1, 1, now + 3600, &sha));
         bad_stages.queue_assignment(assign2);
-        assert_eq!(prossimo(&mut rx2).await.state(), State::Loading);
+        loop {
+            let st = prossimo(&mut rx2).await.state();
+            if st == State::Loading {
+                break;
+            }
+            assert_eq!(st, State::Downloading);
+        }
         let failed2 = prossimo(&mut rx2).await;
         assert_eq!(failed2.state(), State::Failed);
         assert_eq!(failed2.error, "room stage failed");

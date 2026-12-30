@@ -1,3 +1,5 @@
+//! `ROOM_E2E_V1` turn handler: key exchange, prompt upload, sealed decode, verified slot release.
+
 use super::{framed, lease_complete, FrameReader, LeaseCounters, Phase, Progress};
 use crate::{network::unix_seconds, stages::{OutgoingLink, RoomHead, RoomRequest, Stages}};
 use anyhow::{bail, ensure, Context, Result};
@@ -14,7 +16,6 @@ use tokio::{sync::{oneshot, watch}, time::{self, Instant}};
 pub(super) const MAX_ROOM_LEASES: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
-const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FRAGMENT: usize = 32 << 10;
 const LEASE_TTL: Duration = Duration::from_secs(60);
 
@@ -102,6 +103,7 @@ struct RoomWork {
 }
 
 impl RoomWork {
+    // Cancel and await `Done` before returning; failure triggers chain isolation by the caller.
     async fn stop(&mut self, head: &RoomHead) -> Result<()> {
         if let Some(mut pending) = self.pending.take() {
             let done = pending.stop().await?;
@@ -156,6 +158,8 @@ async fn exchange(
     let (prompt, mut sealer) = time::timeout(remaining, read_input(&mut reader, keys)).await??;
     ensure!(stages.room_is_current(head, unix_seconds()), "room head assignment changed");
     let started = Instant::now();
+    // RAII guard: throttle background downloads/seeding for the duration of active generation.
+    let _activity = stages.begin_activity();
     let result = tokio::select! {
         biased;
         message = command(&mut reader) => {
@@ -169,10 +173,6 @@ async fn exchange(
     progress.set_phase(Phase::Finishing);
     let count = u64::from(result.usage.as_ref().map_or(0, |usage| usage.completion_tokens));
     write(&mut writer, wb::Body::RoomEnd(result)).await?;
-    let wc::Body::ResultAck(ack) = time::timeout(ACK_TIMEOUT, command(&mut reader)).await?? else {
-        bail!("missing room result acknowledgment");
-    };
-    ensure!(ack.accepted && ack.request_id.is_empty(), "room end rejected");
     writer.write_with_timeout(&lease_complete(lease_id), WRITE_TIMEOUT).await?;
     writer.finish()?;
     let mut counters = counters.lock().unwrap();
@@ -338,6 +338,7 @@ async fn write_text(writer: &mut framed::ChatWriter, sealer: &mut ResponseSealer
     Ok(())
 }
 
+// Require exact `slot`/`generation` match and non-empty `affinity_owner` when parked.
 fn check_report(head: &RoomHead, taken: Option<SlotTaken>, report: Option<SlotReport>) -> Result<Option<SlotReport>> {
     match (taken, report) {
         (None, None) => Ok(None),

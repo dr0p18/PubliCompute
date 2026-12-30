@@ -1,0 +1,148 @@
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 685f8a2..c4c0255 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2595,6 +2595,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+         const bool is_ple    = tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD;
+         const bool is_output = tn.tensor == LLM_TENSOR_OUTPUT || tn.tensor == LLM_TENSOR_OUTPUT_NORM ||
+                                tn.tensor == LLM_TENSOR_OUTPUT_RES_SCORE ||
++                               tn.tensor == LLM_TENSOR_HC_HEAD_READ ||
+                                tn.tensor == LLM_TENSOR_HC_HEAD_FN || tn.tensor == LLM_TENSOR_HC_HEAD_BASE ||
+                                tn.tensor == LLM_TENSOR_HC_HEAD_SCALE ||
+                                tn.tensor == LLM_TENSOR_HC_HEAD_NORM || tn.tensor == LLM_TENSOR_HC_HEAD_DOWN ||
+@@ -3420,7 +3421,7 @@ int32_t llama_model_n_embd_nextn(const llama_model * model) {
+ }
+ 
+ int32_t llama_model_n_embd_stage(const llama_model * model) {
+-    if (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_QWEN4EXP) {
++    if (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_QWEN4EXP || model->arch == LLM_ARCH_NEMOCHONK) {
+         return model->hparams.dsv4_hc_mult * model->hparams.n_embd;
+     }
+     if ((model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31) &&
+diff --git a/src/llama.cpp b/src/llama.cpp
+index 0471c4e..2ab7613 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -368,8 +368,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+                         model->arch == LLM_ARCH_QWEN3MOE ||
+                         model->arch == LLM_ARCH_MISTRAL3;
+                 if (!plain_decoder && model->arch != LLM_ARCH_QWEN35MOE && model->arch != LLM_ARCH_DEEPSEEK4 && model->arch != LLM_ARCH_QWEN4EXP &&
+-                        model->arch != LLM_ARCH_KIMI_K3 && model->arch != LLM_ARCH_KIMI_K31) {
+-                    throw std::runtime_error("loading a partial layer range requires llama, qwen3, qwen3moe, mistral3, qwen35moe, deepseek4, qwen4exp, kimi-k3, or kimi-k31");
++                        model->arch != LLM_ARCH_KIMI_K3 && model->arch != LLM_ARCH_KIMI_K31 && model->arch != LLM_ARCH_NEMOCHONK) {
++                    throw std::runtime_error("loading a partial layer range requires llama, qwen3, qwen3moe, mistral3, qwen35moe, deepseek4, qwen4exp, kimi-k3, kimi-k31, or nemochonk");
+                 }
+                 if (!model->hdmd.weight_blocks.empty() || !model->hdmd.inverse_blocks.empty()) {
+                     throw std::runtime_error("prism.hadamard models are not supported for partial layer ranges");
+@@ -448,10 +448,13 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
+                     }
+                 }
+                 if (!model->stage_head() && (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_QWEN4EXP ||
+-                        model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31)) {
++                        model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31 ||
++                        model->arch == LLM_ARCH_NEMOCHONK)) {
+                     model->hparams.n_embd_inp_impl = llama_model_n_embd_stage(model);
+                 }
+-                if (!model->stage_tail() && (model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31)) {
++                if (!model->stage_tail() && (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_QWEN4EXP ||
++                        model->arch == LLM_ARCH_KIMI_K3 || model->arch == LLM_ARCH_KIMI_K31 ||
++                        model->arch == LLM_ARCH_NEMOCHONK)) {
+                     model->hparams.n_embd_out_impl = llama_model_n_embd_stage(model);
+                 }
+                 LLAMA_LOG_INFO("%s: stage: layers [%d, %d) of %d, head = %d, tail = %d\n", __func__,
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 9734d25..f6d9c83 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -98,8 +98,11 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
+     }
+ 
+     for (int i = nf.trunk ? n_layer : 0; i < n_layer_all; ++i) {
+-        auto & l = layers[i];
+         const bool draft = i >= n_layer;
++        if (stage_partial() && !draft && !stage_has_layer(i)) {
++            continue;
++        }
++        auto & l = layers[i];
+         const int flags = draft ? nf.mtp : 0;
+ 
+         l.attn_norm     = create_tensor(tn(LLM_TENSOR_ATTN_NORM,     "weight", i), {n_embd}, flags);
+@@ -215,10 +218,18 @@ std::unique_ptr<llm_graph_context> llama_model_nemochonk::build_arch_graph(const
+ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
+     llm_build_delta_net_base(params) {
+     const bool draft = params.gtype == LLM_GRAPH_TYPE_DECODER_MTP;
+-    if (draft ? !hparams.n_layer_nextn || !model.layers[n_layer].nextn.eh_proj : !model.output_norm) {
++    if (draft ? (!hparams.n_layer_nextn || !model.layers[n_layer].nextn.eh_proj)
++              : (model.stage_tail() && (!model.output_norm || !model.hc_head_read))) {
+         throw std::runtime_error("missing NemoChonk weights for the requested context");
+     }
+     auto * inp = build_inp_mem_hybrid();
++    if (!draft && !model.stage_tail()) {
++        auto * x = build_trunk(inp);
++        cb(x, "result_embd", -1);
++        res->t_embd = x;
++        ggml_build_forward_expand(gf, x);
++        return;
++    }
+     auto * ids = build_inp_out_ids();
+     auto * x = draft ? build_mtp(inp) : build_trunk(inp);
+     if (crop_before_nextn(ids)) {
+@@ -235,10 +246,37 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
+ }
+ 
+ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybrid * inp) {
+-    auto * x = build_inp_embd(model.tok_embd);
++    const int il_begin = model.layer_start;
++    const int il_end   = model.stage_end();
++    if (model.stage_partial()) {
++        bool has_recr = false;
++        bool has_attn = false;
++        for (int il = il_begin; il < il_end; ++il) {
++            if (hparams.is_recr(il)) {
++                has_recr = true;
++            } else {
++                has_attn = true;
++            }
++        }
++        // The hybrid input binder writes these tensors even for an empty cache.
++        if (!has_recr) {
++            ggml_build_forward_expand(gf, inp->get_recr()->s_copy);
++        }
++        if (!has_attn) {
++            ggml_build_forward_expand(gf, inp->get_attn()->self_k_idxs);
++            ggml_build_forward_expand(gf, inp->get_attn()->self_v_idxs);
++        }
++    }
++
++    auto * x = build_inp_embd(model.stage_head() ? model.tok_embd : nullptr);
+ 
+     const int64_t n_stream = hparams.dsv4_hc_mult;
+-    auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
++    ggml_tensor * streams;
++    if (model.stage_head()) {
++        streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
++    } else {
++        streams = ggml_reshape_2d(ctx0, x, n_stream, n_embd*n_tokens);
++    }
+     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
+         auto * sum = build_lora_mm(weights, streams);
+         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+@@ -249,7 +287,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+     };
+ 
+-    for (int il = 0; il < n_layer; ++il) {
++    for (int il = il_begin; il < il_end; ++il) {
+         const auto & l = model.layers[il];
+         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
+         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+@@ -277,6 +315,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+         }
+         cb(streams, "l_out", il);
+     }
++    if (!model.stage_tail()) {
++        return ggml_reshape_2d(ctx0, streams, n_stream*n_embd, n_tokens);
++    }
+     return read(model.hc_head_read, model.output_norm, -1);
+ }
+ 

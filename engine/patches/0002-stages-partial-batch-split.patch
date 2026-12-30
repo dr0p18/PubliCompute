@@ -1,8 +1,8 @@
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4ea90a06bb06059c0ffeb186e49fc769d0ffa71e..5a680d8d8ff5d8a17118f48ece5b17fff2df4934 100644
+index 2280340..494a048 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2194,7 +2194,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2723,7 +2723,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // when computing embeddings, all tokens are output
      const bool output_all   = cparams.embeddings;
      // non-causal attention needs the whole sequence in one ubatch

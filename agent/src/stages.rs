@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -56,7 +56,6 @@ pub const CUSTOM_LOAD_TIMEOUT: Duration = Duration::from_secs(80 * 60);
 use crate::engine::{
     managed,
     output::{self, OutputSender, OutputSize, Queued},
-    supervisor::{EngineState, ParkedEngine, Supervisor},
 };
 
 /// Configuration shared by stage assignments on this agent.
@@ -64,7 +63,8 @@ use crate::engine::{
 pub struct StagesConfig {
     /// Stage process executable.
     pub stage_bin: PathBuf,
-    /// GGUF files of the model by role. Each stage loads its assigned layers from the files its role uses.
+    /// GGUF files of the model by role (used by test fixtures).
+    #[allow(dead_code)]
     pub model: Option<ModelPaths>,
     pub models_dir: PathBuf,
     pub custom_cache: Option<CustomCache>,
@@ -76,7 +76,8 @@ pub struct StagesConfig {
     pub space_checker: Arc<dyn SpaceChecker>,
     pub vram_probe: Option<fn(u32) -> u64>,
     pub ram_probe: Option<fn(u32) -> u64>,
-    /// Required weights fingerprint. Reject assignments that name different weights.
+    /// Required weights fingerprint (used by test fixtures).
+    #[allow(dead_code)]
     pub weights_sha256: Vec<u8>,
     /// Directory for the per-chain and per-epoch stderr logs.
     pub log_dir: PathBuf,
@@ -160,7 +161,7 @@ pub fn validate_extra_args(extra_args: &[String]) -> Result<()> {
         }
         // Extra arguments come last and the stage keeps the last occurrence of an option, so one of these
         // would silently replace the measured profile or the verified weights file.
-        if matches!(option, "--model" | "--shard" | "--mtp-model" | "--state-format" | "--cache-type-k" | "--cache-type-v" | "--flash-attn" | "--draft-max-tokens" | "--draft-source" | "--mtp" | "--park-ttl-s" | "--park-grace-s" | "--stop-on-stdin-eof" | "--tls-cert" | "--tls-key" | "--tls-ca" | "--capability" | "--capability-pub" | "--clock-offset-s" | "--room-id" | "--service" | "--service-pipe") {
+        if matches!(option, "--model" | "--shard" | "--mtp-model" | "--state-format" | "--cache-type-k" | "--cache-type-v" | "--flash-attn" | "--draft-max-tokens" | "--draft-source" | "--mtp" | "--offload-experts-cpu" | "--offload-experts-cpu-layers" | "--moe-cache-mib" | "--moe-cache-cpu-share" | "--ssd-streaming" | "--ram-expert-cache-mib" | "--park-ttl-s" | "--park-grace-s" | "--stop-on-stdin-eof" | "--tls-cert" | "--tls-key" | "--tls-ca" | "--capability" | "--capability-pub" | "--clock-offset-s" | "--room-id" | "--service" | "--service-pipe") {
             bail!("{option} cannot be passed through --stage-arg because the agent or the engine profile sets it");
         }
     }
@@ -170,6 +171,12 @@ pub fn validate_extra_args(extra_args: &[String]) -> Result<()> {
 /// Validate assignment parameters before reading files or starting a child.
 fn validate(cfg: &StagesConfig, a: &StageAssign) -> Result<(Role, EngineProfile)> {
     let r = ruolo_di(a)?;
+    if a.room_id.is_empty() {
+        bail!("StageAssign requires a non-empty room_id");
+    }
+    if a.custom_source.is_none() {
+        bail!("StageAssign requires custom_source");
+    }
     if a.slots == 0 || a.ctx_per_slot == 0 || a.groups == 0 || a.n_batch == 0 {
         bail!("slots, ctx_per_slot, groups and n_batch must be greater than zero");
     }
@@ -180,9 +187,6 @@ fn validate(cfg: &StagesConfig, a: &StageAssign) -> Result<(Role, EngineProfile)
     validate_extra_args(&cfg.extra_args)?;
     let profile = engine_profile(a)?;
     if profile.ngram {
-        if a.custom_source.is_none() {
-            bail!("ngram drafting is only supported by custom stages");
-        }
         // Only this profile sets the match length, so the option stays free for the other profiles.
         if cfg.extra_args.iter().any(|arg| arg.split('=').next() == Some("--lookup-min-match")) {
             bail!("--lookup-min-match cannot be passed through --stage-arg because the agent or the engine profile sets it");
@@ -229,8 +233,26 @@ struct EngineProfile {
     ngram: bool,
     /// Deepest draft per step, zero without a draft.
     draft_max_tokens: u32,
+    /// Offload routed MoE experts (ffn_*_exps) to host RAM on dedicated custom rooms.
+    offload_experts_cpu: bool,
+    /// First trunk layer whose routed MoE experts are offloaded to host RAM.
+    offload_experts_layer_start: Option<u32>,
+    /// Shared VRAM budget in MiB for dynamic MoE expert caching (0 disables).
+    moe_cache_mib: u32,
+    /// IEEE-754 bits of `moe_cache_cpu_share` in [0.0, 1.0] (with -0.0 normalized to +0.0) so EngineProfile stays Eq.
+    moe_cache_cpu_share_bits: u32,
+    /// Stream cold MoE experts from NVMe via O_DIRECT into a host RAM cache.
+    ssd_streaming: bool,
+    /// Host RAM budget in MiB for cold MoE experts when SSD streaming is enabled.
+    ram_expert_cache_mib: u32,
     park_ttl_s: u32,
     park_grace_s: u32,
+}
+
+impl EngineProfile {
+    fn moe_cache_cpu_share(self) -> f32 {
+        f32::from_bits(self.moe_cache_cpu_share_bits)
+    }
 }
 
 fn cache_type_str(name: &str, value: &str) -> Result<&'static str> {
@@ -247,7 +269,7 @@ fn cache_type_str(name: &str, value: &str) -> Result<&'static str> {
 fn engine_profile(a: &StageAssign) -> Result<EngineProfile> {
     // A coordinator that omits engine_profile can only mean the pre-profile default f16/f16/auto/none/0.
     let Some(p) = a.engine_profile.as_ref() else {
-        return Ok(EngineProfile { cache_type_k: "f16", cache_type_v: "f16", flash_attn: "auto", mtp: false, ngram: false, draft_max_tokens: 0, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s });
+        return Ok(EngineProfile { cache_type_k: "f16", cache_type_v: "f16", flash_attn: "auto", mtp: false, ngram: false, draft_max_tokens: 0, offload_experts_cpu: false, offload_experts_layer_start: None, moe_cache_mib: 0, moe_cache_cpu_share_bits: 0.0f32.to_bits(), ssd_streaming: false, ram_expert_cache_mib: 0, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s });
     };
     let cache_type_k = cache_type_str("cache_type_k", &p.cache_type_k)?;
     let cache_type_v = cache_type_str("cache_type_v", &p.cache_type_v)?;
@@ -267,7 +289,41 @@ fn engine_profile(a: &StageAssign) -> Result<EngineProfile> {
         ("ngram", 8) => (false, true),
         (source, depth) => bail!("engine_profile.draft_source \"{source}\" with draft_max_tokens {depth}: use none with 0, mtp with 1 to 4 or ngram with 8"),
     };
-    Ok(EngineProfile { cache_type_k, cache_type_v, flash_attn, mtp, ngram, draft_max_tokens: depth, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s })
+    if !p.offload_experts_cpu && p.offload_experts_layer_start.is_some() {
+        bail!("engine_profile.offload_experts_layer_start requires offload_experts_cpu");
+    }
+    if let Some(start) = p.offload_experts_layer_start {
+        if start < a.layer_start {
+            bail!("engine_profile.offload_experts_layer_start ({start}) must be >= layer_start ({})", a.layer_start);
+        }
+        if a.layer_end >= 0 && start >= a.layer_end as u32 {
+            bail!("engine_profile.offload_experts_layer_start ({start}) must be < layer_end ({})", a.layer_end);
+        }
+    }
+    if !p.moe_cache_cpu_share.is_finite() || !(0.0..=1.0).contains(&p.moe_cache_cpu_share) {
+        bail!("engine_profile.moe_cache_cpu_share ({}) must be finite and within [0.0, 1.0]", p.moe_cache_cpu_share);
+    }
+    if p.moe_cache_mib == 0 && p.moe_cache_cpu_share > 0.0 {
+        bail!("engine_profile.moe_cache_cpu_share requires moe_cache_mib > 0");
+    }
+    if p.moe_cache_mib > 0 && !p.offload_experts_cpu {
+        bail!("engine_profile.moe_cache_mib requires offload_experts_cpu");
+    }
+    if p.ssd_streaming {
+        if !p.offload_experts_cpu {
+            bail!("engine_profile.ssd_streaming requires offload_experts_cpu");
+        }
+        if p.moe_cache_mib == 0 {
+            bail!("engine_profile.ssd_streaming requires moe_cache_mib > 0");
+        }
+        if p.ram_expert_cache_mib == 0 {
+            bail!("engine_profile.ssd_streaming requires ram_expert_cache_mib > 0");
+        }
+    } else if p.ram_expert_cache_mib > 0 {
+        bail!("engine_profile.ram_expert_cache_mib requires ssd_streaming");
+    }
+    let moe_cache_cpu_share = if p.moe_cache_cpu_share == 0.0 { 0.0f32 } else { p.moe_cache_cpu_share };
+    Ok(EngineProfile { cache_type_k, cache_type_v, flash_attn, mtp, ngram, draft_max_tokens: depth, offload_experts_cpu: p.offload_experts_cpu, offload_experts_layer_start: p.offload_experts_layer_start, moe_cache_mib: p.moe_cache_mib, moe_cache_cpu_share_bits: moe_cache_cpu_share.to_bits(), ssd_streaming: p.ssd_streaming, ram_expert_cache_mib: p.ram_expert_cache_mib, park_ttl_s: a.park_ttl_s, park_grace_s: a.park_grace_s })
 }
 
 /// Custom drafting is limited by the architecture read from the prepared weights: prompt drafting to
@@ -277,54 +333,8 @@ fn check_draft_architecture(a: &StageAssign, architecture: &str) -> Result<()> {
     if profile.ngram && !matches!(architecture, "llama" | "qwen3") {
         bail!("ngram drafting does not support the \"{architecture}\" architecture");
     }
-    if a.custom_source.is_some() && profile.mtp && architecture != "qwen4exp" {
+    if a.custom_source.is_some() && profile.mtp && !matches!(architecture, "qwen4exp" | "nemochonk") {
         bail!("custom MTP drafting does not support the \"{architecture}\" architecture");
-    }
-    Ok(())
-}
-
-/// Files a stage loads, in argument order: the first trunk file, the other trunk files, then the head shards
-/// on the first stage and the separate draft block on the last. Without a separate draft block the tail
-/// takes it from the trunk when the profile asks for MTP; without MTP the draft block is not loaded.
-fn stage_files<'a>(model: &'a ModelPaths, a: &StageAssign, role: Role, mtp: bool) -> Vec<&'a Path> {
-    let mut files: Vec<&Path> = std::iter::once(&model.model).chain(&model.trunk_shards).map(PathBuf::as_path).collect();
-    if a.layer_start == 0 {
-        files.extend(model.head_shards.iter().map(PathBuf::as_path));
-    }
-    if role == Role::Tail && mtp {
-        files.extend(model.tail_mtp.as_deref());
-    }
-    files
-}
-
-fn stage_gpu_weight_bytes(model: &ModelPaths, layer_start: u32, layer_end: Option<u32>) -> u64 {
-    let trunk: Vec<&Path> = std::iter::once(&model.model)
-        .chain(&model.trunk_shards)
-        .map(PathBuf::as_path)
-        .collect();
-    let spec = gguf_partial::StageSliceSpec {
-        layer_start,
-        layer_end,
-        external_ple: true,
-        include_mtp: false,
-        drop_tensors: Vec::new(),
-        expected_header_sha256: None,
-    };
-    gguf_partial::standard_stage_gpu_bytes(&trunk, &spec).unwrap_or_else(|_| {
-        trunk
-            .iter()
-            .filter_map(|path| path.metadata().ok())
-            .map(|metadata| metadata.len())
-            .sum()
-    })
-}
-
-/// Fail before starting the child when a file the stage needs is missing.
-fn check_stage_files(model: &ModelPaths, a: &StageAssign, role: Role, mtp: bool) -> Result<()> {
-    for file in stage_files(model, a, role, mtp) {
-        if !file.exists() {
-            bail!("GGUF not found: {}", file.display());
-        }
     }
     Ok(())
 }
@@ -332,10 +342,10 @@ fn check_stage_files(model: &ModelPaths, a: &StageAssign, role: Role, mtp: bool)
 /// Build stage command arguments for the local child.
 #[cfg(test)]
 fn arguments(cfg: &StagesConfig, a: &StageAssign) -> Result<Vec<String>> {
-    arguments_with_model(cfg, a, cfg.model.as_ref().context("no verified model weights")?, cfg.load_timeout)
+    arguments_with_model(cfg, a, cfg.model.as_ref().context("no verified model weights")?, cfg.load_timeout, None)
 }
 
-fn arguments_with_model(cfg: &StagesConfig, a: &StageAssign, model: &ModelPaths, timeout: Duration) -> Result<Vec<String>> {
+fn arguments_with_model(cfg: &StagesConfig, a: &StageAssign, model: &ModelPaths, timeout: Duration, resolved_layer_end: Option<u32>) -> Result<Vec<String>> {
     let (role, profile) = validate(cfg, a)?;
     let format = if a.state_format.is_empty() { "fp32" } else { a.state_format.as_str() };
     let timeout = timeout.as_secs().max(1);
@@ -403,6 +413,39 @@ fn arguments_with_model(cfg: &StagesConfig, a: &StageAssign, model: &ModelPaths,
         v.push("--service-pipe".into());
     } else if profile.park_ttl_s > 0 {
         v.push("--stop-on-stdin-eof".into());
+    }
+    if profile.offload_experts_cpu {
+        if let Some(k) = profile.offload_experts_layer_start {
+            let end = u32::try_from(a.layer_end)
+                .ok()
+                .or(resolved_layer_end)
+                .context("missing resolved layer_end for per-layer offload")?;
+            if k >= end {
+                bail!("engine_profile.offload_experts_layer_start ({k}) must be < layer_end ({end})");
+            }
+            v.push("--offload-experts-cpu-layers".into());
+            v.push(format!("{k}-{end}"));
+        } else if let Some(end) = u32::try_from(a.layer_end).ok().or(resolved_layer_end) {
+            if a.layer_start < end {
+                v.push("--offload-experts-cpu-layers".into());
+                v.push(format!("{}-{end}", a.layer_start));
+            } else {
+                v.push("--offload-experts-cpu".into());
+            }
+        } else {
+            v.push("--offload-experts-cpu".into());
+        }
+    }
+    if profile.moe_cache_mib > 0 {
+        v.push("--moe-cache-mib".into());
+        v.push(profile.moe_cache_mib.to_string());
+        v.push("--moe-cache-cpu-share".into());
+        v.push(format!("{:.4}", profile.moe_cache_cpu_share()));
+    }
+    if profile.ssd_streaming {
+        v.push("--ssd-streaming".into());
+        v.push("--ram-expert-cache-mib".into());
+        v.push(profile.ram_expert_cache_mib.to_string());
     }
     // The tail loads a draft block only when the profile drafts with MTP; a separate
     // block replaces the one fused into the trunk.
@@ -573,6 +616,7 @@ impl HeadConnection {
         *self.state.lock().unwrap()
     }
 
+    #[cfg(test)]
     async fn write(&self, m: pb::FromAgent) -> Result<()> {
         self.write_until(m, Duration::from_secs(30)).await
     }
@@ -596,6 +640,7 @@ impl HeadConnection {
 
     /// Send a request and return its token and completion receiver. Connection
     /// loss closes the receiver without a completion event.
+    #[cfg(test)]
     pub async fn request(&self, r: pb::Request) -> Result<HeadResponses> {
         let id = r.id;
         let (tx, messages, status) = output::channel(256, 4 << 20);
@@ -614,11 +659,13 @@ impl HeadConnection {
     }
 
     /// Ask the head to finish this request with a cancellation result.
+    #[cfg(test)]
     pub async fn cancel(&self, id: u64) {
         let _ = self.write(pb::FromAgent { body: Some(pb::from_agent::Body::Cancel(pb::Cancel { id })) }).await;
     }
 
     /// Drop the response route when the request completes or is abandoned.
+    #[cfg(test)]
     pub fn dimentica(&self, id: u64) {
         self.in_volo.lock().unwrap().remove(&id);
     }
@@ -627,11 +674,18 @@ impl HeadConnection {
 // Assignment lifecycle and process supervision.
 
 enum Cmd {
-    Assegna(StageAssign, Option<Arc<Supervisor>>),
-    Renew(StageAssign),
+    Assegna(StageAssign),
     Rilascia(StageRelease),
     /// Stop the active stage and close its reporting task at session end.
     FermaTutto(oneshot::Sender<()>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BackgroundDownloadView {
+    pub model_id: String,
+    pub bytes: u64,
+    pub total_bytes: u64,
+    pub paused_for_inference: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -689,31 +743,6 @@ impl Attivo {
     }
 }
 
-struct EngineSwitch {
-    chain_id: String,
-    epoch: u64,
-    // The session keeps the routing state through the terminal status even after the worker unparks Llama.
-    parked: Option<ParkedEngine>,
-    closing: bool,
-}
-
-impl EngineSwitch {
-    fn matches(&self, a: &StageAssign) -> bool {
-        self.chain_id == a.chain_id && self.epoch == a.assign_epoch
-    }
-
-    fn close(&mut self) {
-        self.closing = true;
-        if let Some(parked) = &self.parked {
-            parked.returning();
-        }
-    }
-
-    fn can_start_stage(&self) -> bool {
-        self.parked.as_ref().is_some_and(|parked| parked.can_start_stage())
-    }
-}
-
 /// Mutual TLS uses the enrolled node identity. Assignment authorization uses
 /// the coordinator's public signing key from the session handshake.
 #[derive(Default, Clone, Debug)]
@@ -728,8 +757,7 @@ struct Interno {
     tx: Option<mpsc::Sender<StageStatus>>,
     attivo: Option<Attivo>,
     pending_assignments: usize,
-    switching: Option<EngineSwitch>,
-    // Renewals can arrive after the stage exits and Llama is ready again.
+    // Renewals can arrive after the stage exits.
     closed: HashSet<(String, u64)>,
     link: Option<Arc<HeadConnection>>,
     tls: TlsFiles,
@@ -741,25 +769,97 @@ struct Interno {
     bridge: Option<Arc<crate::bridge::Bridge>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompleteTrigger {
+    Started,
+    AlreadyRunning,
+    AlreadyComplete,
+}
+
+#[derive(Clone)]
+struct ActiveCustomCompletion {
+    model_fp: String,
+    assignment: StageAssign,
+    validated: ValidatedCustomSource,
+    layer_start: u32,
+    layer_end: u32,
+}
+
+struct CompletionContextGuard<'a>(&'a Stages);
+
+impl Drop for CompletionContextGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_active_custom_completion();
+        self.0.abort_background_download();
+    }
+}
+
 pub struct Stages {
     cfg: StagesConfig,
     interno: Mutex<Interno>,
     cmd: mpsc::UnboundedSender<Cmd>,
+    inference_active: watch::Sender<bool>,
+    active_turns: AtomicUsize,
+    download_policy: Mutex<crate::contribution::DownloadPolicy>,
+    background_download: Mutex<Option<BackgroundDownloadView>>,
+    background_task: Mutex<Option<tokio::task::AbortHandle>>,
+    background_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    active_custom_completion: Mutex<Option<ActiveCustomCompletion>>,
+    self_weak: std::sync::Weak<Stages>,
+    runtime: tokio::runtime::Handle,
+    bg_inventory: watch::Sender<u64>,
+    #[cfg(test)]
+    last_raw_error: Mutex<String>,
+    #[cfg(test)]
+    last_stage_args: Mutex<Vec<String>>,
+}
+
+/// RAII guard that marks a room turn active until dropped.
+pub struct ActivityGuard<'a> {
+    stages: &'a Stages,
+}
+
+impl Drop for ActivityGuard<'_> {
+    fn drop(&mut self) {
+        if self.stages.active_turns.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.stages.attivita(false);
+        }
+    }
 }
 
 impl Stages {
     /// Start the ordered command worker on the current async runtime.
     pub fn new(cfg: StagesConfig) -> Arc<Stages> {
         let (cmd, mut rx) = mpsc::unbounded_channel();
-        let s = Arc::new(Stages { cfg, interno: Mutex::new(Interno::default()), cmd });
+        let (inference_active, _) = watch::channel(false);
+        let (bg_inventory, _) = watch::channel(0u64);
+        let runtime = tokio::runtime::Handle::current();
+        let s = Arc::new_cyclic(|weak| Stages {
+            cfg,
+            interno: Mutex::new(Interno::default()),
+            cmd,
+            inference_active,
+            active_turns: AtomicUsize::new(0),
+            download_policy: Mutex::new(crate::contribution::DownloadPolicy::default()),
+            background_download: Mutex::new(None),
+            background_task: Mutex::new(None),
+            background_cancel: Mutex::new(None),
+            active_custom_completion: Mutex::new(None),
+            self_weak: weak.clone(),
+            runtime,
+            bg_inventory,
+            #[cfg(test)]
+            last_raw_error: Mutex::new(String::new()),
+            #[cfg(test)]
+            last_stage_args: Mutex::new(Vec::new()),
+        });
         let s2 = s.clone();
         tokio::spawn(async move {
             while let Some(c) = rx.recv().await {
                 match c {
-                    Cmd::Assegna(a, sup) => {
-                        s2.assign(a, sup).await;
+                    Cmd::Assegna(a) => {
+                        s2.assign(a).await;
                     }
-                    Cmd::Renew(a) => s2.renew(&a).await,
                     Cmd::Rilascia(r) => s2.release(r).await,
                     Cmd::FermaTutto(fatto) => {
                         s2.stop_active("session closed").await;
@@ -775,9 +875,6 @@ impl Stages {
     pub fn connect_peer(&self, tx: mpsc::Sender<StageStatus>) {
         let mut i = self.interno.lock().unwrap();
         i.closed.clear();
-        if i.switching.as_ref().is_some_and(|s| s.parked.is_none()) {
-            i.switching = None;
-        }
         i.tx = Some(tx);
     }
 
@@ -924,18 +1021,18 @@ impl Stages {
 
     pub fn queue_assignment(&self, a: StageAssign) {
         let mut i = self.interno.lock().unwrap();
-        if self.cmd.send(Cmd::Assegna(a, None)).is_ok() {
+        if self.cmd.send(Cmd::Assegna(a)).is_ok() {
             i.pending_assignments += 1;
         }
     }
 
     pub fn network_busy(&self) -> bool {
-        self.interno.try_lock().map_or(true, |i| i.pending_assignments > 0 || i.attivo.is_some() || i.switching.is_some())
+        self.interno.try_lock().map_or(true, |i| i.pending_assignments > 0 || i.attivo.is_some())
     }
 
     pub fn has_chain(&self) -> bool {
         let i = self.interno.lock().unwrap();
-        i.pending_assignments > 0 || i.attivo.is_some() || i.switching.as_ref().is_some_and(|s| s.parked.is_some())
+        i.pending_assignments > 0 || i.attivo.is_some()
     }
 
     pub fn active_model(&self) -> Option<ModelRef> {
@@ -963,6 +1060,155 @@ impl Stages {
         self.cfg.custom_cache.as_ref().map(CustomCache::inventory_rx)
     }
 
+    pub fn bg_inventory_rx(&self) -> watch::Receiver<u64> {
+        self.bg_inventory.subscribe()
+    }
+
+    pub fn set_download_policy(&self, policy: crate::contribution::DownloadPolicy) {
+        self.set_download_policy_no_trigger(policy);
+        if policy == crate::contribution::DownloadPolicy::Full {
+            let _ = self.trigger_complete_active(None);
+        }
+    }
+
+    pub(crate) fn set_download_policy_no_trigger(&self, policy: crate::contribution::DownloadPolicy) {
+        *self.download_policy.lock().unwrap() = policy;
+        if policy == crate::contribution::DownloadPolicy::Slice {
+            self.abort_background_download();
+        }
+    }
+
+    fn set_active_custom_completion(&self, ctx: ActiveCustomCompletion) {
+        *self.active_custom_completion.lock().unwrap() = Some(ctx);
+    }
+
+    fn clear_active_custom_completion(&self) {
+        *self.active_custom_completion.lock().unwrap() = None;
+    }
+
+    /// Start background completion for the currently active custom stage if it
+    /// matches `model_fp` (exact 64-hex or 16-hex prefix, or any when `None`).
+    pub fn trigger_complete_active(&self, model_fp: Option<&str>) -> Result<CompleteTrigger, &'static str> {
+        let ctx = {
+            let slot = self.active_custom_completion.lock().unwrap();
+            let Some(ctx) = slot.as_ref() else {
+                return Err("stage_not_active");
+            };
+            if let Some(fp) = model_fp {
+                if !(gguf_partial::is_hex(fp, 64) || gguf_partial::is_hex(fp, 16)) {
+                    return Err("stage_not_active");
+                }
+                let fp = fp.to_ascii_lowercase();
+                if !ctx.model_fp.starts_with(&fp) {
+                    return Err("stage_not_active");
+                }
+            }
+            ctx.clone()
+        };
+
+        if self
+            .custom_cache()
+            .and_then(|cache| cache.is_complete(&ctx.model_fp))
+            == Some(true)
+        {
+            return Ok(CompleteTrigger::AlreadyComplete);
+        }
+
+        let model_id = ctx
+            .assignment
+            .model
+            .as_ref()
+            .map(|m| m.model_id.clone())
+            .unwrap_or_default();
+        let initial_paused = *self.inference_active.borrow();
+        // Publish a placeholder under the lock so concurrent callers do not spawn duplicates.
+        {
+            let mut bg = self.background_download.lock().unwrap();
+            if bg.is_some() {
+                return Ok(CompleteTrigger::AlreadyRunning);
+            }
+            *bg = Some(BackgroundDownloadView {
+                model_id,
+                bytes: 0,
+                total_bytes: 0,
+                paused_for_inference: initial_paused,
+            });
+        }
+        self.notify();
+
+        let Some(stages) = self.self_weak.upgrade() else {
+            self.set_background_download(None);
+            return Err("stage_not_active");
+        };
+        let inference_rx = self.inference_active.subscribe();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = cancel.clone();
+        let handle = self
+            .runtime
+            .spawn(async move {
+                custom::complete_custom_background(
+                    stages,
+                    ctx.assignment,
+                    ctx.validated,
+                    ctx.layer_start,
+                    ctx.layer_end,
+                    inference_rx,
+                    cancel_for_task,
+                )
+                .await;
+            })
+            .abort_handle();
+        self.set_background_task(handle, cancel);
+        Ok(CompleteTrigger::Started)
+    }
+
+    pub fn download_policy(&self) -> crate::contribution::DownloadPolicy {
+        *self.download_policy.lock().unwrap()
+    }
+
+    pub fn background_download(&self) -> Option<BackgroundDownloadView> {
+        self.background_download.lock().unwrap().clone()
+    }
+
+    pub(super) fn set_background_download(&self, view: Option<BackgroundDownloadView>) {
+        let mut slot = self.background_download.lock().unwrap();
+        if *slot != view {
+            *slot = view;
+            drop(slot);
+            self.notify();
+        }
+    }
+
+    pub fn abort_background_download(&self) {
+        let mut cancel_slot = self.background_cancel.lock().unwrap();
+        let mut task_slot = self.background_task.lock().unwrap();
+        if let Some(cancel) = cancel_slot.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = task_slot.take() {
+            handle.abort();
+        }
+        drop(task_slot);
+        drop(cancel_slot);
+        self.set_background_download(None);
+    }
+
+    fn set_background_task(&self, handle: tokio::task::AbortHandle, cancel: Arc<AtomicBool>) {
+        let mut cancel_slot = self.background_cancel.lock().unwrap();
+        let mut task_slot = self.background_task.lock().unwrap();
+        if let Some(prev_cancel) = cancel_slot.replace(cancel) {
+            prev_cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(prev) = task_slot.replace(handle) {
+            prev.abort();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn inference_active_rx(&self) -> watch::Receiver<bool> {
+        self.inference_active.subscribe()
+    }
+
     fn notify(&self) {
         if let Some(live) = &self.cfg.live_notify {
             live.notify();
@@ -972,64 +1218,6 @@ impl Stages {
     /// Return the active stage role while a chain assignment is live.
     pub fn active_role(&self) -> Option<Role> {
         self.interno.lock().unwrap().attivo.as_ref().filter(|a| !a.closing).map(|a| a.role)
-    }
-
-    pub fn matches_active(&self, a: &StageAssign) -> bool {
-        let i = self.interno.lock().unwrap();
-        i.attivo.as_ref().is_some_and(|s| s.chain_id == a.chain_id && s.epoch == a.assign_epoch && !s.closing)
-    }
-
-    /// Reserve the single engine before returning to the session's offer loop.
-    pub fn queue_switch(&self, a: StageAssign, sup: &Arc<Supervisor>, allow_new: bool) -> std::result::Result<(), StageStatus> {
-        let key = (a.chain_id.clone(), a.assign_epoch);
-        let mut i = self.interno.lock().unwrap();
-        if i.closed.contains(&key) {
-            return Ok(());
-        }
-        if let Some(s) = &i.switching {
-            if s.matches(&a) {
-                if !s.closing {
-                    let _ = self.cmd.send(Cmd::Renew(a));
-                }
-                return Ok(());
-            }
-        }
-        if let Err(e) = self.controlla(&a) {
-            i.closed.insert(key);
-            return Err(status_message(&a, State::Failed, &format!("{e:#}"), 0, 0.0));
-        }
-        let parked = if allow_new && i.switching.is_none() { sup.try_park() } else { None };
-        let Some(parked) = parked else {
-            i.closed.insert(key);
-            return Err(status_message(&a, State::Stopped, "busy", 0, 0.0));
-        };
-        i.switching = Some(EngineSwitch { chain_id: key.0, epoch: key.1, parked: Some(parked), closing: false });
-        let _ = self.cmd.send(Cmd::Assegna(a, Some(sup.clone())));
-        Ok(())
-    }
-
-    pub fn serving_chain(&self) -> Option<String> {
-        self.interno.lock().unwrap().switching.as_ref().filter(|s| !s.closing).map(|s| s.chain_id.clone())
-    }
-
-    pub fn switch_state(&self) -> Option<EngineState> {
-        self.interno.lock().unwrap().switching.as_ref().map(|s| {
-            if s.closing { EngineState::Recovering } else { EngineState::Parked }
-        })
-    }
-
-    /// Keep routing and availability on the stage until its terminal report is handled.
-    pub fn stage_status_current(&self, status: &StageStatus) -> bool {
-        let mut i = self.interno.lock().unwrap();
-        let Some(s) = i.switching.as_ref().filter(|s| s.chain_id == status.chain_id && s.epoch == status.assign_epoch) else {
-            return false;
-        };
-        let terminal = matches!(status.state(), State::Stopped | State::Failed);
-        let current = terminal || !s.closing;
-        if terminal && s.parked.is_none() {
-            i.switching = None;
-        }
-        current
     }
 
     /// Close admission before enqueueing the stop. A following offer may
@@ -1051,24 +1239,19 @@ impl Stages {
     fn close_assignment(&self, chain_id: &str, epoch: u64) -> bool {
         let mut i = self.interno.lock().unwrap();
         i.closed.insert((chain_id.to_owned(), epoch));
-        let mut matched = false;
-        if let Some(s) = i.switching.as_mut().filter(|s| s.chain_id == chain_id && s.epoch <= epoch) {
-            s.close();
-            matched = true;
-        }
         if let Some(a) = i.attivo.as_mut().filter(|a| a.chain_id == chain_id && a.epoch <= epoch) {
             a.closing = true;
-            matched = true;
+            drop(i);
+            self.clear_active_custom_completion();
+            return true;
         }
-        matched
+        false
     }
 
     pub fn release_current(&self, reason: &str) {
-        let key = {
-            let i = self.interno.lock().unwrap();
-            i.switching.as_ref().filter(|s| !s.closing).map(|s| (s.chain_id.clone(), s.epoch))
-                .or_else(|| i.attivo.as_ref().filter(|a| !a.closing).map(|a| (a.chain_id.clone(), a.epoch)))
-        };
+        let key = self.interno.lock().unwrap().attivo.as_ref()
+            .filter(|a| !a.closing)
+            .map(|a| (a.chain_id.clone(), a.epoch));
         if let Some((chain_id, assign_epoch)) = key {
             self.queue_release(StageRelease { chain_id, assign_epoch, reason: reason.into() });
         }
@@ -1076,6 +1259,7 @@ impl Stages {
 
     /// On session close, terminate the child and end stage reporting.
     pub async fn stop_all(&self) {
+        self.abort_background_download();
         self.release_current("session closed");
         let (tx, rx) = oneshot::channel();
         if self.cmd.send(Cmd::FermaTutto(tx)).is_ok() {
@@ -1084,10 +1268,10 @@ impl Stages {
     }
 
     /// Return the service connection only when this node's head is ready.
+    #[cfg(test)]
     pub fn head(&self) -> Option<Arc<HeadConnection>> {
         let i = self.interno.lock().unwrap();
-        if i.attivo.as_ref().is_some_and(|a| a.closing || !a.room_id.is_empty())
-            || i.switching.as_ref().is_some_and(|s| !s.can_start_stage()) {
+        if i.attivo.as_ref().is_some_and(|a| a.closing || !a.room_id.is_empty()) {
             return None;
         }
         i.link.clone().filter(|l| l.aperto())
@@ -1098,9 +1282,29 @@ impl Stages {
         self.interno.lock().unwrap().attivo.as_ref().map_or(1, |a| a.slots.max(1) as usize)
     }
 
-    /// Publish RUNNING or READY when activity crosses zero. Ignore transitions
-    /// until the child is ready to serve.
+    /// Hold an active-turn reference until dropped so overlapping room turns
+    /// keep inference activity raised until the last turn finishes.
+    pub fn begin_activity(&self) -> ActivityGuard<'_> {
+        if self.active_turns.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.attivita(true);
+        }
+        ActivityGuard { stages: self }
+    }
+
+    /// Publish RUNNING or READY when activity crosses zero. Also propagates
+    /// inference activity to background download throttling and peer seeding.
     pub fn attivita(&self, attive: bool) {
+        self.inference_active.send_if_modified(|cur| {
+            if *cur == attive {
+                false
+            } else {
+                *cur = attive;
+                true
+            }
+        });
+        if let Some(bridge) = self.bridge() {
+            bridge.seed.set_inference_active(attive);
+        }
         let mut i = self.interno.lock().unwrap();
         let tx = i.tx.clone();
         let Some(a) = i.attivo.as_mut() else { return };
@@ -1115,6 +1319,31 @@ impl Stages {
         if let Some(tx) = tx {
             let _ = tx.try_send(a.last.clone());
         }
+    }
+
+    #[cfg(test)]
+    pub fn last_raw_error(&self) -> String {
+        self.last_raw_error.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub fn last_stage_args(&self) -> Vec<String> {
+        self.last_stage_args.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    fn record_raw_error(&self, err: &str) {
+        if !err.is_empty() {
+            *self.last_raw_error.lock().unwrap() = err.to_string();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn record_raw_error(&self, _err: &str) {}
+
+    fn make_status(&self, a: &StageAssign, state: State, error: &str, port: u32, load_seconds: f64) -> StageStatus {
+        self.record_raw_error(error);
+        status_message(a, state, error, port, load_seconds)
     }
 
     /// Read the active stage state for lifecycle assertions.
@@ -1152,11 +1381,9 @@ impl Stages {
         self.notify();
     }
 
-    async fn assign(self: &Arc<Self>, a: StageAssign, sup: Option<Arc<Supervisor>>) {
-        let status = self.start_assignment(&a, sup.as_ref()).await;
-        if sup.is_none() {
-            self.interno.lock().unwrap().pending_assignments -= 1;
-        }
+    async fn assign(self: &Arc<Self>, a: StageAssign) {
+        let status = self.start_assignment(&a).await;
+        self.interno.lock().unwrap().pending_assignments -= 1;
         if let Some(status) = status {
             self.finish_assignment(&a);
             self.send_status(status).await;
@@ -1164,13 +1391,13 @@ impl Stages {
     }
 
     /// A failed launch returns a terminal status. A running child owns completion.
-    async fn start_assignment(self: &Arc<Self>, a: &StageAssign, sup: Option<&Arc<Supervisor>>) -> Option<StageStatus> {
+    async fn start_assignment(self: &Arc<Self>, a: &StageAssign) -> Option<StageStatus> {
         let key = (a.chain_id.clone(), a.assign_epoch);
-        if sup.is_none() && self.interno.lock().unwrap().closed.contains(&key) {
+        if self.interno.lock().unwrap().closed.contains(&key) {
             return None;
         }
-        let failed = |e: anyhow::Error| status_message(a, State::Failed, &format!("{e:#}"), 0, 0.0);
-        let stopped = || status_message(a, State::Stopped, "assignment cancelled", 0, 0.0);
+        let failed = |e: anyhow::Error| self.make_status(a, State::Failed, &format!("{e:#}"), 0, 0.0);
+        let stopped = || self.make_status(a, State::Stopped, "assignment cancelled", 0, 0.0);
         // An agent owns one active stage, so classify duplicates before launching another.
         let previous = {
             let i = self.interno.lock().unwrap();
@@ -1179,7 +1406,7 @@ impl Stages {
         if let Some((chain, epoch)) = &previous {
             if chain != &a.chain_id {
                 let m = format!("node already hosts a stage for chain {chain}");
-                return Some(status_message(a, State::Failed, &m, 0, 0.0));
+                return Some(self.make_status(a, State::Failed, &m, 0, 0.0));
             }
             if a.assign_epoch < *epoch {
                 warn!(chain = %chain, new = a.assign_epoch, current = epoch, "ignored stale assignment");
@@ -1199,17 +1426,6 @@ impl Stages {
             Ok(x) => x,
             Err(e) => return Some(failed(e)),
         };
-        let gpu = if let Some(sup) = sup {
-            if let Err(e) = sup.stop_child().await {
-                return Some(failed(e.context("could not stop llama-server before starting a stage")));
-            }
-            let i = self.interno.lock().unwrap();
-            let s = i.switching.as_ref().unwrap();
-            if !s.can_start_stage() {
-                return Some(stopped());
-            }
-            s.parked.as_ref().unwrap().gpu.clone()
-        } else { None };
         if previous.is_some() {
             self.stop_active("stage reassigned").await;
         }
@@ -1222,7 +1438,7 @@ impl Stages {
             Ok(args) => args,
             Err(error) => return Some(failed(error)),
         };
-        let custom_download = source.as_ref().map(|source| CustomDownloadView {
+        let custom_download = Some(CustomDownloadView {
             model_id: a.model.as_ref().unwrap().model_id.clone(),
             repo: source.source.repo.clone(),
             room_id: a.room_id.clone(),
@@ -1231,12 +1447,12 @@ impl Stages {
             bytes: 0,
             total_bytes: 0,
         });
-        let initial = if source.is_some() { State::Downloading } else { State::Loading };
+        let initial = State::Downloading;
         let (ferma_tx, ferma_rx) = oneshot::channel::<String>();
         let (fin_tx, fin_rx) = watch::channel(false);
         {
             let mut i = self.interno.lock().unwrap();
-            if i.closed.contains(&key) || i.switching.as_ref().is_some_and(|s| !s.can_start_stage()) {
+            if i.closed.contains(&key) {
                 return Some(stopped());
             }
             i.attivo = Some(Attivo {
@@ -1270,7 +1486,7 @@ impl Stages {
         let a = a.clone();
         tokio::spawn(async move {
             let status = s2
-                .vita(&a, role, source, tls_args, gpu.as_deref(), ferma_rx)
+                .vita(&a, role, source, tls_args, ferma_rx)
                 .await;
             s2.finish_assignment(&a);
             s2.report_exit(&a, status).await;
@@ -1280,13 +1496,7 @@ impl Stages {
     }
 
     fn finish_assignment(&self, a: &StageAssign) {
-        let mut i = self.interno.lock().unwrap();
-        i.closed.insert((a.chain_id.clone(), a.assign_epoch));
-        if let Some(s) = i.switching.as_mut().filter(|s| s.matches(a)) {
-            if let Some(parked) = s.parked.take() {
-                parked.unpark();
-            }
-        }
+        self.interno.lock().unwrap().closed.insert((a.chain_id.clone(), a.assign_epoch));
     }
 
     async fn renew(&self, a: &StageAssign) {
@@ -1363,49 +1573,36 @@ impl Stages {
         }
     }
 
-    fn controlla(&self, a: &StageAssign) -> Result<(Role, Option<ValidatedCustomSource>)> {
+    fn controlla(&self, a: &StageAssign) -> Result<(Role, ValidatedCustomSource)> {
         let (role, profile) = validate(&self.cfg, a)?;
         if a.capability.is_empty() && (!self.cfg.in_chiaro || !a.room_id.is_empty()) {
             bail!("Rejecting StageAssign without a signed capability; stage links must use TLS");
         }
-        if !a.room_id.is_empty() {
-            anyhow::ensure!(!self.cfg.extra_args.iter().any(|arg| matches!(arg.split('=').next(),
-                Some("--log-top" | "--log-experts" | "--log-mtp" | "--dump-activations-dir" | "--log-llama"))),
-                "stage diagnostics are unavailable for rooms");
+        anyhow::ensure!(!self.cfg.extra_args.iter().any(|arg| matches!(arg.split('=').next(),
+            Some("--log-top" | "--log-experts" | "--log-mtp" | "--dump-activations-dir" | "--log-llama"))),
+            "stage diagnostics are unavailable for rooms");
+        let source = a.custom_source.as_ref().context("StageAssign requires custom_source")?;
+        anyhow::ensure!(
+            self.custom_cache().is_some(),
+            "custom model cache is unavailable"
+        );
+        let source = gguf_partial::validate_custom_source(a.model.as_ref(), source)?;
+        if profile.mtp && profile.draft_max_tokens != 1 {
+            bail!("custom MTP drafting needs depth 1");
         }
-        if let Some(source) = &a.custom_source {
-            anyhow::ensure!(
-                self.custom_cache().is_some(),
-                "custom model cache is unavailable"
-            );
-            let source = gguf_partial::validate_custom_source(a.model.as_ref(), source)?;
-            if profile.mtp && profile.draft_max_tokens != 1 {
-                bail!("custom MTP drafting needs depth 1");
-            }
-            if profile.ngram && source.tail_mtp.is_some() {
-                bail!("custom stages cannot use ngram drafting with a separate draft file");
-            }
-            if self.cfg.extra_args.iter().any(|arg| arg.split('=').next() == Some("--timeout-s")) {
-                bail!("--timeout-s cannot override the custom stage startup deadline");
-            }
-            if !self.cfg.stage_bin.exists() {
-                bail!("publicompute-stage not found");
-            }
-            if a.layer_end < -1 || (a.layer_end < 0 && role != Role::Tail) || (a.layer_start == 0) != (role == Role::Head) {
-                bail!("invalid layer range for custom stage role");
-            }
-            return Ok((role, Some(source)));
+        if profile.ngram && source.tail_mtp.is_some() {
+            bail!("custom stages cannot use ngram drafting with a separate draft file");
         }
-        let model = self.cfg.model.as_ref().context("no verified model weights")?;
-        let impronta = a.model.as_ref().map(|m| m.weights_sha256.as_slice()).unwrap_or_default();
-        if impronta != self.cfg.weights_sha256.as_slice() {
-            bail!("local GGUF fingerprint does not match the assignment");
+        if self.cfg.extra_args.iter().any(|arg| arg.split('=').next() == Some("--timeout-s")) {
+            bail!("--timeout-s cannot override the custom stage startup deadline");
         }
         if !self.cfg.stage_bin.exists() {
-            bail!("publicompute-stage not found: {}", self.cfg.stage_bin.display());
+            bail!("publicompute-stage not found");
         }
-        check_stage_files(model, a, role, profile.mtp)?;
-        Ok((role, None))
+        if a.layer_end < -1 || (a.layer_end < 0 && role != Role::Tail) || (a.layer_start == 0) != (role == Role::Head) {
+            bail!("invalid layer range for custom stage role");
+        }
+        Ok((role, source))
     }
 
     async fn release(&self, r: StageRelease) {
@@ -1438,29 +1635,24 @@ impl Stages {
 
     /// Prepare the weights and drive the child through its final lifecycle update.
     async fn vita(
-        &self,
+        self: &Arc<Self>,
         a: &StageAssign,
         role: Role,
-        source: Option<ValidatedCustomSource>,
+        source: ValidatedCustomSource,
         tls_args: Vec<String>,
-        parked_gpu: Option<&str>,
         mut ferma: oneshot::Receiver<String>,
     ) -> StageStatus {
         let t0 = Instant::now();
         let porta = if role == Role::Head { 0 } else { porta_di(&a.listen_addr, "listen_addr").unwrap_or(0) as u32 };
-        let load_timeout = if source.is_some() {
-            self.cfg.load_timeout.max(self.cfg.custom_load_timeout)
-        } else {
-            self.cfg.load_timeout
-        };
+        let load_timeout = self.cfg.load_timeout.max(self.cfg.custom_load_timeout);
         let deadline = tokio::time::Instant::now() + load_timeout;
         let stopped = |reason: std::result::Result<String, oneshot::error::RecvError>| {
-            status_message(a, State::Stopped, &reason.unwrap_or_else(|_| "agent stopped".into()), 0, 0.0)
+            self.make_status(a, State::Stopped, &reason.unwrap_or_else(|_| "agent stopped".into()), 0, 0.0)
         };
-        let failed = |message: &str| status_message(a, State::Failed, message, 0, t0.elapsed().as_secs_f64());
+        let failed = |message: &str| self.make_status(a, State::Failed, message, 0, t0.elapsed().as_secs_f64());
         let timed_out = || failed(&format!("loading exceeded {} s", load_timeout.as_secs()));
         // Keep the cache entry alive until the process has exited.
-        let (resolved_model, stage_gpu_weight_bytes, _active_guard) = if let Some(source) = source {
+        let (resolved_model, stage_gpu_weight_bytes, resolved_layer_end, _active_guard) = {
             let entry = CustomCacheEntry {
                 model_fp: source.model_fp.clone(), model_id: a.model.as_ref().unwrap().model_id.clone(),
                 repo: source.source.repo.clone(), room_id: a.room_id.clone(),
@@ -1512,30 +1704,33 @@ impl Stages {
                 Err(error) => return failed(&error.to_string()),
             };
             guard.set_prepared(prepared.layer_end);
+            self.set_active_custom_completion(ActiveCustomCompletion {
+                model_fp: source.model_fp.clone(),
+                assignment: a.clone(),
+                validated: source.clone(),
+                layer_start: a.layer_start,
+                layer_end: prepared.layer_end,
+            });
             self.notify();
             if let Err(error) = check_draft_architecture(a, &prepared.architecture) {
+                self.clear_active_custom_completion();
                 return failed(&error.to_string());
             }
             tokio::select! {
                 biased;
-                reason = &mut ferma => return stopped(reason),
-                _ = tokio::time::sleep_until(deadline) => return timed_out(),
+                reason = &mut ferma => {
+                    self.clear_active_custom_completion();
+                    return stopped(reason);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.clear_active_custom_completion();
+                    return timed_out();
+                }
                 _ = progress.finish() => {}
             }
-            (prepared.model, prepared.weight_bytes, Some(guard))
-        } else {
-            let model = self.cfg.model.as_ref().unwrap();
-            let weights = model.clone();
-            let start = a.layer_start;
-            let end = u32::try_from(a.layer_end).ok();
-            let bytes = tokio::select! {
-                biased;
-                reason = &mut ferma => return stopped(reason),
-                _ = tokio::time::sleep_until(deadline) => return timed_out(),
-                result = tokio::task::spawn_blocking(move || stage_gpu_weight_bytes(&weights, start, end)) => result.unwrap_or_default(),
-            };
-            (model.clone(), bytes, None)
+            (prepared.model, prepared.weight_bytes, Some(prepared.layer_end), guard)
         };
+        let _completion_guard = CompletionContextGuard(self);
         let (per_stadio, _bridge_guard) = tokio::select! {
             biased;
             reason = &mut ferma => return stopped(reason),
@@ -1545,7 +1740,7 @@ impl Stages {
                 Err(error) => return failed(&format!("{error:#}")),
             }
         };
-        let mut args = match arguments_with_model(&self.cfg, &per_stadio, &resolved_model, load_timeout) {
+        let mut args = match arguments_with_model(&self.cfg, &per_stadio, &resolved_model, load_timeout, resolved_layer_end) {
             Ok(args) => args,
             Err(error) => return failed(&format!("{error:#}")),
         };
@@ -1555,9 +1750,9 @@ impl Stages {
             _ => None,
         });
         let explicit_gpu = self.cfg.env.iter().find(|(name, _)| name == "CUDA_VISIBLE_DEVICES").map(|(_, value)| value.as_str());
-        let child_gpu = explicit_gpu.is_none().then(|| monitored_gpu.as_deref().or(parked_gpu)).flatten();
+        let child_gpu = explicit_gpu.is_none().then_some(monitored_gpu.as_deref()).flatten();
         let gpu_uuid = explicit_gpu.filter(|value| value.starts_with("GPU-") && !value.contains(','))
-            .or(monitored_gpu.as_deref()).or(parked_gpu);
+            .or(monitored_gpu.as_deref());
         let vram_baseline = tokio::select! {
             biased;
             reason = &mut ferma => return stopped(reason),
@@ -1577,6 +1772,10 @@ impl Stages {
             _ = self.report(status_message(a, State::Loading, "", 0, 0.0)) => {}
         }
         let log_path = self.cfg.log_dir.join(format!("stage-{}-{}.log", nome_file(&a.chain_id), a.assign_epoch));
+        #[cfg(test)]
+        {
+            *self.last_stage_args.lock().unwrap() = args.clone();
+        }
         let started = tokio::select! {
             biased;
             reason = &mut ferma => {
@@ -1664,6 +1863,9 @@ impl Stages {
                 ready.vram_used_bytes = vram_used_bytes;
                 ready.ram_used_bytes = ram_used_bytes;
                 self.report(ready).await;
+                if self.download_policy() == crate::contribution::DownloadPolicy::Full {
+                    let _ = self.trigger_complete_active(None);
+                }
                 // Once ready, watch the process and stop request. For a head, loss of
                 // the service connection also ends the assignment.
                 let mut caduto = link.as_ref().map(|l| l.osserva_chiusura());
@@ -1675,14 +1877,14 @@ impl Stages {
                         None => std::future::pending::<()>().await,
                     }
                 };
-                tokio::select! {
+                let exit_status = tokio::select! {
                     st = figlio.child.wait() => {
                         if let Some(link) = &link {
                             link.close();
                         }
                         self.terminate(a, &mut figlio, lifetime, "stage launcher exited").await;
                         let m = descrivi_uscita(st.map_err(|e| e.to_string()), &ultime);
-                        status_message(a, State::Failed, &m, porta, carico)
+                        self.make_status(a, State::Failed, &m, porta, carico)
                     }
                     m = &mut ferma => {
                         let reason = m.unwrap_or_else(|_| "agent stopped".into());
@@ -1690,14 +1892,16 @@ impl Stages {
                             link.close();
                         }
                         self.terminate(a, &mut figlio, lifetime, &reason).await;
-                        status_message(a, State::Stopped, &reason, porta, carico)
+                        self.make_status(a, State::Stopped, &reason, porta, carico)
                     }
                     _ = done => {
                         let m = "lost the connection to the head service".to_string();
                         self.terminate(a, &mut figlio, lifetime, &m).await;
-                        status_message(a, State::Failed, &m, porta, carico)
+                        self.make_status(a, State::Failed, &m, porta, carico)
                     }
-                }
+                };
+                self.abort_background_download();
+                exit_status
             }
             Outcome::Invalid(error) => {
                 self.terminate(a, &mut figlio, lifetime, "invalid stage readiness signal").await;
@@ -1728,6 +1932,7 @@ impl Stages {
     }
 
     async fn report_exit(&self, a: &StageAssign, status: StageStatus) {
+        self.clear_active_custom_completion();
         info!(chain = %status.chain_id, epoch = status.assign_epoch, state = ?status.state(), error = %status.error, "stage status");
         let slot = self.status_slot().await;
         {
@@ -1766,12 +1971,8 @@ impl Stages {
         }
         if let Err(error) = managed::stop(figlio, grace, self.cfg.kill_wait, "publicompute-stage").await {
             self.close_assignment(&a.chain_id, a.assign_epoch);
-            let switching = self.interno.lock().unwrap().switching.as_ref().is_some_and(|s| s.matches(a));
             warn!(%error, "could not confirm stage group exit; waiting for it to empty");
-            if switching {
-                self.report(status_message(a, State::Failed, &format!("{error:#}"), 0, 0.0)).await;
-            }
-            // Keep the switch guard until the entire group has exited.
+            // Keep waiting until the entire process group has exited.
             while figlio.wait_for_exit("publicompute-stage").await.is_err() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -1897,9 +2098,10 @@ struct StageProcess {
 /// Engine switch for long quantized caches: on only when the value is exactly "1".
 const FAST_ATTENTION_ENV: &str = "PUBLICOMPUTE_FA_FAST";
 
-/// The switch is measured for standard stages with q4_0 keys and values. Custom stages load unmeasured models.
+/// The CUDA fast-attention lane applies to stages with q4_0 keys and values.
+/// Operators can still override it with `PUBLICOMPUTE_FA_FAST=0`.
 fn fast_attention_eligible(a: &StageAssign) -> bool {
-    a.custom_source.is_none() && engine_profile(a).is_ok_and(|p| p.cache_type_k == "q4_0" && p.cache_type_v == "q4_0")
+    engine_profile(a).is_ok_and(|p| p.cache_type_k == "q4_0" && p.cache_type_v == "q4_0")
 }
 
 /// Eligible stages get the switch unless the operator set a value, such as 0 to turn it off.
@@ -1998,6 +2200,12 @@ pub(crate) mod tests {
             flash_attn: flash_attn.into(),
             draft_source: source.into(),
             draft_max_tokens: Some(depth),
+            offload_experts_cpu: false,
+            offload_experts_layer_start: None,
+            moe_cache_mib: 0,
+            moe_cache_cpu_share: 0.0,
+            ssd_streaming: false,
+            ram_expert_cache_mib: 0,
         }
     }
 
@@ -2006,23 +2214,292 @@ pub(crate) mod tests {
         profile("f16", "f16", "auto", "none", 0)
     }
 
+    #[test]
+    fn offload_experts_cpu_is_rejected_for_stage_arg_and_standard_chains() {
+        assert!(validate_extra_args(&["--offload-experts-cpu".into()]).is_err());
+        assert!(validate_extra_args(&["--offload-experts-cpu-layers".into()]).is_err());
+        assert!(validate_extra_args(&["--offload-experts-cpu-layers=4-8".into()]).is_err());
+        let dir = tempdir("offload-std-reject");
+        let mut cfg = cfg_test(&dir);
+        let model = ModelPaths::single(dir.join("model.gguf"));
+        cfg.model = Some(model.clone());
+        let mut a = assignment("c1", 1, 1, 2, 7001);
+        a.layer_start = 0;
+        a.layer_end = 8;
+        a.custom_source = None;
+        let mut p = profile("q4_0", "q4_0", "on", "none", 0);
+        p.offload_experts_cpu = true;
+        a.engine_profile = Some(p.clone());
+        let err = arguments(&cfg, &a).unwrap_err();
+        assert!(err.to_string().contains("custom_source"), "{err}");
+
+        // On a custom stage assignment, full offload emits a layer range when layer_end is known.
+        a.custom_source = Some(publicompute_proto::node::CustomStageSource::default());
+        let argv = arguments(&cfg, &a).unwrap();
+        let pos = argv.iter().position(|s| s == "--offload-experts-cpu-layers").expect("flag missing");
+        assert_eq!(argv[pos + 1], "0-8");
+
+        // Per-layer start without offload_experts_cpu is rejected.
+        let mut p_bad = profile("q4_0", "q4_0", "on", "none", 0);
+        p_bad.offload_experts_layer_start = Some(4);
+        a.engine_profile = Some(p_bad);
+        assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("requires offload_experts_cpu"));
+
+        // Per-layer start outside [layer_start, layer_end) is rejected.
+        let mut p_low = p.clone();
+        a.layer_start = 4;
+        a.layer_end = 8;
+        p_low.offload_experts_layer_start = Some(3);
+        a.engine_profile = Some(p_low);
+        assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("must be >= layer_start"));
+
+        let mut p_high = p.clone();
+        p_high.offload_experts_layer_start = Some(8);
+        a.engine_profile = Some(p_high);
+        assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("must be < layer_end"));
+
+        // Explicit offload_experts_layer_start emits START-END with explicit layer_end.
+        let mut p_partial = p.clone();
+        p_partial.offload_experts_layer_start = Some(6);
+        a.engine_profile = Some(p_partial);
+        let argv = arguments(&cfg, &a).unwrap();
+        let pos = argv.iter().position(|s| s == "--offload-experts-cpu-layers").expect("flag missing");
+        assert_eq!(argv[pos + 1], "6-8");
+
+        // Explicit offload_experts_layer_start emits START-END with layer_end = -1 and resolved_layer_end.
+        a.layer_end = -1;
+        let argv = arguments_with_model(&cfg, &a, &model, cfg.load_timeout, Some(10)).unwrap();
+        let pos = argv.iter().position(|s| s == "--offload-experts-cpu-layers").expect("flag missing");
+        assert_eq!(argv[pos + 1], "6-10");
+        assert!(arguments_with_model(&cfg, &a, &model, cfg.load_timeout, None).is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn moe_cache_profile_validation_and_arguments() {
+        assert!(validate_extra_args(&["--moe-cache-mib".into()]).is_err());
+        assert!(validate_extra_args(&["--moe-cache-mib=2048".into()]).is_err());
+        assert!(validate_extra_args(&["--moe-cache-cpu-share".into()]).is_err());
+        assert!(validate_extra_args(&["--moe-cache-cpu-share=0.5".into()]).is_err());
+
+        let dir = tempdir("moe-cache-args");
+        let mut cfg = cfg_test(&dir);
+        let model = ModelPaths::single(dir.join("model.gguf"));
+        cfg.model = Some(model);
+        let mut a = assignment("c1", 1, 1, 2, 7001);
+        a.layer_start = 0;
+        a.layer_end = 8;
+        a.custom_source = Some(publicompute_proto::node::CustomStageSource::default());
+
+        // moe_cache_mib = 0 emits neither flag (and normalizes -0.0 share).
+        let mut p_off = profile("q4_0", "q4_0", "on", "none", 0);
+        p_off.offload_experts_cpu = true;
+        p_off.moe_cache_cpu_share = -0.0;
+        a.engine_profile = Some(p_off);
+        let argv = arguments(&cfg, &a).unwrap();
+        assert!(!argv.iter().any(|s| s == "--moe-cache-mib"));
+        assert!(!argv.iter().any(|s| s == "--moe-cache-cpu-share"));
+
+        // moe_cache_mib > 0 without offload_experts_cpu is rejected.
+        let mut p_no_offload = profile("q4_0", "q4_0", "on", "none", 0);
+        p_no_offload.moe_cache_mib = 2048;
+        a.engine_profile = Some(p_no_offload);
+        assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("requires offload_experts_cpu"));
+
+        // moe_cache_cpu_share > 0 with moe_cache_mib == 0 is rejected.
+        let mut p_orphan_share = profile("q4_0", "q4_0", "on", "none", 0);
+        p_orphan_share.offload_experts_cpu = true;
+        p_orphan_share.moe_cache_cpu_share = 0.5;
+        a.engine_profile = Some(p_orphan_share);
+        assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("requires moe_cache_mib > 0"));
+
+        // Out-of-range and non-finite moe_cache_cpu_share values are rejected.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+            let mut p_bad = profile("q4_0", "q4_0", "on", "none", 0);
+            p_bad.offload_experts_cpu = true;
+            p_bad.moe_cache_mib = 1024;
+            p_bad.moe_cache_cpu_share = bad;
+            a.engine_profile = Some(p_bad);
+            assert!(arguments(&cfg, &a).is_err(), "expected error for moe_cache_cpu_share={bad}");
+        }
+
+        // Valid moe_cache_mib + moe_cache_cpu_share emits both flags deterministically.
+        let mut p_valid = profile("q4_0", "q4_0", "on", "none", 0);
+        p_valid.offload_experts_cpu = true;
+        p_valid.moe_cache_mib = 2048;
+        p_valid.moe_cache_cpu_share = 0.75;
+        a.engine_profile = Some(p_valid);
+        let argv = arguments(&cfg, &a).unwrap();
+        let pos_mib = argv.iter().position(|s| s == "--moe-cache-mib").expect("--moe-cache-mib missing");
+        assert_eq!(argv[pos_mib + 1], "2048");
+        let pos_share = argv.iter().position(|s| s == "--moe-cache-cpu-share").expect("--moe-cache-cpu-share missing");
+        assert_eq!(argv[pos_share + 1], "0.7500");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ssd_streaming_profile_validation_and_arguments() {
+        assert!(validate_extra_args(&["--ssd-streaming".into()]).is_err());
+        assert!(validate_extra_args(&["--ram-expert-cache-mib".into()]).is_err());
+        assert!(validate_extra_args(&["--ram-expert-cache-mib=20480".into()]).is_err());
+
+        let dir = tempdir("ssd-streaming-args");
+        let mut cfg = cfg_test(&dir);
+        let model = ModelPaths::single(dir.join("model.gguf"));
+        cfg.model = Some(model);
+        let mut a = assignment("c1", 1, 1, 2, 7001);
+        a.layer_start = 0;
+        a.layer_end = 8;
+        a.custom_source = Some(publicompute_proto::node::CustomStageSource::default());
+
+        // Disabled ssd_streaming emits neither flag.
+        let mut p_off = profile("q4_0", "q4_0", "on", "none", 0);
+        p_off.offload_experts_cpu = true;
+        p_off.moe_cache_mib = 2048;
+        a.engine_profile = Some(p_off.clone());
+        let argv = arguments(&cfg, &a).unwrap();
+        assert!(!argv.iter().any(|s| s == "--ssd-streaming"));
+        assert!(!argv.iter().any(|s| s == "--ram-expert-cache-mib"));
+
+        // ram_expert_cache_mib > 0 without ssd_streaming is rejected.
+        let mut p_orphan_ram = p_off.clone();
+        p_orphan_ram.ram_expert_cache_mib = 4096;
+        a.engine_profile = Some(p_orphan_ram);
+        assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("requires ssd_streaming"));
+
+        // ssd_streaming without offload_experts_cpu is rejected.
+        let mut p_no_offload = profile("q4_0", "q4_0", "on", "none", 0);
+        p_no_offload.ssd_streaming = true;
+        p_no_offload.moe_cache_mib = 2048;
+        p_no_offload.ram_expert_cache_mib = 20480;
+        a.engine_profile = Some(p_no_offload);
+        assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("requires offload_experts_cpu"));
+
+        // ssd_streaming without moe_cache_mib is rejected.
+        let mut p_no_vram_cache = profile("q4_0", "q4_0", "on", "none", 0);
+        p_no_vram_cache.offload_experts_cpu = true;
+        p_no_vram_cache.ssd_streaming = true;
+        p_no_vram_cache.ram_expert_cache_mib = 20480;
+        a.engine_profile = Some(p_no_vram_cache);
+        assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("requires moe_cache_mib > 0"));
+
+        // ssd_streaming without ram_expert_cache_mib is rejected.
+        let mut p_no_ram_cache = p_off.clone();
+        p_no_ram_cache.ssd_streaming = true;
+        a.engine_profile = Some(p_no_ram_cache);
+        assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("requires ram_expert_cache_mib > 0"));
+
+        // Valid ssd_streaming emits both flags with the requested RAM cache size.
+        let mut p_valid = p_off.clone();
+        p_valid.ssd_streaming = true;
+        p_valid.ram_expert_cache_mib = 20480;
+        a.engine_profile = Some(p_valid.clone());
+        let argv = arguments(&cfg, &a).unwrap();
+        assert!(argv.iter().any(|s| s == "--ssd-streaming"));
+        let pos_ram = argv.iter().position(|s| s == "--ram-expert-cache-mib").expect("--ram-expert-cache-mib missing");
+        assert_eq!(argv[pos_ram + 1], "20480");
+
+        // EngineProfile equality distinguishes ssd_streaming and ram_expert_cache_mib.
+        let parsed_on = engine_profile(&a).unwrap();
+        let mut a_off = a.clone();
+        a_off.engine_profile = Some(p_off);
+        let parsed_off = engine_profile(&a_off).unwrap();
+        assert_ne!(parsed_on, parsed_off);
+        let mut a_other_ram = a.clone();
+        p_valid.ram_expert_cache_mib = 16384;
+        a_other_ram.engine_profile = Some(p_valid);
+        assert_ne!(parsed_on, engine_profile(&a_other_ram).unwrap());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn stage_only_is_busy_for_network_before_the_worker_reports_loading() {
         let dir = tempdir("pending-stage-network");
-        let stages = Stages::new(cfg_test(&dir));
-        let (tx, mut rx) = mpsc::channel(8);
-        stages.connect_peer(tx);
+        let (stages, mut rx, assign, _world, _hf) = room_stage_fixture(&dir, "pending", 3, 3, porta_libera().unwrap(), vec![]).await;
         assert!(!stages.network_busy());
-        stages.queue_assignment(assignment("pending", 1, 3, 3, porta_libera().unwrap()));
+        stages.queue_assignment(assign);
         assert!(stages.network_busy());
-        assert!(rx.try_recv().is_err());
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
+        assert!(matches!(prossimo(&mut rx).await.state(), State::Downloading | State::Loading));
+        loop {
+            if prossimo(&mut rx).await.state() == State::Ready {
+                break;
+            }
+        }
         assert!(stages.network_busy());
         stages.stop_all().await;
         assert_eq!(prossimo(&mut rx).await.state(), State::Stopped);
         assert!(!stages.network_busy());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn room_stage_fixture(
+        dir: &Path,
+        chain: &str,
+        role_index: u32,
+        n_stages: u32,
+        port: u16,
+        env: Vec<(&str, &str)>,
+    ) -> (Arc<Stages>, mpsc::Receiver<StageStatus>, StageAssign, room_test_support::RoomWorld, gguf_partial::tests::HfMock) {
+        let world = room_test_support::RoomWorld::new(dir);
+        let hf = gguf_partial::tests::HfMock::layers(Duration::ZERO, gguf_partial::tests::HfReply::Normal).await;
+        let cache = CustomCache::open(dir, &dir.join("models"), Duration::from_millis(50), || {})
+            .await
+            .unwrap();
+        let node_name = match (role_index, n_stages) {
+            (1, _) => "head-node",
+            (i, n) if i == n => "tail-node",
+            _ => "mid-node",
+        };
+        let identity = world.node_identity(node_name);
+        let mut cfg = cfg_test(dir);
+        cfg.ca_path = Some(world.ca_pem.clone());
+        cfg.custom_cache = Some(cache);
+        cfg.http_client = Some(hf.client());
+        cfg.models_dir = dir.join("models");
+        cfg.env = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let stages = Stages::new(cfg);
+        world.configure(&stages, &identity);
+        let (tx, rx) = mpsc::channel(32);
+        stages.connect_peer(tx);
+        let assign = sign_room_hf(&world, &hf, chain, "room-1", 1, role_index, n_stages, port);
+        (stages, rx, assign, world, hf)
+    }
+
+    fn sign_room_hf(
+        world: &room_test_support::RoomWorld,
+        hf: &gguf_partial::tests::HfMock,
+        chain: &str,
+        room: &str,
+        epoch: u64,
+        role_index: u32,
+        n_stages: u32,
+        port: u16,
+    ) -> StageAssign {
+        let mut a = assignment(chain, epoch, role_index, n_stages, port);
+        a.room_id = room.into();
+        a.model = Some(hf.model.clone());
+        a.custom_source = Some(hf.source.clone());
+        let cap_stages: Vec<(&str, u32, i32)> = match n_stages {
+            2 => vec![("head-node", 0, 10), ("tail-node", 10, -1)],
+            _ => vec![("head-node", 0, 10), ("mid-node", 10, 20), ("tail-node", 20, -1)],
+        };
+        let expires = crate::network::unix_seconds() as i64 + 3600;
+        a.capability = world.sign_capability(chain, room, epoch, expires, &cap_stages, &hf.model.weights_sha256);
+        a
+    }
+
+    async fn wait_ready(rx: &mut mpsc::Receiver<StageStatus>) -> StageStatus {
+        loop {
+            let s = prossimo(rx).await;
+            match s.state() {
+                State::Downloading | State::Loading => continue,
+                State::Ready => return s,
+                other => panic!("expected Ready, got {other:?}: {s:?}"),
+            }
+        }
     }
 
     /// Use the fixture binary built alongside the tests.
@@ -2067,9 +2544,11 @@ pub(crate) mod tests {
     pub fn assignment(chain: &str, epoch: u64, index: u32, n: u32, porta: u16) -> StageAssign {
         StageAssign {
             chain_id: chain.into(),
+            room_id: "room-1".into(),
             stage_index: index,
             n_stages: n,
             model: Some(ModelRef { model_id: "m".into(), quantization: "q".into(), weights_sha256: vec![7; 32] }),
+            custom_source: Some(CustomStageSource::default()),
             layer_start: (index - 1) * 10,
             layer_end: if index == n { -1 } else { (index * 10) as i32 },
             slots: 4,
@@ -2251,70 +2730,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn wsl2_vram_fallback_uses_only_gpu_tensors_in_the_assigned_layers() {
-        let dir = tempdir("stage-vram-fallback");
-        let (paths, head_bytes, middle_bytes) = gguf_partial::tests::vram_weight_fixture(&dir);
-        let baseline = 10_000;
-        for (start, end, expected) in [(0, 1, head_bytes), (1, 2, middle_bytes)] {
-            let threshold = stage_gpu_weight_bytes(&paths, start, Some(end));
-            assert_eq!(threshold, expected);
-            assert_eq!(
-                gpu::select_stage_vram(None, Some(baseline), Some(baseline + expected), threshold),
-                expected
-            );
-            assert_eq!(
-                gpu::select_stage_vram(
-                    None,
-                    Some(baseline),
-                    Some(baseline + expected - 1),
-                    threshold
-                ),
-                0
-            );
-        }
-
-        // Synthetic files used by fake-stage still get a threshold with host shards excluded.
-        std::fs::write(&paths.model, b"fake").unwrap();
-        let other_trunk_bytes = std::fs::metadata(&paths.trunk_shards[0]).unwrap().len();
-        assert_eq!(
-            stage_gpu_weight_bytes(&paths, 0, Some(1)),
-            4 + other_trunk_bytes
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn stage_files_follow_the_role() {
-        let d = tempdir("stage-files");
-        let cfg = multi_file_config(&d);
-        let names = |a: &StageAssign, role, mtp| stage_files(cfg.model.as_ref().unwrap(), a, role, mtp).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert_eq!(names(&assignment("c", 1, 1, 3, 0), Role::Head, true), ["finto.gguf", "b.gguf", "head.gguf"]);
-        assert_eq!(names(&assignment("c", 1, 2, 3, 7001), Role::Middle, true), ["finto.gguf", "b.gguf"]);
-        assert_eq!(names(&assignment("c", 1, 3, 3, 7002), Role::Tail, true), ["finto.gguf", "b.gguf", "draft.gguf"]);
-        // A stage that is head and tail at once uses every file.
-        assert_eq!(names(&assignment("c", 1, 1, 1, 0), Role::Tail, true), ["finto.gguf", "b.gguf", "head.gguf", "draft.gguf"]);
-        // Without MTP the tail does not load the draft block.
-        assert_eq!(names(&assignment("c", 1, 3, 3, 7002), Role::Tail, false), ["finto.gguf", "b.gguf"]);
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn missing_stage_file_is_an_error_only_for_the_stage_that_uses_it() {
-        let d = tempdir("missing-stage-file");
-        let cfg = multi_file_config(&d);
-        std::fs::remove_file(d.join("head.gguf")).unwrap();
-        let head = assignment("c", 1, 1, 3, 0);
-        let error = check_stage_files(cfg.model.as_ref().unwrap(), &head, Role::Head, true).unwrap_err().to_string();
-        assert!(error.starts_with("GGUF not found:") && error.ends_with("head.gguf"), "{error}");
-        check_stage_files(cfg.model.as_ref().unwrap(), &assignment("c", 1, 2, 3, 7001), Role::Middle, true).unwrap();
-        std::fs::remove_file(d.join("draft.gguf")).unwrap();
-        assert!(check_stage_files(cfg.model.as_ref().unwrap(), &assignment("c", 1, 3, 3, 7002), Role::Tail, true).is_err());
-        std::fs::remove_file(d.join("b.gguf")).unwrap();
-        assert!(check_stage_files(cfg.model.as_ref().unwrap(), &assignment("c", 1, 2, 3, 7001), Role::Middle, true).is_err());
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
     fn arguments_carry_engine_profile_to_every_role() {
         let d = tempdir("engine-profile-args");
         let cfg = cfg_test(&d);
@@ -2362,9 +2777,9 @@ pub(crate) mod tests {
             let head: &[&str] = if index == 1 { &["8"] } else { &[] };
             assert_eq!(flags(&args, "--lookup-min-match"), head, "{args:?}");
         }
-        // Standard models do not take this profile.
+        // Assignments without custom_source are rejected.
         let standard = StageAssign { custom_source: None, ..stage(1) };
-        assert!(arguments(&cfg, &standard).unwrap_err().to_string().contains("only supported by custom stages"));
+        assert!(arguments(&cfg, &standard).unwrap_err().to_string().contains("custom_source"));
         for depth in [0, 4, 7, 9] {
             let a = StageAssign { engine_profile: Some(profile("q4_0", "q4_0", "on", "ngram", depth)), ..stage(1) };
             assert!(arguments(&cfg, &a).unwrap_err().to_string().contains("draft_source"), "depth {depth}");
@@ -2386,7 +2801,7 @@ pub(crate) mod tests {
         for architecture in ["llama", "qwen3"] {
             check_draft_architecture(&stage(1), architecture).unwrap();
         }
-        for architecture in ["qwen3moe", "qwen4exp", "qwen35moe", "mistral3", "deepseek4"] {
+        for architecture in ["qwen3moe", "qwen4exp", "qwen35moe", "mistral3", "deepseek4", "nemochonk"] {
             assert!(check_draft_architecture(&stage(1), architecture).is_err(), "{architecture}");
             check_draft_architecture(&assignment("c", 1, 1, 3, 0), architecture).unwrap();
         }
@@ -2409,12 +2824,13 @@ pub(crate) mod tests {
         assert!(args.contains(&"--mtp".to_string()) && flags(&args, "--mtp-model").is_empty(), "{args:?}");
 
         check_draft_architecture(&tail, "qwen4exp").unwrap();
+        check_draft_architecture(&tail, "nemochonk").unwrap();
         assert!(check_draft_architecture(&tail, "llama").is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
-    fn fast_attention_follows_standard_q4_cache_and_explicit_value() {
+    fn fast_attention_follows_q4_cache_and_explicit_value() {
         let stage = |k: &str, v: &str| StageAssign { engine_profile: Some(profile(k, v, "on", "none", 0)), ..assignment("c", 1, 2, 3, 7001) };
         // Some(None) is a removed variable, so an inherited value cannot reach the child.
         let child_value = |a: &StageAssign, env: &[(&str, &str)], inherited: Option<&str>| {
@@ -2427,13 +2843,15 @@ pub(crate) mod tests {
         };
         let set = |value: &str| Some(Some(value.to_owned()));
         let q4 = stage("q4_0", "q4_0");
-        assert_eq!(child_value(&q4, &[], None), set("1"));
-        assert_eq!(child_value(&q4, &[], Some("0")), set("0"));
-        assert_eq!(child_value(&q4, &[(FAST_ATTENTION_ENV, "0")], None), set("0"));
-        assert_eq!(child_value(&q4, &[(FAST_ATTENTION_ENV, "0")], Some("1")), set("0"));
-        let custom = StageAssign { custom_source: Some(Default::default()), ..q4 };
+        let custom = StageAssign { custom_source: Some(Default::default()), ..q4.clone() };
+        for a in [&q4, &custom] {
+            assert_eq!(child_value(a, &[], None), set("1"));
+            assert_eq!(child_value(a, &[], Some("0")), set("0"));
+            assert_eq!(child_value(a, &[(FAST_ATTENTION_ENV, "0")], None), set("0"));
+            assert_eq!(child_value(a, &[(FAST_ATTENTION_ENV, "0")], Some("1")), set("0"));
+        }
         let others = [("f16", "f16"), ("q8_0", "q8_0"), ("q8_0", "q4_0"), ("q4_0", "q8_0")].map(|(k, v)| stage(k, v));
-        for a in others.iter().chain([&custom]) {
+        for a in &others {
             assert_eq!(child_value(a, &[], None), Some(None), "{a:?}");
             assert_eq!(child_value(a, &[(FAST_ATTENTION_ENV, "1")], Some("1")), Some(None), "{a:?}");
         }
@@ -2491,10 +2909,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 
-    fn righe_log(d: &Path, chain: &str, epoch: u64) -> String {
-        std::fs::read_to_string(d.join("log").join(format!("stage-{chain}-{epoch}.log"))).unwrap_or_default()
-    }
-
     #[test]
     fn pem_round_trip() {
         use rustls::pki_types::{pem::PemObject, CertificateDer};
@@ -2510,206 +2924,38 @@ pub(crate) mod tests {
         }
     }
 
-    /// An unsigned assignment is rejected before spawning a stage unless
-    /// plaintext operation is explicitly enabled.
-    #[tokio::test]
-    async fn unsigned_assignment_is_rejected() {
-        let d = tempdir("plaintext-assignment");
-        let stages = Stages::new(StagesConfig { in_chiaro: false, ..cfg_test(&d) });
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        let porta = porta_libera().unwrap();
-        stages.queue_assignment(assignment("senza-cap", 1, 3, 3, porta));
-        let s = prossimo(&mut rx).await;
-        assert_eq!(s.state(), State::Failed, "{s:?}");
-        assert!(s.error.contains("capability"), "expected a capability error: {}", s.error);
-    }
-
-    /// A signed assignment passes all credential paths to the child. An allowed unsigned assignment passes none.
-    #[tokio::test]
-    async fn capability_enables_tls_and_unsigned_assignment_uses_plaintext() {
-        let d = tempdir("tls-args");
-        let cfg = StagesConfig { ca_path: Some(d.join("ca.pem")), ..cfg_test(&d) };
-        let stages = Stages::new(cfg.clone());
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        // The signed capability determines whether configured TLS inputs are used.
-        stages.set_tls_files(TlsFiles { cert: Some(d.join("c.pem")), key: Some(d.join("k.pem")), cap_pub: Some(d.join("p")) });
-        let porta = porta_libera().unwrap();
-        stages.queue_assignment(assignment("chiaro", 1, 3, 3, porta));
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
-        let log = righe_log(&d, "chiaro", 1);
-        assert!(log.contains("[fake-stage] tail args:") && !log.contains("--tls-cert") && !log.contains("--capability"), "{log}");
-        stages.queue_release(StageRelease { chain_id: "chiaro".into(), assign_epoch: 1, reason: "fine".into() });
-        assert_eq!(prossimo(&mut rx).await.state(), State::Stopped);
-
-        // Check that the capability bytes survive the write without re-encoding.
-        let porta = porta_libera().unwrap();
-        let mut a = assignment("firmata", 2, 3, 3, porta);
-        a.capability = vec![1, 2, 3, 4, 5];
-        stages.queue_assignment(a.clone());
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
-        let log = righe_log(&d, "firmata", 2);
-        let cap = d.join("tls/capability-firmata-2.bin");
-        for expected in [
-            format!("--tls-cert {}", d.join("c.pem").display()),
-            format!("--tls-key {}", d.join("k.pem").display()),
-            format!("--tls-ca {}", d.join("ca.pem").display()),
-            format!("--capability {}", cap.display()),
-            format!("--capability-pub {}", d.join("p").display()),
-            "--index 3".to_string(),
-        ] {
-            assert!(log.contains(&expected), "missing \"{expected}\" in: {log}");
-        }
-        assert_eq!(std::fs::read(&cap).unwrap(), vec![1, 2, 3, 4, 5]);
-        // A renewal at the same epoch replaces the file and reuses the running process.
-        a.capability = vec![9, 9, 9];
-        stages.queue_assignment(a);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
-        assert_eq!(std::fs::read(&cap).unwrap(), vec![9, 9, 9]);
-        assert_eq!(righe_log(&d, "firmata", 2).matches("tail args:").count(), 1, "renewing the capability restarted the stage");
-        // Without server time there is no clock correction.
-        assert!(log.contains("--clock-offset-s 0"), "{log}");
-        stages.stop_all().await;
-    }
-
-    #[tokio::test]
-    async fn renewal_with_different_engine_profile_is_rejected() {
-        let d = tempdir("renew-profile-diff");
-        let cfg = StagesConfig { ca_path: Some(d.join("ca.pem")), ..cfg_test(&d) };
-        let stages = Stages::new(cfg);
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        stages.set_tls_files(TlsFiles { cert: Some(d.join("c.pem")), key: Some(d.join("k.pem")), cap_pub: Some(d.join("p")) });
-        let porta = porta_libera().unwrap();
-        let mut a = assignment("rinnovo-profilo", 2, 3, 3, porta);
-        a.capability = vec![1, 2, 3];
-        stages.queue_assignment(a.clone());
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
-        let cap = d.join("tls/capability-rinnovo-profilo-2.bin");
-        assert_eq!(std::fs::read(&cap).unwrap(), vec![1, 2, 3]);
-
-        // Changing cache types or MTP at the same epoch must fail instead of returning READY or rewriting capability.
-        let mut changed_kv = a.clone();
-        changed_kv.capability = vec![9, 9, 9];
-        changed_kv.engine_profile = Some(profile("q8_0", "q8_0", "on", "none", 0));
-        stages.queue_assignment(changed_kv);
-        let s = prossimo(&mut rx).await;
-        assert_eq!((s.state(), s.chain_id.as_str(), s.assign_epoch), (State::Failed, "rinnovo-profilo", 2));
-        assert!(s.error.contains("engine_profile"), "{}", s.error);
-        assert_eq!(std::fs::read(&cap).unwrap(), vec![1, 2, 3]);
-
-        let mut changed_mtp = a.clone();
-        changed_mtp.engine_profile = Some(profile("f16", "f16", "auto", "mtp", 1));
-        stages.queue_assignment(changed_mtp);
-        let s = prossimo(&mut rx).await;
-        assert_eq!(s.state(), State::Failed, "{s:?}");
-        assert!(s.error.contains("engine_profile"), "{}", s.error);
-
-        for (ttl, grace) in [(900, 0), (0, 60)] {
-            stages.queue_assignment(StageAssign { park_ttl_s: ttl, park_grace_s: grace, ..a.clone() });
-            let s = prossimo(&mut rx).await;
-            assert_eq!(s.state(), State::Failed, "{s:?}");
-            assert!(s.error.contains("parking settings"), "{}", s.error);
-        }
-
-        stages.stop_all().await;
-        assert_eq!(prossimo(&mut rx).await.state(), State::Stopped);
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    /// Pass the handshake's clock correction only to signed assignments.
-    #[tokio::test]
-    async fn clock_offset_passed_only_with_capability() {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let t = prost_types::Timestamp { seconds: now + 120, nanos: 0 };
-        assert_eq!(clock_offset_from_welcome(Some(&t), now), 120);
-        assert_eq!(clock_offset_from_welcome(None, now), 0);
-        let d = tempdir("tls-scarto");
-        let cfg = StagesConfig { ca_path: Some(d.join("ca.pem")), ..cfg_test(&d) };
-        let stages = Stages::new(cfg);
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        stages.set_tls_files(TlsFiles { cert: Some(d.join("c.pem")), key: Some(d.join("k.pem")), cap_pub: Some(d.join("p")) });
-        stages.set_clock_offset(clock_offset_from_welcome(Some(&t), now));
-        stages.queue_assignment(assignment("unsigned", 1, 3, 3, porta_libera().unwrap()));
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
-        assert!(!righe_log(&d, "unsigned", 1).contains("--clock-offset-s"));
-        stages.queue_release(StageRelease { chain_id: "unsigned".into(), assign_epoch: 1, reason: "fine".into() });
-        assert_eq!(prossimo(&mut rx).await.state(), State::Stopped);
-        let mut a = assignment("con", 1, 3, 3, porta_libera().unwrap());
-        a.capability = vec![1, 2, 3];
-        stages.queue_assignment(a);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
-        assert!(righe_log(&d, "con", 1).contains("--clock-offset-s 120"));
-        stages.stop_all().await;
-    }
-
-    /// Missing TLS material must fail a signed assignment before it starts.
-    #[tokio::test]
-    async fn signed_chain_fails_without_tls_credentials() {
-        let d = tempdir("tls-manca");
-        let stages = Stages::new(StagesConfig { ca_path: Some(d.join("ca.pem")), ..cfg_test(&d) });
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        let mut a = assignment("firmata", 1, 3, 3, porta_libera().unwrap());
-        a.capability = vec![1];
-        stages.queue_assignment(a.clone());
-        let s = prossimo(&mut rx).await;
-        assert_eq!(s.state(), State::Failed, "{s:?}");
-        assert!(s.error.contains("node certificate"), "{}", s.error);
-        assert!(righe_log(&d, "firmata", 1).is_empty(), "no stage process should start");
-        let d2 = tempdir("tls-manca-ca");
-        let st2 = Stages::new(cfg_test(&d2));
-        let (tx2, mut rx2) = mpsc::channel(16);
-        st2.connect_peer(tx2);
-        st2.queue_assignment(a);
-        let s = prossimo(&mut rx2).await;
-        assert_eq!(s.state(), State::Failed);
-        assert!(s.error.contains("coordinator CA"), "{}", s.error);
-    }
-
     #[tokio::test]
     async fn tail_reports_loading_ready_and_stopped_on_release() {
         let d = tempdir("tail");
-        let stages = Stages::new(cfg_test(&d));
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
         let porta = porta_libera().unwrap();
-        let assign = StageAssign { park_ttl_s: 900, park_grace_s: 60, ..assignment("catena-1", 3, 3, 3, porta) };
+        let (stages, mut rx, base, world, hf) = room_stage_fixture(&d, "catena-1", 3, 3, porta, vec![]).await;
+        let assign = StageAssign { park_ttl_s: 900, park_grace_s: 60, ..sign_room_hf(&world, &hf, "catena-1", "room-1", 3, 3, 3, porta) };
+        let _ = base;
         stages.queue_assignment(assign.clone());
-        let s = prossimo(&mut rx).await;
-        assert_eq!((s.state(), s.assign_epoch, s.chain_id.as_str()), (State::Loading, 3, "catena-1"));
-        let s = prossimo(&mut rx).await;
-        assert_eq!(s.state(), State::Ready, "{s:?}");
+        let s = wait_ready(&mut rx).await;
+        assert_eq!((s.state(), s.assign_epoch, s.chain_id.as_str()), (State::Ready, 3, "catena-1"));
         assert_eq!(s.port, porta as u32);
         assert!(s.load_seconds > 0.0);
         // A duplicate announces the existing stage without spawning another child.
         stages.queue_assignment(assign);
         assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
         // A conflicting assignment must leave the active chain alone.
-        stages.queue_assignment(assignment("altra", 1, 3, 3, porta_libera().unwrap()));
+        stages.queue_assignment(sign_room_hf(&world, &hf, "altra", "room-1", 1, 3, 3, porta_libera().unwrap()));
         let s = prossimo(&mut rx).await;
         assert_eq!((s.state(), s.chain_id.as_str()), (State::Failed, "altra"));
-        assert!(s.error.contains("catena-1"), "{}", s.error);
+        assert_eq!(s.error, "room stage failed");
+        assert!(stages.last_raw_error().contains("catena-1"));
         // A release must match the active epoch before it can stop the stage.
         stages.queue_release(StageRelease { chain_id: "catena-1".into(), assign_epoch: 2, reason: "vecchio".into() });
         stages.queue_release(StageRelease { chain_id: "catena-1".into(), assign_epoch: 3, reason: "chain dissolved".into() });
         let s = prossimo(&mut rx).await;
         assert_eq!(s.state(), State::Stopped, "{s:?}");
-        assert!(s.error.contains("chain dissolved"));
-        let log = std::fs::read_to_string(d.join("log/stage-catena-1-3.log")).unwrap();
-        assert!(log.contains("ready on"), "{log}");
+        assert_eq!(s.error, "room stage stopped");
+        assert!(stages.last_raw_error().contains("chain dissolved"));
+        assert!(!d.join("log/stage-catena-1-3.log").exists());
         // A later epoch can be assigned after the current stage exits.
-        stages.queue_assignment(assignment("catena-1", 4, 3, 3, porta_libera().unwrap()));
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
-        assert!(righe_log(&d, "catena-1", 3).contains("received release EOF"));
+        stages.queue_assignment(sign_room_hf(&world, &hf, "catena-1", "room-1", 4, 3, 3, porta_libera().unwrap()));
+        assert_eq!(wait_ready(&mut rx).await.state(), State::Ready);
         stages.stop_all().await;
         assert_eq!(prossimo(&mut rx).await.state(), State::Stopped);
     }
@@ -2717,55 +2963,29 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn new_epoch_stops_previous_assignment() {
         let d = tempdir("riass");
-        let stages = Stages::new(cfg_test(&d));
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        stages.queue_assignment(assignment("c", 1, 2, 3, porta_libera().unwrap()));
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
-        stages.queue_assignment(assignment("c", 2, 2, 3, porta_libera().unwrap()));
+        let (stages, mut rx, assign, world, hf) = room_stage_fixture(&d, "c", 2, 3, porta_libera().unwrap(), vec![]).await;
+        stages.queue_assignment(assign);
+        assert_eq!(wait_ready(&mut rx).await.state(), State::Ready);
+        stages.queue_assignment(sign_room_hf(&world, &hf, "c", "room-1", 2, 2, 3, porta_libera().unwrap()));
         let s = prossimo(&mut rx).await;
         assert_eq!((s.state(), s.assign_epoch), (State::Stopped, 1));
-        let s = prossimo(&mut rx).await;
-        assert_eq!((s.state(), s.assign_epoch), (State::Loading, 2));
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
+        let s = wait_ready(&mut rx).await;
+        assert_eq!((s.state(), s.assign_epoch), (State::Ready, 2));
         stages.stop_all().await;
-    }
-
-    #[tokio::test]
-    async fn bad_fingerprint_and_stage_exit_report_failure() {
-        let d = tempdir("failed");
-        let stages = Stages::new(cfg_test(&d));
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        let mut a = assignment("c", 1, 3, 3, porta_libera().unwrap());
-        a.model.as_mut().unwrap().weights_sha256 = vec![9; 32];
-        stages.queue_assignment(a);
-        let s = prossimo(&mut rx).await;
-        assert_eq!(s.state(), State::Failed);
-        assert!(s.error.contains("fingerprint"), "{}", s.error);
-        let stadi2 = Stages::new(StagesConfig { stage_bin: d.join("non-esiste"), ..cfg_test(&d) });
-        let (tx2, mut rx2) = mpsc::channel(16);
-        stadi2.connect_peer(tx2);
-        stadi2.queue_assignment(assignment("c", 1, 3, 3, porta_libera().unwrap()));
-        let s = prossimo(&mut rx2).await;
-        assert_eq!(s.state(), State::Failed);
-        assert!(s.error.contains("not found"), "{}", s.error);
     }
 
     #[tokio::test]
     async fn running_stage_exit_reports_failure_without_restart() {
         let d = tempdir("muore");
-        let cfg = StagesConfig { env: vec![("FAKE_STAGE_EXIT_AFTER_MS".into(), "1500".into())], ..cfg_test(&d) };
-        let stages = Stages::new(cfg);
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        stages.queue_assignment(assignment("c", 1, 3, 3, porta_libera().unwrap()));
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
+        let (stages, mut rx, assign, _world, _hf) = room_stage_fixture(
+            &d, "c", 3, 3, porta_libera().unwrap(), vec![("FAKE_STAGE_EXIT_AFTER_MS", "1500")],
+        ).await;
+        stages.queue_assignment(assign);
+        assert_eq!(wait_ready(&mut rx).await.state(), State::Ready);
         let s = prossimo(&mut rx).await;
         assert_eq!(s.state(), State::Failed, "{s:?}");
-        assert!(s.error.contains("exited") && s.error.contains("exiting early"), "{}", s.error);
+        assert_eq!(s.error, "room stage failed");
+        assert!(stages.last_raw_error().contains("exited"), "{}", stages.last_raw_error());
         // A failed child remains stopped until a coordinator assignment.
         assert!(tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await.is_err());
         assert!(stages.ultimo_stato().is_none(), "exited stage is still active");
@@ -2774,12 +2994,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn stage_ignoring_sigterm_is_killed() {
         let d = tempdir("kill");
-        let stages = Stages::new(StagesConfig { env: vec![("FAKE_STAGE_IGNORE_TERM".into(), "1".into())], ..cfg_test(&d) });
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        stages.queue_assignment(assignment("c", 1, 3, 3, porta_libera().unwrap()));
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
+        let (stages, mut rx, assign, _world, _hf) = room_stage_fixture(
+            &d, "c", 3, 3, porta_libera().unwrap(), vec![("FAKE_STAGE_IGNORE_TERM", "1")],
+        ).await;
+        stages.queue_assignment(assign);
+        assert_eq!(wait_ready(&mut rx).await.state(), State::Ready);
         let t = Instant::now();
         stages.stop_all().await;
         assert!(t.elapsed() >= Duration::from_millis(500), "waited too long for SIGTERM: {:?}", t.elapsed());
@@ -2849,183 +3068,149 @@ exec sleep 60
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
     }
 
-    #[tokio::test]
-    async fn head_is_ready_when_service_accepts_requests() {
-        let d = tempdir("head");
-        let stages = Stages::new(StagesConfig { env: vec![("FAKE_STAGE_START_DELAY_MS".into(), "700".into())], ..cfg_test(&d) });
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        stages.queue_assignment(assignment("c", 1, 1, 2, 0));
-        let loading = prossimo(&mut rx).await;
-        assert_eq!(loading.state(), State::Loading, "{loading:?}");
-        assert!(stages.head().is_none(), "still loading");
-        let s = prossimo(&mut rx).await;
-        assert_eq!(s.state(), State::Ready, "{s:?}");
-        assert!(s.load_seconds >= 0.6, "{}", s.load_seconds);
-        let link = stages.head().expect("head should be ready");
-        let id = link.nuovo_id();
-        let mut u = link.request(pb::Request { id, text: "ciao".into(), max_tokens: 100, ..Default::default() }).await.unwrap();
-        let mut text = String::new();
-        let done = loop {
-            match u.recv().await.expect("response stream ended") {
-                OutgoingLink::Token(t) => text.push_str(&t.text),
-                OutgoingLink::Admission(_) => {}
-                OutgoingLink::Done(f) => break f,
-            }
-        };
-        assert_eq!(text, "Ciao è un test");
-        assert_eq!((done.reason.as_str(), done.usage.unwrap().generated_tokens), ("eog", 5));
-        // A lost head connection clears readiness.
-        stages.stop_all().await;
-        assert!(stages.head().is_none());
-    }
-
-    #[tokio::test]
-    async fn closed_chat_output_cancels_admission_and_final_flush() {
-        use crate::engine::{
-            output::OutputStalled,
-            stages::{delta_channel, StadiEngine},
-            Limits,
-        };
-        use publicompute_proto::node::{ChatMessage, ChatRole, InferenceRequest};
-
-        async fn read_head_command(io: &mut tokio::io::DuplexStream, buf: &mut BytesMut) -> pb::FromAgent {
-            loop {
-                if let Some(command) = wire::try_decode_frame(buf).unwrap() {
-                    return command;
-                }
-                assert_ne!(io.read_buf(buf).await.unwrap(), 0, "head input closed");
-            }
-        }
-
-        let dir = tempdir("closed-chat-output");
-        let stages = Stages::new(cfg_test(&dir));
-        let (agent, mut head) = tokio::io::duplex(4096);
-        let (reader, writer) = tokio::io::split(agent);
-        let link = HeadConnection::from_io(reader, writer, BytesMut::new());
-        stages.interno.lock().unwrap().link = Some(link.clone());
-        let limit = Duration::from_secs(5);
-        let engine = StadiEngine {
-            stages,
-            attive: Default::default(),
-            progress: Default::default(),
-            limits: Limits {
-                prefill_stall: limit, decode_stall: limit, request_max: limit,
-                call_timeout: limit, step_timeout: limit, probe_timeout: limit,
-            },
-        };
-        let req = InferenceRequest {
-            messages: vec![ChatMessage { role: ChatRole::User as i32, content: "hello".into() }],
-            ..Default::default()
-        };
-        let mut incoming = BytesMut::new();
-        for admission in [true, false] {
-            let (deltas, output, _) = delta_channel();
-            let simulate_head = async {
-                let Some(pb::from_agent::Body::Request(request)) = read_head_command(&mut head, &mut incoming).await.body else {
-                    panic!("expected a request");
-                };
-                let id = request.id;
-                drop(output);
-                let body = if admission {
-                    pb::from_head::Body::Admission(pb::Admission {
-                        id, slot_taken: Some(publicompute_proto::common::SlotTaken { slot: 0, generation: 1 }),
-                    })
-                } else {
-                    pb::from_head::Body::Done(pb::Done {
-                        id, reason: "stop".into(), remaining_text: "final text".into(), ..Default::default()
-                    })
-                };
-                let mut frame = Vec::new();
-                wire::encode_frame(&pb::FromHead { body: Some(body) }, &mut frame).unwrap();
-                head.write_all(&frame).await.unwrap();
-                let Some(pb::from_agent::Body::Cancel(cancel)) = read_head_command(&mut head, &mut incoming).await.body else {
-                    panic!("expected a cancellation");
-                };
-                assert_eq!(cancel.id, id);
-                assert!(!link.in_volo.lock().unwrap().contains_key(&id));
-            };
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(engine.chat(&req, Some(deltas), None), simulate_head)
-            }).await.expect("the head should receive cancellation when the delta cannot be forwarded");
-            let Err(error) = result else { panic!("expected the dropped output to fail the chat") };
-            assert!(error.is::<OutputStalled>(), "{error:#}");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn head_eof_before_subscription_while_child_is_alive() {
-        let dir = tempdir("head-eof");
-        let mut config = cfg_test(&dir);
-        config.env.push(("FAKE_STAGE_CLOSE_STDOUT".into(), "1".into()));
-        let args = arguments(&config, &assignment("c", 1, 1, 2, 0)).unwrap();
-        let StageProcess { process: mut child, .. } = start(&config, &args, &dir.join("head.log"), true, None, false, false).await.unwrap();
-        let stdout = child.child.stdout.take().unwrap();
-        let stdin = child.child.stdin.take().unwrap();
-        let (reader, writer, buf) = head_ready(stdout, stdin).await.unwrap();
-        let link = HeadConnection::from_io(reader, writer, buf);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while link.aperto() {
-                tokio::task::yield_now().await;
-            }
-        }).await.unwrap();
-        assert!(child.child.try_wait().unwrap().is_none());
-        assert!(*link.osserva_chiusura().borrow());
-        child.child.kill().await.unwrap();
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn invalid_or_missing_readiness_does_not_report_ready() {
         for setting in ["FAKE_STAGE_NO_READY", "FAKE_STAGE_INVALID_READY"] {
             let dir = tempdir("head-invalid");
-            let mut config = cfg_test(&dir);
-            config.env.push((setting.into(), "1".into()));
-            let stages = Stages::new(config);
-            let (tx, mut rx) = mpsc::channel(16);
-            stages.connect_peer(tx);
-            stages.queue_assignment(assignment("c", 1, 1, 2, 0));
-            assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-            let failed = prossimo(&mut rx).await;
-            assert_eq!(failed.state(), State::Failed);
-            assert!(failed.error.contains("stage readiness failed"), "{}", failed.error);
+            let (stages, mut rx, assign, _world, _hf) = room_stage_fixture(
+                &dir, "c", 1, 2, 0, vec![(setting, "1")],
+            ).await;
+            stages.queue_assignment(assign);
+            let failed = loop {
+                let s = prossimo(&mut rx).await;
+                if s.state() == State::Failed {
+                    break s;
+                }
+            };
+            assert_eq!(failed.error, "room stage failed");
+            assert!(stages.last_raw_error().contains("stage readiness failed"), "{}", stages.last_raw_error());
             assert!(stages.head().is_none());
             stages.stop_all().await;
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn head_pipe_loss_closes_requests_and_allows_reassignment() {
-        let dir = tempdir("head-reassignment");
+    async fn attivita_updates_inference_watch_channel() {
+        let dir = tempdir("attivita-watch");
+        let stages = Stages::new(StagesConfig {
+            stage_bin: dir.join("fake-stage"),
+            model: None,
+            models_dir: dir.join("models"),
+            custom_cache: None,
+            disk_reservations: Arc::default(),
+            live_notify: None,
+            custom_load_timeout: Duration::from_secs(5),
+            gpu_device: None,
+            http_client: None,
+            space_checker: Arc::new(gguf_partial::DiskSpace),
+            vram_probe: None,
+            ram_probe: None,
+            weights_sha256: Vec::new(),
+            log_dir: dir.join("logs"),
+            threads: 1,
+            ngl: 999,
+            extra_args: Vec::new(),
+            env: Vec::new(),
+            load_timeout: Duration::from_secs(5),
+            stop_grace: Duration::from_secs(1),
+            kill_wait: Duration::from_secs(1),
+            ca_path: None,
+            tls_dir: dir.join("tls"),
+            in_chiaro: true,
+        });
+        let mut rx = stages.inference_active_rx();
+        assert!(!*rx.borrow());
+        stages.attivita(true);
+        assert!(*rx.borrow_and_update());
+        stages.attivita(false);
+        assert!(!*rx.borrow_and_update());
+        // Overlapping RAII guards keep activity raised until the last guard drops.
+        let g1 = stages.begin_activity();
+        assert!(*rx.borrow_and_update());
+        let g2 = stages.begin_activity();
+        drop(g1);
+        assert!(*rx.borrow());
+        drop(g2);
+        assert!(!*rx.borrow_and_update());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn controlla_rejects_missing_custom_source_or_room_id() {
+        let dir = tempdir("reject-missing-room-or-source");
+        let stage_bin = dir.join("fake-stage");
+        std::fs::write(&stage_bin, b"").unwrap();
+        let cache = CustomCache::empty_for_test(&dir.join("models"));
+        let stages = Stages::new(StagesConfig {
+            stage_bin,
+            model: None,
+            models_dir: dir.join("models"),
+            custom_cache: Some(cache),
+            disk_reservations: Arc::default(),
+            live_notify: None,
+            custom_load_timeout: Duration::from_secs(5),
+            gpu_device: None,
+            http_client: None,
+            space_checker: Arc::new(gguf_partial::DiskSpace),
+            vram_probe: None,
+            ram_probe: None,
+            weights_sha256: Vec::new(),
+            log_dir: dir.join("logs"),
+            threads: 1,
+            ngl: 999,
+            extra_args: Vec::new(),
+            env: Vec::new(),
+            load_timeout: Duration::from_secs(5),
+            stop_grace: Duration::from_secs(1),
+            kill_wait: Duration::from_secs(1),
+            ca_path: None,
+            tls_dir: dir.join("tls"),
+            in_chiaro: true,
+        });
+        let mut no_source = assignment("c-no-src", 1, 1, 2, 0);
+        no_source.custom_source = None;
+        assert!(stages.controlla(&no_source).err().unwrap().to_string().contains("custom_source"));
+        let mut no_room = assignment("c-no-room", 1, 1, 2, 0);
+        no_room.room_id.clear();
+        assert!(stages.controlla(&no_room).err().unwrap().to_string().contains("room_id"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn abort_background_download_flips_cancel_flag_before_aborting() {
+        let dir = tempdir("bg-cancel-flag");
         let stages = Stages::new(cfg_test(&dir));
-        let (tx, mut rx) = mpsc::channel(16);
-        stages.connect_peer(tx);
-        stages.queue_assignment(assignment("c", 1, 1, 2, 0));
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
-        let link = stages.head().unwrap();
-        let mut pending = link.request(pb::Request { id: link.nuovo_id(), text: "close-head-pipe".into(), ..Default::default() }).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(5), pending.recv()).await.unwrap().is_none());
-        assert_eq!(prossimo(&mut rx).await.state(), State::Failed);
-        assert!(!link.aperto());
-        stages.queue_assignment(assignment("c", 2, 1, 2, 0));
-        assert_eq!(prossimo(&mut rx).await.state(), State::Loading);
-        assert_eq!(prossimo(&mut rx).await.state(), State::Ready);
-        let link = stages.head().unwrap();
-        let mut pending = link.request(pb::Request { id: link.nuovo_id(), text: "ciao".into(), max_tokens: 10, ..Default::default() }).await.unwrap();
-        let done = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(response) = pending.recv().await {
-                if let OutgoingLink::Done(done) = response {
-                    return done;
-                }
-            }
-            panic!("replacement head closed before completion");
-        }).await.unwrap();
-        assert_eq!(done.reason, "eog");
-        stages.stop_all().await;
+
+        let first_cancel = Arc::new(AtomicBool::new(false));
+        let first_task = tokio::spawn(std::future::pending::<()>());
+        let first_handle = first_task.abort_handle();
+        stages.set_background_task(first_handle, first_cancel.clone());
+        assert!(!first_cancel.load(Ordering::Relaxed));
+
+        // Replacing the background task must cancel and abort the previous one.
+        let second_cancel = Arc::new(AtomicBool::new(false));
+        let second_task = tokio::spawn(std::future::pending::<()>());
+        let second_handle = second_task.abort_handle();
+        stages.set_background_task(second_handle, second_cancel.clone());
+        assert!(first_cancel.load(Ordering::Relaxed));
+        assert!(first_task.await.unwrap_err().is_cancelled());
+        assert!(!second_cancel.load(Ordering::Relaxed));
+
+        stages.set_background_download(Some(BackgroundDownloadView {
+            model_id: "m".into(),
+            bytes: 10,
+            total_bytes: 100,
+            paused_for_inference: false,
+        }));
+        stages.abort_background_download();
+        assert!(second_cancel.load(Ordering::Relaxed));
+        assert!(second_task.await.unwrap_err().is_cancelled());
+        assert!(stages.background_download().is_none());
+        assert!(stages.background_cancel.lock().unwrap().is_none());
+        assert!(stages.background_task.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -3040,12 +3225,181 @@ mod bridge_stage_tests;
 mod real_tests {
     use super::tests::{prossimo, tempdir};
     use super::*;
-    use crate::engine::{progress::Progress, stages::StadiEngine, Limits};
-    use publicompute_proto::{
-        common::ModelRef,
-        node::{ChatMessage, ChatRole, InferenceRequest, SamplingParams},
-    };
+    use publicompute_proto::common::ModelRef;
     use sha2::{Digest, Sha256};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ChatRole {
+        System,
+        User,
+        Assistant,
+    }
+
+    impl ChatRole {
+        #[allow(dead_code)]
+        pub(super) fn as_str(self) -> &'static str {
+            match self {
+                Self::System => "system",
+                Self::User => "user",
+                Self::Assistant => "assistant",
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) struct ChatMessage {
+        pub role: ChatRole,
+        pub content: String,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct SamplingParams {
+        pub temperature: f32,
+        pub top_p: f32,
+        pub top_k: u32,
+        pub max_tokens: u32,
+        pub seed: u64,
+        pub stop: Vec<String>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) struct InferenceRequest {
+        #[allow(dead_code)]
+        pub request_id: String,
+        pub messages: Vec<ChatMessage>,
+        pub sampling: Option<SamplingParams>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum FinishReason {
+        Stop,
+        Length,
+        Cancelled,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct TestDelta {
+        pub token_ids: Vec<u32>,
+    }
+
+    impl OutputSize for TestDelta {
+        fn bytes(&self) -> usize {
+            self.token_ids.capacity() * size_of::<u32>()
+        }
+    }
+
+    pub(super) fn test_delta_channel() -> (OutputSender<TestDelta>, mpsc::Receiver<Queued<TestDelta>>, watch::Receiver<bool>) {
+        output::channel(256, 4 << 20)
+    }
+
+    pub(super) struct TestGeneration {
+        pub text: String,
+        pub token_ids: Vec<u32>,
+        pub probs: Vec<f32>,
+        pub finish_reason: FinishReason,
+        pub prompt_tokens_sha256: [u8; 32],
+    }
+
+    pub(super) struct TestHead {
+        pub stages: Arc<Stages>,
+        pub timeout: Duration,
+    }
+
+    impl TestHead {
+        pub async fn chat(
+            &self,
+            req: &InferenceRequest,
+            deltas: Option<OutputSender<TestDelta>>,
+            mut cancel: Option<oneshot::Receiver<()>>,
+        ) -> Result<TestGeneration> {
+            let link = self.stages.head().context("no chain head is ready")?;
+            let messages: Vec<pb::Message> = req.messages.iter().map(|m| {
+                let role = match m.role {
+                    ChatRole::System => "system",
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                };
+                pb::Message { role: role.into(), text: m.content.clone() }
+            }).collect();
+            let text = messages.iter().rev().find(|m| m.role == "user").map(|m| m.text.clone()).unwrap_or_default();
+            let s = req.sampling.clone().unwrap_or_default();
+            let id = link.nuovo_id();
+            let mut rx = link.request(pb::Request {
+                id,
+                text,
+                messages,
+                max_tokens: if s.max_tokens == 0 { 1024 } else { s.max_tokens },
+                sampling: Some(pb::Sampling { temperature: s.temperature, seed: s.seed, top_p: s.top_p, top_k: s.top_k, ignore_eos: false }),
+                stop: s.stop,
+                class: pb::Class::Interactive as i32,
+                ..Default::default()
+            }).await?;
+            let (mut out_text, mut token_ids, mut probs, mut pending) = (String::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut cancelled = false;
+            let done = loop {
+                tokio::select! {
+                    ev = tokio::time::timeout(self.timeout, rx.recv()) => match ev? {
+                        None => {
+                            link.dimentica(id);
+                            if rx.saturated() {
+                                if let Some(d) = &deltas { d.fail(); }
+                                link.cancel(id).await;
+                                return Err(output::OutputStalled.into());
+                            }
+                            bail!("head pipe closed");
+                        }
+                        Some(OutgoingLink::Token(t)) => {
+                            token_ids.push(t.token as u32);
+                            probs.push(t.logprob);
+                            pending.push(t.token as u32);
+                            out_text.push_str(&t.text);
+                            if (!t.text.is_empty() || t.eog) && deltas.is_some() {
+                                if let Err(err) = deltas.as_ref().unwrap().send(TestDelta { token_ids: std::mem::take(&mut pending) }) {
+                                    link.dimentica(id);
+                                    link.cancel(id).await;
+                                    return Err(err.into());
+                                }
+                            }
+                        }
+                        Some(OutgoingLink::Admission(_)) => {
+                            if let Some(d) = &deltas {
+                                if let Err(err) = d.send(TestDelta::default()) {
+                                    link.dimentica(id);
+                                    link.cancel(id).await;
+                                    return Err(err.into());
+                                }
+                            }
+                        }
+                        Some(OutgoingLink::Done(d)) => break d,
+                    },
+                    _ = async { cancel.as_mut().unwrap().await }, if cancel.is_some() && !cancelled => {
+                        cancelled = true;
+                        cancel = None;
+                        link.cancel(id).await;
+                    }
+                }
+            };
+            link.dimentica(id);
+            out_text.push_str(&done.remaining_text);
+            if let Some(d) = &deltas {
+                if !done.remaining_text.is_empty() || !pending.is_empty() {
+                    if let Err(err) = d.send(TestDelta { token_ids: pending }) {
+                        link.cancel(id).await;
+                        return Err(err.into());
+                    }
+                }
+            }
+            let finish_reason = match done.reason.as_str() {
+                "eog" | "stop" => FinishReason::Stop,
+                "max_token" => FinishReason::Length,
+                "cancelled" => FinishReason::Cancelled,
+                other => bail!("head finished with {other}"),
+            };
+            let mut h = Sha256::new();
+            for &t in &done.prompt_token { h.update((t as u32).to_le_bytes()); }
+            Ok(TestGeneration { text: out_text, token_ids, probs, finish_reason, prompt_tokens_sha256: h.finalize().into() })
+        }
+    }
 
     fn ambiente() -> Option<(PathBuf, PathBuf)> {
         Some((PathBuf::from(std::env::var("PUBLICOMPUTE_STAGE_BIN").ok()?), PathBuf::from(std::env::var("PUBLICOMPUTE_STAGE_MODEL").ok()?)))
@@ -3079,7 +3433,7 @@ mod real_tests {
     fn request(text: &str, max_tokens: u32) -> InferenceRequest {
         InferenceRequest {
             request_id: "r".into(),
-            messages: vec![ChatMessage { role: ChatRole::User as i32, content: text.into() }],
+            messages: vec![ChatMessage { role: ChatRole::User, content: text.into() }],
             sampling: Some(SamplingParams { max_tokens, temperature: 0.0, ..Default::default() }),
         }
     }
@@ -3128,16 +3482,7 @@ mod real_tests {
         assert_eq!(s.state(), State::Ready, "{s:?}");
         println!("chain ready: head started in {:.1} s", s.load_seconds);
 
-        let progress = Arc::new(Progress::default());
-        let limits = Limits {
-            prefill_stall: Duration::from_secs(60),
-            decode_stall: Duration::from_secs(60),
-            request_max: Duration::from_secs(300),
-            call_timeout: Duration::from_secs(5),
-            step_timeout: Duration::from_secs(5),
-            probe_timeout: Duration::from_secs(5),
-        };
-        let eng = Arc::new(StadiEngine { stages: head.clone(), attive: Default::default(), limits, progress });
+        let eng = Arc::new(TestHead { stages: head.clone(), timeout: Duration::from_secs(60) });
         let text = "The quick brown fox jumps over the lazy dog";
         let g1 = eng.chat(&request(text, 16), None, None).await.unwrap();
         println!("chain: {} tokens {:?}, text {:?}", g1.token_ids.len(), g1.token_ids, g1.text);
@@ -3163,7 +3508,7 @@ mod real_tests {
 
         // Start a second request during the first and cancel a third after partial output.
         let (e1, e2, e3) = (eng.clone(), eng.clone(), eng.clone());
-        let (dtx, mut drx, _) = crate::engine::stages::delta_channel();
+        let (dtx, mut drx, _) = test_delta_channel();
         let a = tokio::spawn(async move { e1.chat(&request(text, 48), Some(dtx), None).await });
         let primo = tokio::time::timeout(Duration::from_secs(60), drx.recv()).await.expect("expected the first fragment").expect("token channel closed");
         println!("first fragment of the first response: {primo:?}");
@@ -3177,7 +3522,7 @@ mod real_tests {
         // A longer generation under concurrent load should keep the deterministic prefix.
         assert_eq!(&a.token_ids[..g1.token_ids.len().min(a.token_ids.len())], &g1.token_ids[..g1.token_ids.len().min(a.token_ids.len())]);
         assert!(!b.token_ids.is_empty());
-        assert_eq!(c.finish_reason, publicompute_proto::node::FinishReason::Cancelled);
+        assert_eq!(c.finish_reason, FinishReason::Cancelled);
         assert!(c.token_ids.len() < 200);
         // Exercise the chain again after cancellation clears its slot.
         let g2 = eng.chat(&request(text, 16), None, None).await.unwrap();
@@ -3237,15 +3582,7 @@ mod real_tests {
         assert_eq!(prossimo(&mut rx_c).await.state(), State::Ready);
         assert_eq!(prossimo(&mut rx_t).await.state(), State::Ready);
         assert_eq!(head.slots(), 4);
-        let limits = Limits {
-            prefill_stall: Duration::from_secs(60),
-            decode_stall: Duration::from_secs(60),
-            request_max: Duration::from_secs(300),
-            call_timeout: Duration::from_secs(5),
-            step_timeout: Duration::from_secs(5),
-            probe_timeout: Duration::from_secs(5),
-        };
-        let eng = Arc::new(StadiEngine { stages: head.clone(), attive: Default::default(), limits, progress: Arc::new(Progress::default()) });
+        let eng = Arc::new(TestHead { stages: head.clone(), timeout: Duration::from_secs(60) });
         let prompt = ["The quick brown fox jumps over the lazy dog", "Hello world", "Another prompt for the third request", "Rust is a systems programming language"];
         let lunghezze = [16u32, 24, 20, 32];
         // Capture independent outputs before filling all slots.
@@ -3258,7 +3595,7 @@ mod real_tests {
             let e = eng.clone();
             let mut r = request(p, n);
             if i == 3 {
-                let m = |role: ChatRole, c: &str| ChatMessage { role: role as i32, content: c.into() };
+                let m = |role: ChatRole, c: &str| ChatMessage { role, content: c.into() };
                 r.messages = vec![m(ChatRole::System, "be brief"), m(ChatRole::User, "hi"), m(ChatRole::Assistant, "hello"), m(ChatRole::User, p)];
             }
             task.push(tokio::spawn(async move { e.chat(&r, None, None).await }));
@@ -3378,15 +3715,7 @@ mod real_tests {
             println!("{name}: {}", log.lines().find(|r| r.contains("mutual TLS 1.3 enabled")).unwrap());
         }
 
-        let limits = Limits {
-            prefill_stall: Duration::from_secs(60),
-            decode_stall: Duration::from_secs(60),
-            request_max: Duration::from_secs(300),
-            call_timeout: Duration::from_secs(5),
-            step_timeout: Duration::from_secs(5),
-            probe_timeout: Duration::from_secs(5),
-        };
-        let eng = Arc::new(StadiEngine { stages: head.clone(), attive: Default::default(), limits, progress: Arc::new(Progress::default()) });
+        let eng = Arc::new(TestHead { stages: head.clone(), timeout: Duration::from_secs(60) });
         let text = "The quick brown fox jumps over the lazy dog";
         let g1 = eng.chat(&request(text, 16), None, None).await.unwrap();
         println!("TLS chain: {} tokens {:?}, text {:?}", g1.token_ids.len(), g1.token_ids, g1.text);

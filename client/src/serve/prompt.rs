@@ -1,7 +1,9 @@
-use publicompute_proto::room::{ChatRequest, Message, Role};
-use serde_json::{json, Value};
+//! Shared prompt assembly, sampling validation, prefix hashing, and tool-result folding.
 
-use crate::{chat::MAX_REQUEST, room_chat::Target};
+use publicompute_proto::room::{ChatRequest, Message, Role};
+use serde_json::Value;
+
+use crate::chat::MAX_REQUEST;
 
 use super::{
     cache::{hash, Context},
@@ -20,16 +22,9 @@ pub(super) struct Settings<'a> {
     pub stop: Vec<&'a str>,
 }
 
-pub(super) enum Request {
-    Public(Vec<u8>),
-    Room(ChatRequest),
-}
-
 pub(super) struct Prompt {
-    pub request: Request,
+    pub request: ChatRequest,
     pub context: Context,
-    pub conversation: u64,
-    pub turn: usize,
 }
 
 pub(super) fn stop_sequences(stop: &Value) -> Result<Vec<&str>, Error> {
@@ -69,8 +64,6 @@ pub(super) fn validate_stop_sequences(sequences: Vec<&str>) -> Result<Vec<&str>,
 pub(super) struct History {
     messages: Vec<Message>,
     pub context: Context,
-    conversation: Option<u64>,
-    turn: usize,
 }
 
 impl History {
@@ -81,17 +74,12 @@ impl History {
                 scope: model.scope.clone(),
                 prefix: hash(&model.scope),
             },
-            conversation: None,
-            turn: 0,
         }
     }
 
+    // Chain prefix hash so cache replay requires an identical history inside the same scope.
     pub fn push(&mut self, role: &str, content: String, fingerprint: u64) {
         self.context.prefix = hash((self.context.prefix, role, fingerprint));
-        if role == "user" {
-            self.turn += 1;
-            self.conversation.get_or_insert(self.context.prefix);
-        }
         self.messages.push(Message {
             role: Role::try_from(role.to_owned()).expect("history only uses chat roles"),
             content,
@@ -99,11 +87,12 @@ impl History {
     }
     pub fn finish(
         mut self,
-        model: &Model,
+        _model: &Model,
         tools: &Tools,
         settings: Settings<'_>,
     ) -> Result<Prompt, Error> {
         if let Some(prompt) = tools.prompt() {
+            // Merge into the leading system message so chat templates stay single-system.
             if let Some(system) = self
                 .messages
                 .first_mut()
@@ -161,32 +150,13 @@ impl History {
             top_k: settings.top_k,
             stop: (!settings.stop.is_empty()).then(|| settings.stop.into_iter().map(str::to_owned).collect()),
         };
-        // Refuse an oversized request here, before a private turn holds a seat for it.
-        let check = |size: usize| {
-            if size > MAX_REQUEST {
-                return Err(Error::new(413, "body_too_large", "The chat request exceeds 2 MiB."));
-            }
-            Ok(())
-        };
-        let request = match &model.target {
-            Target::Room(_) => {
-                check(serde_json::to_vec(&request).expect("validated chat request").len())?;
-                Request::Room(request)
-            }
-            Target::Public(id) => {
-                let mut value = serde_json::to_value(request).expect("validated chat request");
-                value["model"] = json!(id);
-                value["stream"] = json!(true);
-                let body = value.to_string().into_bytes();
-                check(body.len())?;
-                Request::Public(body)
-            }
-        };
+        // Refuse an oversized request here, before a room turn holds a seat for it.
+        if serde_json::to_vec(&request).expect("validated chat request").len() > MAX_REQUEST {
+            return Err(Error::new(413, "body_too_large", "The chat request exceeds 2 MiB."));
+        }
         Ok(Prompt {
             request,
-            conversation: self.conversation.unwrap_or(self.context.prefix),
             context: self.context,
-            turn: self.turn,
         })
     }
 }
@@ -201,6 +171,7 @@ pub(super) fn assistant_fingerprint(content: &str, calls: &[ToolCall]) -> u64 {
     ))
 }
 
+// Sort results to call order only when every result matches a call ID.
 pub(super) fn fold_results(mut results: Vec<(Option<&str>, String)>, calls: &[ToolCall]) -> String {
     let position = |id| calls.iter().position(|call| Some(call.id.as_str()) == id);
     if results.iter().all(|(id, _)| position(*id).is_some()) {

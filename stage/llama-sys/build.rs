@@ -43,6 +43,7 @@ fn main() {
         .allowlist_function("llama_.*")
         .allowlist_function("gguf_.*")
         .allowlist_function("ggml_backend_tensor_get")
+        .allowlist_function("ggml_backend_cpu_buffer_type")
         .allowlist_type("llama_.*")
         .allowlist_type("gguf_.*")
         .allowlist_var("LLAMA_.*")

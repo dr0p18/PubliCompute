@@ -1,8 +1,8 @@
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 61a1d69..4f28e9c 100644
+index 7f4b91e..2f8301e 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2168,6 +2168,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2238,6 +2238,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
      }
  
@@ -15,7 +15,7 @@ index 61a1d69..4f28e9c 100644
      load_tensors_hadamard();
  
      return true;
-@@ -2340,8 +2346,6 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2411,8 +2417,6 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
              throw std::runtime_error("prism.hadamard.tied_output requires a latent token embedding");
          }
          hdmd.weight_blocks.emplace("token_embd.weight", it->second);
@@ -24,7 +24,7 @@ index 61a1d69..4f28e9c 100644
      }
  }
  
-@@ -4320,7 +4324,9 @@ llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader
+@@ -4001,7 +4005,9 @@ llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader
  
      // a file without the first trunk layer is MTP-only, a file without the first NextN layer is trunk-only
      if (hparams.n_layer_nextn > 0) {
@@ -50,10 +50,10 @@ index 5659a89..cfdc252 100644
                      if (!model->stage_tail()) {
                          throw std::runtime_error("only the tail can load MTP weights");
 diff --git a/src/models/deepseek4.cpp b/src/models/deepseek4.cpp
-index c54b526..d200b4e 100644
+index 2a4d35c..1d0d526 100644
 --- a/src/models/deepseek4.cpp
 +++ b/src/models/deepseek4.cpp
-@@ -12,7 +12,11 @@ void llama_model_deepseek4::load_arch_hparams(llama_model_loader & ml) {
+@@ -13,7 +13,11 @@ void llama_model_deepseek4::load_arch_hparams(llama_model_loader & ml) {
      if (hparams.n_layer_nextn > 0) {
          const uint32_t n_layer_main = hparams.n_layer_all - hparams.n_layer_nextn;
          const std::string mtp_probe = "blk." + std::to_string(n_layer_main) + ".nextn.eh_proj.weight";

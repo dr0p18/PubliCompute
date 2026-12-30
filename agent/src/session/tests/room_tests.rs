@@ -8,7 +8,7 @@ use publicompute_proto::{
         stage_status::State,
         work_stream_coordinator_message as wc,
         work_stream_node_message as wn,
-        CancelRequest, LeaseReleaseReason, LeaseRevokeReason, MeasurementPing, ResultAck,
+        CancelRequest, LeaseReleaseReason, LeaseRevokeReason, MeasurementPing,
         RoomInput, RoomTurn, StageAssign, StageRelease, WorkStreamCoordinatorMessage as WcMsg,
         WorkStreamNodeMessage as WnMsg,
     },
@@ -27,59 +27,18 @@ fn room_node_config(dir: &std::path::Path, world: &RoomWorld, env: Vec<(&str, &s
     let stages = Stages::new(cfg);
     world.configure(&stages, &identity);
 
-    let progress = Arc::new(Progress::default());
-    let limits = Limits {
-        prefill_stall: Duration::from_secs(4),
-        decode_stall: Duration::from_secs(4),
-        request_max: Duration::from_secs(10),
-        call_timeout: Duration::from_secs(3),
-        step_timeout: Duration::from_secs(3),
-        probe_timeout: Duration::from_secs(2),
-    };
-    let engine = Arc::new(Engine::Stages(StadiEngine {
-        stages: stages.clone(),
-        attive: Default::default(),
-        limits,
-        progress: progress.clone(),
-    }));
-    let sup = Supervisor::with_state(
-        engine,
-        SupervisorCfg {
-            managed: None,
-            expected_model: None,
-            probe_interval: Duration::from_secs(3600),
-            settle: Duration::from_millis(500),
-            max_restarts: 3,
-            restart_window: Duration::from_secs(600),
-            backoff_base: Duration::from_millis(50),
-            backoff_max: Duration::from_millis(200),
-            recycle: None,
-            start_timeout: Duration::from_secs(5),
-            maintenance_tick: Duration::from_millis(100),
-        },
-        Arc::new(Stats::new(None)),
-        progress,
-        watch::channel(EngineState::Parked).0,
-        None,
-    );
     let node_cfg = NodeConfig {
-        model: ModelRef::default(),
-        costs: None,
         hardware: Default::default(),
+        stats: Arc::new(Stats::new(None)),
         disk_dir: dir.to_owned(),
-        sup,
         stages: Some(stages),
-        stage_engine: None,
         region: String::new(),
         nat_class: String::new(),
         iroh_node_id: String::new(),
-        slots: 4,
         contribution: contributo_prova("room"),
         gpu: Default::default(),
-        model_paths: None,
         output: watch::channel(false).1,
         live: crate::control::Live::new(),
-        model_store: None,
     };
     (node_cfg, identity)
 }
@@ -107,20 +66,71 @@ struct PreparedTurn {
     grant_sig: Vec<u8>,
 }
 
-fn make_room_offer(
+async fn room_node_config_hf(
+    dir: &std::path::Path,
+    world: &RoomWorld,
+    env: Vec<(&str, &str)>,
+) -> (NodeConfig, crate::identity::Identity, StageAssign, crate::gguf_partial::tests::HfMock) {
+    let hf = crate::gguf_partial::tests::HfMock::layers(Duration::ZERO, crate::gguf_partial::tests::HfReply::Normal).await;
+    let cache = crate::custom_cache::CustomCache::open(dir, &dir.join("models"), Duration::from_millis(50), || {})
+        .await
+        .unwrap();
+    let identity = world.node_identity("head-node");
+    let mut cfg = cfg_test(dir);
+    cfg.ca_path = Some(world.ca_pem.clone());
+    cfg.custom_cache = Some(cache);
+    cfg.http_client = Some(hf.client());
+    cfg.models_dir = dir.join("models");
+    cfg.env = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    let stages = Stages::new(cfg);
+    world.configure(&stages, &identity);
+
+    let mut assign = assignment("room-chain", 1, 1, 2, 0);
+    assign.room_id = "room-1".into();
+    assign.model = Some(hf.model.clone());
+    assign.custom_source = Some(hf.source.clone());
+    let expires = network::unix_seconds() as i64 + 3600;
+    assign.capability = world.sign_capability(
+        "room-chain",
+        "room-1",
+        1,
+        expires,
+        &[("head-node", 0, 10), ("tail-node", 10, -1)],
+        &hf.model.weights_sha256,
+    );
+
+    let node_cfg = NodeConfig {
+        hardware: Default::default(),
+        stats: Arc::new(Stats::new(None)),
+        disk_dir: dir.to_owned(),
+        stages: Some(stages),
+        region: String::new(),
+        nat_class: String::new(),
+        iroh_node_id: String::new(),
+        contribution: contributo_prova("room"),
+        gpu: Default::default(),
+        output: watch::channel(false).1,
+        live: crate::control::Live::new(),
+    };
+    (node_cfg, identity, assign, hf)
+}
+
+fn make_room_offer_for(
     world: &RoomWorld,
     identity: &crate::identity::Identity,
+    model: &ModelRef,
     lease_id: &str,
     nonce: [u8; 32],
     now: u64,
     owner: Vec<u8>,
     member_key: Vec<u8>,
 ) -> PreparedTurn {
+    let sha: [u8; 32] = model.weights_sha256.as_slice().try_into().unwrap();
     let selection = Selection {
         room_id: "room-1".into(),
-        model_id: "m".into(),
-        quantization: "q".into(),
-        weights_sha256: [7; 32],
+        model_id: model.model_id.clone(),
+        quantization: model.quantization.clone(),
+        weights_sha256: sha,
     };
     let turn = ClientTurn::new(world.pin(), selection).unwrap();
     let res: serde_json::Value = serde_json::from_str(&turn.reservation().unwrap()).unwrap();
@@ -137,9 +147,9 @@ fn make_room_offer(
         assign_epoch: 1,
         node_id: identity.node_id.clone(),
         identity_key: identity.room_signer().unwrap().public_key().try_into().unwrap(),
-        model_id: "m".into(),
-        quantization: "q".into(),
-        weights_sha256: [7; 32],
+        model_id: model.model_id.clone(),
+        quantization: model.quantization.clone(),
+        weights_sha256: sha,
         client_key,
         class: room::Class::Seat,
         ctx_per_slot: 512,
@@ -155,13 +165,7 @@ fn make_room_offer(
             expires_at: Some(Timestamp::from(std::time::SystemTime::now() + Duration::from_secs(60))),
             renew_interval: None,
         }),
-        model: Some(ModelRef {
-            model_id: "m".into(),
-            quantization: "q".into(),
-            weights_sha256: vec![7; 32],
-        }),
-        logic: None,
-        payout: None,
+        model: Some(model.clone()),
         task: Some(work_offer::Task::RoomTurn(RoomTurn {
             grant: grant_bytes.clone(),
             signature: grant_sig.clone(),
@@ -176,6 +180,19 @@ fn make_room_offer(
         grant_bytes,
         grant_sig,
     }
+}
+
+fn make_room_offer(
+    world: &RoomWorld,
+    identity: &crate::identity::Identity,
+    lease_id: &str,
+    nonce: [u8; 32],
+    now: u64,
+    owner: Vec<u8>,
+    member_key: Vec<u8>,
+) -> PreparedTurn {
+    let model = ModelRef { model_id: "m".into(), quantization: "q".into(), weights_sha256: vec![7; 32] };
+    make_room_offer_for(world, identity, &model, lease_id, nonce, now, owner, member_key)
 }
 
 struct RoomPeer {
@@ -333,7 +350,7 @@ async fn send_room_input_chunks(send: &mut quinn::SendStream, record: &[u8], chu
 }
 
 async fn read_room_response(
-    send: &mut quinn::SendStream,
+    _send: &mut quinn::SendStream,
     reader: &mut FrameReader,
     opener: &mut ResponseOpener,
 ) -> (Vec<publicompute_proto::common::SlotTaken>, String, Reply, publicompute_proto::node::RoomEnd) {
@@ -356,18 +373,6 @@ async fn read_room_response(
             other => panic!("unexpected room work stream message: {other:?}"),
         }
     };
-    framed::write(
-        send,
-        &WcMsg {
-            body: Some(wc::Body::ResultAck(ResultAck {
-                request_id: String::new(),
-                accepted: true,
-                reason: String::new(),
-            })),
-        },
-    )
-    .await
-    .unwrap();
     let complete: WnMsg = reader.read().await.unwrap().expect("expected LeaseComplete");
     assert!(matches!(complete.body, Some(wn::Body::LeaseComplete(_))));
     (slots, text, terminal, end)
@@ -377,14 +382,17 @@ async fn read_room_response(
 async fn room_round_trip_with_fake_stage_recovers_text_usage_and_slot_report() {
     let dir = tempdir("room-round-trip");
     let world = RoomWorld::new(&dir);
-    let (cfg, identity) = room_node_config(
+    let (cfg, identity, assign, hf) = room_node_config_hf(
         &dir,
         &world,
         vec![("FAKE_STAGE_ROOM_ADMISSION", "1"), ("FAKE_STAGE_TOKEN_DELAY_MS", "10")],
-    );
-    let assign = room_assign(&world, "room-chain", "room-1", 1);
-    let mut plain_offer = offerta_chat(&cfg, "plain", "ciao", 10);
-    plain_offer.model = assign.model.clone();
+    )
+    .await;
+    let plain_offer = WorkOffer {
+        lease: Some(Lease { lease_id: "L-plain".into(), ..Default::default() }),
+        model: assign.model.clone(),
+        task: None,
+    };
     let mut welcome_msg = welcome(Some(PROTOCOL_VERSION.minor), "", 60_000);
     welcome_msg.capability_pub = world.cap_pub.to_vec();
     let (mut peer, _) = Finta::start(cfg, welcome_msg).await;
@@ -406,7 +414,7 @@ async fn room_round_trip_with_fake_stage_recovers_text_usage_and_slot_report() {
 
     // Full ROOM_E2E_V1 turn with chunked RoomInput and encrypted deltas + RoomEnd.
     let now = network::unix_seconds();
-    let prepared = make_room_offer(&world, &identity, "L1", [10; 32], now, vec![1; 16], vec![2; 16]);
+    let prepared = make_room_offer_for(&world, &identity, &hf.model, "L1", [10; 32], now, vec![1; 16], vec![2; 16]);
     let replay_offer = prepared.offer.clone();
     let (mut send, mut reader, session, _) = accept_and_open_room(&mut peer, prepared, now).await;
     let req = ChatRequest {
@@ -592,14 +600,6 @@ async fn room_duplicate_json_keys_return_encrypted_invalid_request() {
     let mut buf = [0u8; 64];
     assert!(tokio::time::timeout(Duration::from_millis(80), head_side.read(&mut buf)).await.is_err());
 
-    framed::write(
-        &mut send,
-        &WcMsg {
-            body: Some(wc::Body::ResultAck(ResultAck { request_id: String::new(), accepted: true, reason: String::new() })),
-        },
-    )
-    .await
-    .unwrap();
     let complete: WnMsg = reader.read().await.unwrap().unwrap();
     assert!(matches!(complete.body, Some(wn::Body::LeaseComplete(_))));
     peer.stop_tx.send(true).unwrap();
@@ -705,22 +705,22 @@ async fn room_corrupt_gcm_tag_and_bad_fragments_reject_without_engine() {
 async fn room_cancel_during_upload_and_decode_releases_slot_and_blocks_replay() {
     let dir = tempdir("room-cancel");
     let world = RoomWorld::new(&dir);
-    let (cfg, identity) = room_node_config(
+    let (cfg, identity, assign, hf) = room_node_config_hf(
         &dir,
         &world,
         vec![("FAKE_STAGE_ROOM_ADMISSION", "1"), ("FAKE_STAGE_TOKEN_DELAY_MS", "25")],
-    );
+    )
+    .await;
     let mut welcome_msg = welcome(Some(PROTOCOL_VERSION.minor), "", 200);
     welcome_msg.capability_pub = world.cap_pub.to_vec();
     let (mut peer, _) = Finta::start(cfg, welcome_msg).await;
 
-    let assign = room_assign(&world, "room-chain", "room-1", 1);
     peer.manda(coordinator_message::Body::StageAssign(assign)).await;
     peer.stage(State::Ready).await;
     let now = network::unix_seconds();
 
     // 1. CancelRequest during upload before RoomInput completes.
-    let prep_up = make_room_offer(&world, &identity, "L-up-cancel", [41; 32], now, vec![], vec![]);
+    let prep_up = make_room_offer_for(&world, &identity, &hf.model, "L-up-cancel", [41; 32], now, vec![], vec![]);
     let mut replay_up = prep_up.offer.clone();
     let (mut send_up, _reader_up, _sess_up, _) = accept_and_open_room(&mut peer, prep_up, now).await;
     framed::write(
@@ -751,7 +751,7 @@ async fn room_cancel_during_upload_and_decode_releases_slot_and_blocks_replay() 
     assert_eq!(rej.reason(), LeaseRejectReason::HostBusy);
 
     // 2. CancelRequest during decode stops the head and releases its slot.
-    let prep_dec = make_room_offer(&world, &identity, "L-dec-cancel", [42; 32], now, vec![1; 16], vec![]);
+    let prep_dec = make_room_offer_for(&world, &identity, &hf.model, "L-dec-cancel", [42; 32], now, vec![1; 16], vec![]);
     let (mut send_dec, mut reader_dec, sess_dec, _) = accept_and_open_room(&mut peer, prep_dec, now).await;
     let (record, _) = sess_dec
         .seal_request(
@@ -788,7 +788,7 @@ async fn room_cancel_during_upload_and_decode_releases_slot_and_blocks_replay() 
     assert_eq!((report.slot, report.generation), (taken.slot, taken.generation));
 
     // 3. LeaseUpdate::Revoked on control stream during decode stops the head, omits from heartbeats, and blocks replay.
-    let prep_rev = make_room_offer(&world, &identity, "L-rev-cancel", [43; 32], now, vec![1; 16], vec![]);
+    let prep_rev = make_room_offer_for(&world, &identity, &hf.model, "L-rev-cancel", [43; 32], now, vec![1; 16], vec![]);
     let mut replay_rev = prep_rev.offer.clone();
     let (mut send_rev, mut reader_rev, sess_rev, _) = accept_and_open_room(&mut peer, prep_rev, now).await;
     let (record, _) = sess_rev
@@ -851,23 +851,23 @@ async fn room_cancel_during_upload_and_decode_releases_slot_and_blocks_replay() 
 async fn room_saturation_cancels_only_stalled_lease_while_concurrent_lease_and_control_proceed() {
     let dir = tempdir("room-backpressure");
     let world = RoomWorld::new(&dir);
-    let (cfg, identity) = room_node_config(
+    let (cfg, identity, assign, hf) = room_node_config_hf(
         &dir,
         &world,
         vec![("FAKE_STAGE_ROOM_ADMISSION", "1"), ("FAKE_STAGE_TOKEN_DELAY_MS", "20")],
-    );
+    )
+    .await;
     let mut welcome_msg = welcome(Some(PROTOCOL_VERSION.minor), "", 60_000);
     welcome_msg.capability_pub = world.cap_pub.to_vec();
     let (finta, _) = Finta::start_with_window(cfg, welcome_msg, Some(1024)).await;
     let mut peer = RoomPeer::new(finta);
 
-    let assign = room_assign(&world, "room-chain", "room-1", 1);
     peer.manda(coordinator_message::Body::StageAssign(assign)).await;
     peer.stage(State::Ready).await;
     let now = network::unix_seconds();
 
     // Start stalled/flooding lease L-flood and stop reading its stream after RoomReady.
-    let prep_flood = make_room_offer(&world, &identity, "L-flood", [51; 32], now, vec![1; 16], vec![]);
+    let prep_flood = make_room_offer_for(&world, &identity, &hf.model, "L-flood", [51; 32], now, vec![1; 16], vec![]);
     let (mut send_flood, _reader_flood, sess_flood, _) = peer.open_room(prep_flood, now).await;
     let (flood_rec, _) = sess_flood
         .seal_request(
@@ -885,7 +885,7 @@ async fn room_saturation_cancels_only_stalled_lease_while_concurrent_lease_and_c
     send_room_input_chunks(&mut send_flood, &flood_rec, 1024).await;
 
     // While L-flood saturates/stalls, start healthy concurrent lease L-ok and send control ping.
-    let prep_ok = make_room_offer(&world, &identity, "L-ok", [52; 32], now, vec![], vec![]);
+    let prep_ok = make_room_offer_for(&world, &identity, &hf.model, "L-ok", [52; 32], now, vec![], vec![]);
     let (mut send_ok, mut reader_ok, sess_ok, _) = peer.open_room(prep_ok, now).await;
     let (ok_rec, mut opener_ok) = sess_ok
         .seal_request(
@@ -943,23 +943,23 @@ async fn room_saturation_cancels_only_stalled_lease_while_concurrent_lease_and_c
 async fn room_control_loss_cancels_two_concurrent_leases_and_releases_slots() {
     let dir = tempdir("room-ctrl-loss");
     let world = RoomWorld::new(&dir);
-    let (cfg, identity) = room_node_config(
+    let (cfg, identity, assign, hf) = room_node_config_hf(
         &dir,
         &world,
         vec![("FAKE_STAGE_ROOM_ADMISSION", "1")],
-    );
+    )
+    .await;
     let mut welcome_msg = welcome(Some(PROTOCOL_VERSION.minor), "", 60_000);
     welcome_msg.capability_pub = world.cap_pub.to_vec();
     let (mut peer, _) = Finta::start(cfg, welcome_msg).await;
 
-    let assign = room_assign(&world, "room-chain", "room-1", 1);
     peer.manda(coordinator_message::Body::StageAssign(assign)).await;
     peer.stage(State::Ready).await;
     let now = network::unix_seconds();
 
     let mut active_streams = Vec::new();
     for (idx, lease_id) in ["L-c1", "L-c2"].into_iter().enumerate() {
-        let prep = make_room_offer(&world, &identity, lease_id, [60 + idx as u8; 32], now, vec![1; 16], vec![]);
+        let prep = make_room_offer_for(&world, &identity, &hf.model, lease_id, [60 + idx as u8; 32], now, vec![1; 16], vec![]);
         let (mut send, mut reader, sess, _) = accept_and_open_room(&mut peer, prep, now).await;
         let (rec, _) = sess
             .seal_request(
@@ -1027,17 +1027,16 @@ async fn room_stage_release_vs_unconfirmed_stop_and_wrong_welcome_key() {
     {
         let dir = tempdir("room-stage-release");
         let world = RoomWorld::new(&dir);
-        let (cfg, identity) = room_node_config(&dir, &world, vec![("FAKE_STAGE_ROOM_ADMISSION", "1")]);
+        let (cfg, identity, assign, hf) = room_node_config_hf(&dir, &world, vec![("FAKE_STAGE_ROOM_ADMISSION", "1")]).await;
         let mut welcome_msg = welcome(Some(PROTOCOL_VERSION.minor), "", 60_000);
         welcome_msg.capability_pub = world.cap_pub.to_vec();
         let (finta, _) = Finta::start(cfg, welcome_msg).await;
         let mut peer = RoomPeer::new(finta);
 
-        let assign = room_assign(&world, "room-chain", "room-1", 1);
         peer.manda(coordinator_message::Body::StageAssign(assign)).await;
         peer.stage(State::Ready).await;
         let now = network::unix_seconds();
-        let prep = make_room_offer(&world, &identity, "L-sr", [72; 32], now, vec![1; 16], vec![]);
+        let prep = make_room_offer_for(&world, &identity, &hf.model, "L-sr", [72; 32], now, vec![1; 16], vec![]);
         let (mut send, mut reader, sess, _) = peer.open_room(prep, now).await;
         let (rec, _) = sess
             .seal_request(

@@ -71,10 +71,6 @@ impl ChatWriter {
         Self { send, finished: false }
     }
 
-    pub async fn write<M: Message>(&mut self, message: &M) -> Result<()> {
-        self.write_with_timeout(message, Duration::from_secs(30)).await
-    }
-
     pub(crate) async fn write_with_timeout<M: Message>(&mut self, message: &M, timeout: Duration) -> Result<()> {
         tokio::time::timeout(timeout, write(&mut self.send, message))
             .await

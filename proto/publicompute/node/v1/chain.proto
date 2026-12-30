@@ -24,7 +24,7 @@ message StageAssign {
   string listen_addr = 12;       // Listen address for the predecessor. Empty at the head.
   string next_addr = 13;         // Connect address for the successor. Empty at the tail.
   string head_token_addr = 14;   // Address where the head receives sampled tokens from the tail.
-  bytes  capability = 15;        // Serialized SignedCapability. Empty selects plaintext mode.
+  bytes  capability = 15;        // Serialized SignedCapability.
   uint64 assign_epoch = 16;      // Increase on reassignment so a stage can distinguish assignments of the same chain.
   // A peer ID tells the agent to route a stage connection through a local
   // forwarder. Stage TLS still authenticates the remote endpoint end to end.
@@ -48,6 +48,20 @@ message CustomStageSource {
   string commit_sha = 2;
   string header_sha256 = 3;
   repeated CustomStageFile files = 4;
+  // 32-byte pc-gguf-merkle-v1 root covering all model tensors (empty when not peer-seeded).
+  bytes merkle_root = 5;
+  // Direct peer seeders authorized by the coordinator for publicompute/gguf-seed/1.
+  repeated SeedPeer seed_peers = 6;
+}
+
+message SeedPeer {
+  string iroh_node_id = 1;
+  uint32 layer_start = 2;
+  uint32 layer_end = 3;
+  bool is_head = 4;
+  bool is_tail = 5;
+  bool has_ple = 6;
+  bool include_mtp = 7;
 }
 
 message CustomStageFile {
@@ -66,6 +80,27 @@ message StageEngineProfile {
   string flash_attn = 3;             // "auto", "on" or "off".
   string draft_source = 4;           // "none", "mtp" or "ngram" (custom chains only).
   optional uint32 draft_max_tokens = 5;  // 0 with "none", 1 to 4 with "mtp", 8 with "ngram".
+  // Offload routed MoE expert tensors (ffn_*_exps) to host RAM while keeping attention/router/KV in VRAM.
+  // Only allowed on dedicated custom rooms; never degrades pure-VRAM chains.
+  bool offload_experts_cpu = 6;
+  // First trunk layer index (>= StageAssign.layer_start) whose routed MoE experts (ffn_*_exps) spill to host RAM.
+  // Layers [StageAssign.layer_start, offload_experts_layer_start) keep their experts in VRAM;
+  // trunk layers [offload_experts_layer_start, trunk_layer_end) offload ffn_*_exps to CPU RAM.
+  // MTP blocks (fused at blk.<n_layer> or external --mtp-model sidecar) always remain in VRAM.
+  // When absent while offload_experts_cpu is true, all trunk layers of the stage offload experts to CPU RAM.
+  optional uint32 offload_experts_layer_start = 7;
+  // Shared VRAM budget in MiB for the dynamic MoE expert cache (shared across all groups via ctx_other).
+  // Zero disables the dynamic MoE cache. Requires offload_experts_cpu to be true.
+  uint32 moe_cache_mib = 8;
+  // Fraction [0.0, 1.0] of MoE cache misses computed on CPU instead of uploaded over PCIe.
+  // Must be zero when moe_cache_mib is zero.
+  float moe_cache_cpu_share = 9;
+  // Enable Tier-3 O_DIRECT NVMe cold-expert streaming backed by a fixed host-RAM expert cache.
+  // Requires offload_experts_cpu to be true and positive moe_cache_mib and ram_expert_cache_mib.
+  bool ssd_streaming = 10;
+  // Shared host-RAM budget in MiB for the Tier-2 dynamic MoE expert cache (shared across all groups via ctx_other).
+  // Must be positive when ssd_streaming is true and zero when ssd_streaming is false.
+  uint32 ram_expert_cache_mib = 11;
 }
 
 message StageRelease {
@@ -109,7 +144,7 @@ message ChainCapability {
   uint64 assign_epoch = 2;
   int64  expires_unix = 3;       // Unix seconds.
   repeated CapStage stages = 4;  // Ordered from the head at index 1.
-  // Signed so a stage of one room cannot be reused for another. Empty for public chains.
+  // Signed so a stage of one room cannot be reused for another.
   string room_id = 5;
 }
 

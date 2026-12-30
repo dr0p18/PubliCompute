@@ -22,6 +22,24 @@ message HardwareProfile {
   uint64 usable_ram_bytes = 8;
   // Free space available for storing weights, in bytes. Zero means unknown.
   uint64 models_free_disk_bytes = 9;
+  // Effective MemAvailable (bounded by cgroup v2 headroom) before subtracting the host OS reserve.
+  // Zero on older agents so the coordinator can distinguish measured MemAvailable from legacy MemTotal.
+  uint64 available_ram_bytes = 10;
+  // Sustained multi-thread host RAM read bandwidth in bytes/sec measured at agent startup. Zero means unmeasured.
+  uint64 ram_bandwidth_bytes_per_sec = 11;
+  // Local storage profile at the weights directory for direct I/O expert streaming.
+  StorageInfo storage = 12;
+}
+
+message StorageInfo {
+  // True when O_DIRECT (or platform equivalent unbuffered I/O) works on the weights directory.
+  bool direct_io_supported = 1;
+  // Sustained sparse-aligned direct I/O read bandwidth in bytes/sec. Zero means unmeasured.
+  uint64 direct_read_bytes_per_sec = 2;
+  // True when the backing block device is non-rotational NVMe/SSD.
+  bool is_nvme = 3;
+  // Filesystem type of the weights directory (e.g. "ext4", "btrfs", "xfs", "9p", "drvfs"). Empty if unknown.
+  string fs_type = 4;
 }
 
 enum OsFamily {
@@ -39,6 +57,8 @@ message OsInfo {
   // Display string for the operating system release.
   string version = 2;
   string arch = 3; // Architecture name, such as "x86_64" or "aarch64".
+  // True when running inside a Windows Subsystem for Linux 2 virtual machine.
+  bool is_wsl2 = 4;
 }
 
 message CpuInfo {
@@ -67,6 +87,8 @@ message GpuInfo {
   uint32 tdp_watts = 7;
   // Nominal memory bandwidth used to estimate throughput.
   uint64 memory_bandwidth_bytes_per_sec = 8;
+  // Sustained host-to-device PCIe transfer bandwidth in bytes/sec measured at agent startup. Zero means unmeasured.
+  uint64 pcie_h2d_bytes_per_sec = 9;
 }
 
 message NetworkInfo {
@@ -122,8 +144,6 @@ message HostPolicy {
   uint32 power_limit_percent = 1;
   // Applies even in performance mode.
   uint32 temperature_limit_celsius = 2;
-  // Electricity price per kWh, used to evaluate the cost of accepting work.
-  publicompute.common.v1.Money electricity_price_per_kwh = 3;
   // Engine memory ceiling set by the host.
   uint64 max_vram_bytes = 4;
 }

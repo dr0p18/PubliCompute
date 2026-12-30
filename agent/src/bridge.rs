@@ -15,7 +15,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -62,25 +62,41 @@ const REJECT_STAGE: u32 = 3;
 const CLOSED: u32 = 4;
 const REJECT_SENDER: u32 = 5;
 const REJECT_LIMIT: u32 = 6;
+const REJECT_RELAY_ONLY: u32 = 7;
 /// Deadline for dialing a peer and opening a stream.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Deadline for reading an incoming routing header.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for upgrading a newly opened peer connection to a direct UDP path.
+const DIRECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Grace window before aborting an active stream that fell off its direct path.
+const DIRECT_LOSS_GRACE: Duration = Duration::from_secs(5);
+const DIRECT_P2P_FAILED_REASON: &str = "Direct P2P (UDP hole-punching) failed; relay data-plane is disabled, so this node cannot join Chains.";
+const DIRECT_P2P_LOST_REASON: &str = "direct P2P path lost; relay data-plane is disabled";
 /// Concurrency budget shared by incoming streams across all peer connections.
 const STREAM_MAX: usize = 64;
 /// Concurrent connection limit per authenticated endpoint ID.
 const MAX_CONNECTIONS_PER_PEER: usize = 4;
 
-/// Admission limits for incoming connections and streams.
+/// Admission limits and transport policy for incoming and outgoing links.
 #[derive(Clone, Copy, Debug)]
 pub struct BridgeLimits {
     pub stream_max: usize,
     pub connections_per_peer: usize,
+    /// Refuse stage data-plane forwarding unless a direct UDP path is active.
+    pub direct_only: bool,
+    /// Wait budget for UDP hole-punching before refusing a relayed connection.
+    pub direct_timeout: Duration,
 }
 
 impl Default for BridgeLimits {
     fn default() -> Self {
-        BridgeLimits { stream_max: STREAM_MAX, connections_per_peer: MAX_CONNECTIONS_PER_PEER }
+        BridgeLimits {
+            stream_max: STREAM_MAX,
+            connections_per_peer: MAX_CONNECTIONS_PER_PEER,
+            direct_only: true,
+            direct_timeout: DIRECT_TIMEOUT,
+        }
     }
 }
 const BUF: usize = 64 * 1024;
@@ -212,6 +228,8 @@ struct IncomingState {
     entrate: Mutex<HashMap<LinkKey, IncomingLink>>,
     /// In tests, retain a snapshot handle for each link in creation order.
     registro: Mutex<Vec<(LinkKey, bool, Arc<AdmissionStats>)>>,
+    direct_p2p_blocked: AtomicBool,
+    direct_p2p_reason: Mutex<Option<String>>,
 }
 
 /// One bridge endpoint shared by all assignments on an agent.
@@ -220,6 +238,7 @@ pub struct Bridge {
     relay: RelayUrl,
     dentro: Arc<IncomingState>,
     pub echo: crate::peer_echo::Echo,
+    pub seed: crate::gguf_seed::GgufSeedHandler,
 }
 
 /// Dropping the assignment guard closes its listeners, interrupts active
@@ -332,19 +351,31 @@ impl Bridge {
             per_mittente: Mutex::new(HashMap::new()),
             rifiutate: AtomicU64::new(0),
             accettate: AtomicU64::new(0),
-            entrate: Mutex::new(HashMap::new()), registro: Mutex::new(Vec::new()),
+            entrate: Mutex::new(HashMap::new()),
+            registro: Mutex::new(Vec::new()),
+            direct_p2p_blocked: AtomicBool::new(false),
+            direct_p2p_reason: Mutex::new(None),
         });
         let echo = crate::peer_echo::Echo::default();
+        let seed = crate::gguf_seed::GgufSeedHandler::default();
         let router = Router::builder(ep)
             .accept(ALPN, Accetta { dentro: dentro.clone() })
             .accept(crate::peer_echo::ALPN, echo.clone())
+            .accept(crate::gguf_seed::ALPN, seed.clone())
             .spawn();
-        Ok(Arc::new(Bridge { router, relay: url, dentro, echo }))
+        Ok(Arc::new(Bridge { router, relay: url, dentro, echo, seed }))
     }
 
     /// Return the public endpoint ID used in the handshake and stage assignments.
     pub fn id(&self) -> String {
         self.router.endpoint().id().to_string()
+    }
+
+    /// Report whether direct P2P hole-punching has failed or lost its path.
+    pub fn direct_p2p_status(&self) -> (bool, Option<String>) {
+        let blocked = self.dentro.direct_p2p_blocked.load(Ordering::Relaxed);
+        let reason = self.dentro.direct_p2p_reason.lock().unwrap().clone();
+        (blocked, reason)
     }
 
     pub async fn probe(&self, request: crate::peer_echo::Request) -> publicompute_proto::node::PeerProbeResult {
@@ -427,6 +458,7 @@ impl Bridge {
             addr: EndpointAddr::from_parts(id, [TransportAddr::Relay(self.relay.clone())]),
             chiave: k,
             conti,
+            dentro: self.dentro.clone(),
             conn: AsyncMutex::new(None),
             chiuso: g.close.subscribe(),
         });
@@ -460,9 +492,71 @@ struct OutgoingLink {
     addr: EndpointAddr,
     chiave: LinkKey,
     conti: Arc<AdmissionStats>,
+    dentro: Arc<IncomingState>,
     conn: AsyncMutex<Option<Connection>>,
     /// Assignment closure also terminates the cached peer connection.
     chiuso: watch::Receiver<bool>,
+}
+
+/// Wait until the peer connection upgrades to a direct UDP path so relay
+/// connections only ever carry signaling/hole-punching traffic.
+async fn wait_for_direct_path(conn: &Connection, timeout: Duration, chiuso: &mut watch::Receiver<bool>) -> Result<(), &'static str> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if percorso(conn) == "direct" {
+            return Ok(());
+        }
+        if *chiuso.borrow() {
+            return Err("assignment closed");
+        }
+        if conn.close_reason().is_some() {
+            return Err("connection closed");
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("direct P2P timeout");
+        }
+        tokio::select! {
+            _ = chiusura(chiuso) => return Err("assignment closed"),
+            _ = conn.closed() => return Err("connection closed"),
+            _ = tokio::time::sleep(remaining.min(Duration::from_millis(50))) => {}
+        }
+    }
+}
+
+/// Record route transitions and abort active forwards if direct UDP drops
+/// continuously beyond the grace period while `direct_only` is enabled.
+async fn monitor_direct_path(
+    conn: &Connection,
+    conti: &AdmissionStats,
+    k: &LinkKey,
+    in_uscita: bool,
+    dentro: &IncomingState,
+) -> String {
+    let grace = DIRECT_LOSS_GRACE.min(dentro.limiti.direct_timeout.max(Duration::from_millis(200)));
+    let mut non_direct_since: Option<Instant> = None;
+    loop {
+        conti.subscribe(conn, k, in_uscita);
+        if dentro.limiti.direct_only {
+            if percorso(conn) == "direct" {
+                non_direct_since = None;
+            } else {
+                let since = *non_direct_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= grace {
+                    dentro.mark_direct_p2p_blocked(DIRECT_P2P_LOST_REASON);
+                    warn!(
+                        chain = %k.chain_id,
+                        epoch = k.epoch,
+                        direction = k.verso.name(),
+                        outgoing = in_uscita,
+                        "bridge: {DIRECT_P2P_LOST_REASON}"
+                    );
+                    return DIRECT_P2P_LOST_REASON.to_string();
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 impl OutgoingLink {
@@ -496,16 +590,46 @@ impl OutgoingLink {
     }
 
     /// Open a peer stream for one accepted TCP connection and send its routing header before copying bytes.
-    async fn servi(&self, tcp: TcpStream, chiuso: watch::Receiver<bool>) {
+    async fn servi(&self, tcp: TcpStream, mut chiuso: watch::Receiver<bool>) {
         let k = &self.chiave;
+        let conn = match tokio::time::timeout(CONNECT_TIMEOUT, self.connessione()).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                warn!(chain = %k.chain_id, direction = k.verso.name(), "bridge: destination unreachable: {e:#}");
+                return; // Dropping the TCP connection prompts the stage to retry.
+            }
+            Err(_) => {
+                warn!(chain = %k.chain_id, direction = k.verso.name(), "bridge: destination unreachable after {} s", CONNECT_TIMEOUT.as_secs());
+                return;
+            }
+        };
+        if self.dentro.limiti.direct_only {
+            // Confirm a direct UDP path before opening any stream so zero stage bytes cross the relay.
+            match wait_for_direct_path(&conn, self.dentro.limiti.direct_timeout, &mut chiuso).await {
+                Ok(()) => self.dentro.clear_direct_p2p_blocked(),
+                Err("direct P2P timeout") => {
+                    self.dentro.mark_direct_p2p_blocked(DIRECT_P2P_FAILED_REASON);
+                    conn.close(VarInt::from_u32(REJECT_RELAY_ONLY), b"direct P2P required");
+                    let mut cached = self.conn.lock().await;
+                    if cached.as_ref().is_some_and(|c| c.stable_id() == conn.stable_id()) {
+                        *cached = None;
+                    }
+                    warn!(chain = %k.chain_id, direction = k.verso.name(), "bridge: direct P2P hole-punching timed out; relay data-plane disabled");
+                    return;
+                }
+                Err(reason) => {
+                    debug!(chain = %k.chain_id, direction = k.verso.name(), "bridge: direct P2P wait aborted: {reason}");
+                    return;
+                }
+            }
+        }
         let aperto = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let conn = self.connessione().await?;
             let (mut send, recv) = conn.open_bi().await.map_err(|e| anyhow!("open stream: {e}"))?;
             send.write_all(&header(k)).await.map_err(|e| anyhow!("stream header: {e}"))?;
-            Ok::<_, anyhow::Error>((conn, send, recv))
+            Ok::<_, anyhow::Error>((send, recv))
         })
         .await;
-        let (conn, send, recv) = match aperto {
+        let (send, recv) = match aperto {
             Ok(Ok(x)) => x,
             Ok(Err(e)) => {
                 warn!(chain = %k.chain_id, direction = k.verso.name(), "bridge: destination unreachable: {e:#}");
@@ -518,7 +642,7 @@ impl OutgoingLink {
         };
         self.conti.stream.fetch_add(1, Ordering::Relaxed);
         self.conti.subscribe(&conn, k, true);
-        if let Err(e) = forward(tcp, send, recv, &self.conti, chiuso).await {
+        if let Err(e) = forward(tcp, send, recv, &self.conti, chiuso, &conn, k, true, &self.dentro).await {
             e.write(k, "outgoing");
         }
     }
@@ -557,9 +681,20 @@ async fn read_header(recv: &mut RecvStream) -> Result<LinkKey> {
     Ok(LinkKey { chain_id: String::from_utf8(id).context("chain_id is not UTF-8")?, epoch, verso })
 }
 
-/// Copy in both directions until both finish or a failure or assignment
-/// closure stops them. Always close the local TCP connection before returning.
-async fn forward(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream, conti: &AdmissionStats, mut chiuso: watch::Receiver<bool>) -> Result<(), Caduta> {
+/// Copy in both directions until both finish or a failure, direct-path loss
+/// or assignment closure stops them. Always close the local TCP connection before returning.
+#[allow(clippy::too_many_arguments)]
+async fn forward(
+    tcp: TcpStream,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    conti: &AdmissionStats,
+    mut chiuso: watch::Receiver<bool>,
+    conn: &Connection,
+    k: &LinkKey,
+    in_uscita: bool,
+    dentro: &IncomingState,
+) -> Result<(), Caduta> {
     let _ = tcp.set_nodelay(true);
     let avviato = std::sync::atomic::AtomicBool::new(false);
     let (mut rd, mut wr) = tcp.into_split();
@@ -592,14 +727,20 @@ async fn forward(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream, con
             }
         }
     };
+    let mut lost_direct = false;
     let esito = tokio::select! {
         r = async { tokio::try_join!(verso_stream, verso_tcp).map(|_| ()) } => r,
         _ = chiusura(&mut chiuso) => Err("assignment closed".to_string()),
+        reason = monitor_direct_path(conn, conti, k, in_uscita, dentro) => {
+            lost_direct = true;
+            Err(reason)
+        }
     };
     if esito.is_err() {
+        let code = if lost_direct { REJECT_RELAY_ONLY } else { CLOSED };
         // Reset the peer's stream immediately so it need not wait for a timeout.
-        let _ = send.reset(VarInt::from_u32(CLOSED));
-        let _ = recv.stop(VarInt::from_u32(CLOSED));
+        let _ = send.reset(VarInt::from_u32(code));
+        let _ = recv.stop(VarInt::from_u32(code));
     }
     esito.map_err(|reason| Caduta { reason, avviato: avviato.load(Ordering::Relaxed) })
 }
@@ -640,6 +781,17 @@ impl IncomingState {
     fn expected_sender(&self, id: &EndpointId) -> bool {
         let e = self.entrate.lock().unwrap();
         e.is_empty() || e.values().any(|x| x.attesi.is_empty() || x.attesi.contains(id))
+    }
+
+    fn mark_direct_p2p_blocked(&self, reason: &str) {
+        self.direct_p2p_blocked.store(true, Ordering::Relaxed);
+        *self.direct_p2p_reason.lock().unwrap() = Some(reason.to_string());
+    }
+
+    fn clear_direct_p2p_blocked(&self) {
+        if self.direct_p2p_blocked.swap(false, Ordering::Relaxed) {
+            *self.direct_p2p_reason.lock().unwrap() = None;
+        }
     }
 }
 
@@ -749,23 +901,28 @@ async fn serve_incoming(dentro: Arc<IncomingState>, conn: Connection, send: Send
         warn!(peer = %da, chain = %k.chain_id, "bridge: rejected stream from a peer outside the chain");
         return rifiuta(send, recv, REJECT_SENDER);
     }
+    if dentro.limiti.direct_only {
+        // Refuse stage forwarding until the peer connection uses a direct UDP path.
+        let mut wait_chiuso = chiuso.clone();
+        match wait_for_direct_path(&conn, dentro.limiti.direct_timeout, &mut wait_chiuso).await {
+            Ok(()) => dentro.clear_direct_p2p_blocked(),
+            Err("direct P2P timeout") => {
+                dentro.mark_direct_p2p_blocked(DIRECT_P2P_FAILED_REASON);
+                warn!(peer = %da, chain = %k.chain_id, direction = k.verso.name(), "bridge: direct P2P hole-punching timed out; rejected relay-only stream");
+                return rifiuta(send, recv, REJECT_RELAY_ONLY);
+            }
+            Err(reason) => {
+                debug!(peer = %da, chain = %k.chain_id, direction = k.verso.name(), "bridge: direct P2P wait aborted: {reason}");
+                return rifiuta(send, recv, CLOSED);
+            }
+        }
+    }
     let tcp = match TcpStream::connect(destinazione).await {
         Ok(t) => t,
         Err(_) => return rifiuta(send, recv, REJECT_STAGE), // If the stage listener is unavailable, reset the stream so the caller can retry.
     };
     conti.stream.fetch_add(1, Ordering::Relaxed);
-    // Monitor the route for the lifetime of this forward to capture the first direct path.
-    let guarda = async {
-        loop {
-            conti.subscribe(&conn, &k, false);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    };
-    let r = tokio::select! {
-        r = forward(tcp, send, recv, &conti, chiuso) => r,
-        _ = guarda => unreachable!(),
-    };
-    if let Err(e) = r {
+    if let Err(e) = forward(tcp, send, recv, &conti, chiuso, &conn, &k, false, &dentro).await {
         e.write(&k, "incoming");
     }
 }
@@ -881,7 +1038,7 @@ pub mod tests {
         assert!(m[0].in_uscita && m[0].stream_aperti == 2, "{m:?}");
         assert_eq!(m[0].byte_inviati, dati.len() as u64 + 4);
         assert_eq!(m[0].byte_ricevuti, dati.len() as u64 + 4);
-        assert!(["direct", "mixed", "relay"].contains(&m[0].percorso.as_str()), "{m:?}");
+        assert_eq!(m[0].percorso, "direct", "{m:?}");
         let mb = b.metrics();
         assert_eq!(mb[0].byte_ricevuti, dati.len() as u64 + 4, "{mb:?}");
         // Dropping the outgoing guard must release its peer connection.
@@ -948,7 +1105,7 @@ pub mod tests {
     async fn per_sender_connection_limit() {
         let (server, url) = relay_di_prova().await;
         let a = ponte_di_prova(&url).await;
-        let b = ponte_con_limiti(&url, BridgeLimits { stream_max: 64, connections_per_peer: 2 }).await;
+        let b = ponte_con_limiti(&url, BridgeLimits { stream_max: 64, connections_per_peer: 2, ..BridgeLimits::default() }).await;
         let dest = eco().await;
         let mut gb = b.guard();
         let mut ga = a.guard();
@@ -979,7 +1136,7 @@ pub mod tests {
     async fn global_stream_limit() {
         let (server, url) = relay_di_prova().await;
         let a = ponte_di_prova(&url).await;
-        let b = ponte_con_limiti(&url, BridgeLimits { stream_max: 2, connections_per_peer: 4 }).await;
+        let b = ponte_con_limiti(&url, BridgeLimits { stream_max: 2, connections_per_peer: 4, ..BridgeLimits::default() }).await;
         let dest = eco().await;
         let mut gb = b.guard();
         b.incoming_with(&mut gb, "c", 1, Direction::Forward, dest, &[a.id()]).unwrap();
@@ -1099,6 +1256,45 @@ pub mod tests {
             a.close().await;
             b.close().await;
         }
+        server.shutdown().await.ok();
+    }
+
+    #[tokio::test]
+    async fn direct_only_rejects_relay_only_link() {
+        assert!(BridgeLimits::default().direct_only);
+        let (server, url) = relay_di_prova().await;
+        let a = ponte_con_limiti(
+            &url,
+            BridgeLimits { direct_only: true, direct_timeout: Duration::ZERO, ..BridgeLimits::default() },
+        )
+        .await;
+        let b = ponte_con_limiti(
+            &url,
+            BridgeLimits { direct_only: true, direct_timeout: Duration::ZERO, ..BridgeLimits::default() },
+        )
+        .await;
+        let dest = eco().await;
+        let mut gb = b.guard();
+        b.incoming(&mut gb, "c", 1, Direction::Forward, dest);
+        let mut ga = a.guard();
+        let locale = a.output(&mut ga, "c", 1, Direction::Forward, &b.id(), &url).await.unwrap();
+
+        let mut s = TcpStream::connect(locale).await.unwrap();
+        let _ = s.write_all(b"ping").await;
+        let mut buf = [0u8; 4];
+        let res = tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf)).await;
+        assert!(!matches!(res, Ok(Ok(_))), "relay-only connection must not forward stage payload when direct_only is true");
+        let (blocked, reason) = a.direct_p2p_status();
+        let (b_blocked, b_reason) = b.direct_p2p_status();
+        assert!(
+            blocked || b_blocked,
+            "expected direct_p2p_blocked on initiator ({blocked:?}, {reason:?}) or acceptor ({b_blocked:?}, {b_reason:?})"
+        );
+        let msg = reason.or(b_reason).expect("direct_p2p_reason must be populated");
+        assert!(msg.contains("Direct P2P"), "unexpected reason: {msg}");
+        drop((ga, gb));
+        a.close().await;
+        b.close().await;
         server.shutdown().await.ok();
     }
 }

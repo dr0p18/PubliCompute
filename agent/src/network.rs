@@ -21,9 +21,12 @@ const FIRST_POST_BLOCK: usize = 512 * 1024;
 const NETWORK_FILE: &str = "network.json";
 const WEEK: u64 = 7 * 24 * 3600;
 // The network standard the coordinator applies to every host that joins a chain.
+#[allow(dead_code)]
 pub const MIN_BANDWIDTH_BPS: u64 = 100_000_000;
+#[allow(dead_code)]
 pub const MAX_RTT_MICROS: u32 = 60_000;
 // A bandwidth measurement older than this no longer counts, as for the coordinator.
+#[allow(dead_code)]
 pub const FRESH_BANDWIDTH_SECS: u64 = 8 * 24 * 3600;
 const JITTER: u64 = 30 * 60;
 const RETRY: u64 = 3600;
@@ -51,6 +54,7 @@ pub struct Reading {
 }
 
 impl Reading {
+    #[allow(dead_code)]
     fn bandwidth_is_fresh(&self, now: u64) -> bool {
         self.bandwidth_measured_at
             .is_some_and(|at| at <= now && now - at <= FRESH_BANDWIDTH_SECS)
@@ -58,6 +62,7 @@ impl Reading {
 
     /// Why this line misses the network standard, if it does. A stale or
     /// missing bandwidth measurement or round trip time proves nothing.
+    #[allow(dead_code)]
     pub fn below_standard(&self, now: u64) -> Option<String> {
         let mut reasons = Vec::new();
         if self.bandwidth_is_fresh(now)
@@ -168,6 +173,7 @@ impl Store {
     }
 
     /// The saved reading, only if its bandwidth measurement is recent enough to trust.
+    #[allow(dead_code)]
     pub fn fresh_bandwidth(&self, now: u64) -> Option<Reading> {
         self.reading().filter(|reading| reading.bandwidth_is_fresh(now))
     }

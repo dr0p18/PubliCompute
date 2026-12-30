@@ -1,21 +1,5 @@
-diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 4f28e9c50ccb8df7e5d36d388e3b68238e9f30ac..b01520a423f3fca5cb21acd76802c2ff3ff3361f 100644
---- a/src/llama-model.cpp
-+++ b/src/llama-model.cpp
-@@ -3605,6 +3605,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
-                         }
-                     }
- 
-+                    // A stage only caches the layers it serves. The MTP context of a tail holds the draft block instead.
-+                    if (stage_partial() && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
-+                        filter = [this, filter](int32_t il) { return stage_has_layer(il) && (!filter || filter(il)); };
-+                    }
-+
-                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
-                         GGML_ASSERT(hparams.is_swa_any());
- 
 diff --git a/src/llama.cpp b/src/llama.cpp
-index cfdc2522358169d9e0cb44b9f4051336e165d1a6..d3b15b3b19cbfc5229aad01c124e0b287d42d5d7 100644
+index cfdc252..d3b15b3 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
 @@ -362,12 +362,44 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
@@ -66,7 +50,7 @@ index cfdc2522358169d9e0cb44b9f4051336e165d1a6..d3b15b3b19cbfc5229aad01c124e0b28
                      if (!model->stage_tail()) {
                          throw std::runtime_error("only the tail can load MTP weights");
 diff --git a/src/models/llama.cpp b/src/models/llama.cpp
-index 8e1dbed9026cf97f838dd144459492ae865c7196..24237b49ba2f91dcbbe5c950c02f290a61bc0fef 100644
+index aecf8a9..5ed6637 100644
 --- a/src/models/llama.cpp
 +++ b/src/models/llama.cpp
 @@ -123,7 +123,9 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
@@ -107,7 +91,7 @@ index 8e1dbed9026cf97f838dd144459492ae865c7196..24237b49ba2f91dcbbe5c950c02f290a
              model.output_norm, NULL,
              LLM_NORM_RMS, -1);
 diff --git a/tools/publicompute-stage-test/stage-test.cpp b/tools/publicompute-stage-test/stage-test.cpp
-index d147fad6603d5127b69a860de0d7328a7fd2d397..36b69197d2de9774bf13554a6ca32bd452a28ac1 100644
+index d147fad..36b6919 100644
 --- a/tools/publicompute-stage-test/stage-test.cpp
 +++ b/tools/publicompute-stage-test/stage-test.cpp
 @@ -2,6 +2,7 @@

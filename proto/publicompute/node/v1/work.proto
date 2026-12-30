@@ -1,7 +1,5 @@
-// Offers and renewals travel on the control stream. Requests and results
-// travel on one work stream per lease. Request IDs are scoped to their lease.
-// Keep customer metadata out of these messages and encode verification
-// requests the same way as ordinary work unless assigning a verifier task.
+// Offers and renewals travel on the control stream. Encrypted room turns and
+// responses travel on one work stream per lease. Request IDs are scoped to their lease.
 syntax = "proto3";
 
 package publicompute.node.v1;
@@ -26,21 +24,9 @@ message Lease {
 message WorkOffer {
   Lease lease = 1;
   publicompute.common.v1.ModelRef model = 2;
-  // Settings for the token probability commitment included in each result.
-  LogicParams logic = 3;
-  // Offered payment lets the host compare earnings with its operating cost.
-  PayoutRate payout = 4;
   oneof task {
-    BatchTask batch = 10;
-    ChatTask chat = 11;
-    VerifyTask verify = 12;
     RoomTurn room_turn = 13;
   }
-}
-
-message PayoutRate {
-  publicompute.common.v1.Money per_million_input_tokens = 1;
-  publicompute.common.v1.Money per_million_output_tokens = 2;
 }
 
 // Send a Heartbeat listing the lease after LeaseAccept. Open the work
@@ -140,24 +126,7 @@ enum LeaseRevokeReason {
   LEASE_REVOKE_REASON_WORK_DEADLINE = 6;
 }
 
-// Batch, chat, and verification tasks.
-
-// One schedulable block of requests from a batch job.
-message BatchTask {
-  repeated InferenceRequest requests = 1;
-}
-
-// One streamed chat response assigned under a single lease.
-message ChatTask {
-  InferenceRequest request = 1;
-  // Stable trace ID across lease attempts. The work stream still uses an opaque request_id.
-  string chat_id = 2;
-  // Opaque owner tag scoped to this chain epoch. Only the head uses it.
-  bytes affinity_owner = 3;
-  bool member_seat = 4;
-  // Chain-scoped member tag for grace, independent of the chat account.
-  bytes member_key = 5;
-}
+// End-to-end encrypted room turns.
 
 // One end-to-end encrypted turn of a private room. The offer carries no
 // request: the encrypted input follows on the work stream, so the coordinator
@@ -166,55 +135,9 @@ message RoomTurn {
   // Exact signed bytes. Re-serializing them would break the signature.
   bytes grant = 1;
   bytes signature = 2;
-  // Same scheduler tags as ChatTask, kept outside the grant that clients see.
+  // Opaque scheduler tags kept outside the grant that clients see.
   bytes affinity_owner = 3;
   bytes member_key = 4;
-}
-
-message InferenceRequest {
-  string request_id = 1;
-  // Apply the chat template stored with the referenced weights.
-  repeated ChatMessage messages = 2;
-  SamplingParams sampling = 3;
-}
-
-message ChatMessage {
-  ChatRole role = 1;
-  string content = 2;
-}
-
-enum ChatRole {
-  CHAT_ROLE_UNSPECIFIED = 0;
-  CHAT_ROLE_SYSTEM = 1;
-  CHAT_ROLE_USER = 2;
-  CHAT_ROLE_ASSISTANT = 3;
-}
-
-message SamplingParams {
-  float temperature = 1;
-  float top_p = 2;
-  uint32 top_k = 3;
-  uint32 max_tokens = 4;
-  // Set by the coordinator to make verification repeatable.
-  uint64 seed = 5;
-  repeated string stop = 6;
-}
-
-message LogicParams {
-  uint32 format_version = 1;
-  // Number of candidate token probabilities to record per position.
-  uint32 top_k = 2;
-}
-
-// To spot-check an answer, prefill the prompt and the supplied response
-// together, then recompute probabilities at the requested positions.
-message VerifyTask {
-  string verify_id = 1;
-  InferenceRequest request = 2;
-  repeated uint32 output_token_ids = 3;
-  // Index into output_token_ids for each position to verify.
-  repeated uint32 positions = 4;
-  uint32 top_k = 5;
 }
 
 // Each lease has one bidirectional QUIC work stream opened by the node.
@@ -222,14 +145,9 @@ message VerifyTask {
 message WorkStreamNodeMessage {
   oneof body {
     WorkStreamOpen open = 1;
-    TokenDelta token_delta = 2;
-    RequestResult request_result = 3;
-    VerifyResult verify_result = 4;
     // Marks the end of request delivery for this lease.
     LeaseComplete lease_complete = 5;
     publicompute.common.v1.SlotTaken slot_taken = 6;
-    // The next three are valid only on a room lease, which never carries
-    // token deltas or plaintext results.
     RoomReady room_ready = 7;
     RoomRecord room_record = 8;
     RoomEnd room_end = 9;
@@ -238,10 +156,8 @@ message WorkStreamNodeMessage {
 
 message WorkStreamCoordinatorMessage {
   oneof body {
-    ResultAck result_ack = 1;
     // Stop generation for this request without canceling other work on the lease.
     CancelRequest cancel_request = 2;
-    // Valid only on a room lease.
     RoomInput room_input = 3;
   }
 }
@@ -278,108 +194,10 @@ message RoomEnd {
   Usage usage = 4;
 }
 
-// A streamed fragment. RequestResult still carries the complete response and commitment.
-message TokenDelta {
-  string request_id = 1;
-  // Zero-based token offset in the response.
-  uint32 index = 2;
-  string text = 3;
-  repeated uint32 token_ids = 4;
-}
-
-message RequestResult {
-  string request_id = 1;
-  oneof outcome {
-    Completion completion = 2;
-    RequestFailure failure = 3;
-  }
-}
-
-message Completion {
-  string text = 1;
-  // Used for verification and to count billable tokens.
-  repeated uint32 token_ids = 2;
-  FinishReason finish_reason = 3;
-  Usage usage = 4;
-  // Results without a commitment are rejected.
-  LogicCommitment logic = 5;
-  // SHA-256 of templated prompt tokens in order as little-endian uint32 values.
-  // This lets verification detect a different tokenized prompt.
-  bytes prompt_tokens_sha256 = 6;
-  Timing timing = 7;
-  publicompute.common.v1.SlotReport slot_report = 8;
-}
-
-enum FinishReason {
-  FINISH_REASON_UNSPECIFIED = 0;
-  FINISH_REASON_STOP = 1;
-  FINISH_REASON_LENGTH = 2;
-  FINISH_REASON_CANCELLED = 3;
-}
-
 message Usage {
   uint32 prompt_tokens = 1;
   uint32 completion_tokens = 2;
   uint32 cached_prompt_tokens = 3;
-}
-
-message Timing {
-  google.protobuf.Duration prefill = 1;
-  google.protobuf.Duration generation = 2;
-}
-
-// The work protocol carries the commitment as opaque bytes. The verifier
-// selects the record layout by format_version. See agent/src/logic.rs for
-// the encoding of per-token log probabilities.
-message LogicCommitment {
-  uint32 format_version = 1;
-  bytes data = 2;
-  // IDs or scores were incomplete, so this commitment cannot be verified.
-  bool verification_incomplete = 3;
-}
-
-message RequestFailure {
-  RequestFailureCode code = 1;
-  string detail = 2;
-}
-
-enum RequestFailureCode {
-  REQUEST_FAILURE_CODE_UNSPECIFIED = 0;
-  REQUEST_FAILURE_CODE_CONTEXT_TOO_LONG = 1;
-  REQUEST_FAILURE_CODE_ENGINE_ERROR = 2;
-  REQUEST_FAILURE_CODE_OUT_OF_MEMORY = 3;
-  REQUEST_FAILURE_CODE_INVALID_REQUEST = 4;
-  REQUEST_FAILURE_CODE_CAPACITY_UNAVAILABLE = 5;
-}
-
-message VerifyResult {
-  string verify_id = 1;
-  repeated PositionLogprobs positions = 2;
-  bytes prompt_tokens_sha256 = 3;
-  // Count produced by the verifier for comparison with usage.prompt_tokens
-  // on the result under review. Zero leaves the count unchecked.
-  uint32 prompt_tokens = 4;
-}
-
-message PositionLogprobs {
-  uint32 position = 1;
-  // Highest probability first.
-  repeated TokenLogprob top = 2;
-  // Probability of the actual sampled token in log space.
-  float chosen_logprob = 3;
-}
-
-message TokenLogprob {
-  uint32 token_id = 1;
-  float logprob = 2;
-}
-
-message ResultAck {
-  string request_id = 1;
-  // A malformed result or missing commitment fails initial acceptance. Spot
-  // checks report their outcome separately.
-  bool accepted = 2;
-  string reason = 3;
 }
 
 message CancelRequest {

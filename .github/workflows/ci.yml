@@ -33,7 +33,7 @@ jobs:
           # Local network tests can time out on a loaded machine.
           RUST_TEST_THREADS: "2"
         run: cargo test --locked -p publicompute-stage --no-default-features
-      - name: Check shell syntax
+      - name: Check shell syntax and installer scripts
         # One file per call: extra file names would be read as script arguments.
         run: |
           for script in engine/source.sh tools/pacchetto/build-linux.sh tools/pacchetto/prova-pacchetto.sh; do
@@ -42,3 +42,8 @@ jobs:
           for script in install.sh tools/install/*.sh tools/pacchetto/firma.sh; do
             sh -n "$script"
           done
+          python3 -B -m unittest tools/install/test_windows_wsl2.py
+      - name: Check codebase tree map
+        run: |
+          python3 -B tools/docmap/generate.py --check --check-fresh
+          python3 -B -m unittest tools/docmap/test_generate.py

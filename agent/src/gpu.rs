@@ -4,8 +4,10 @@
 //! The coordinator receives only card names and numeric samples.
 
 use std::{
+    collections::HashMap,
+    path::Path,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -178,6 +180,65 @@ pub async fn stable_vram_baseline(uuid: Option<&str>) -> Option<u64> {
         previous = current;
     }
     None
+}
+
+const PCIE_H2D_MIN_BYTES_PER_SEC: u64 = 500_000_000;
+const PCIE_H2D_MAX_BYTES_PER_SEC: u64 = 256_000_000_000;
+const PCIE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+static PCIE_H2D_CACHE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+/// Parse the first trimmed line of `stage_bin probe-pcie` stdout as bytes/sec,
+/// clamping values outside `[500_000_000, 256_000_000_000]` to `0`.
+pub fn parse_pcie_probe_output(stdout: &str) -> u64 {
+    stdout
+        .lines()
+        .next()
+        .and_then(|line| line.trim().parse::<u64>().ok())
+        .filter(|bw| (PCIE_H2D_MIN_BYTES_PER_SEC..=PCIE_H2D_MAX_BYTES_PER_SEC).contains(bw))
+        .unwrap_or(0)
+}
+
+/// Probe host-to-device PCIe bandwidth using `stage_bin probe-pcie`, caching
+/// successful results per GPU UUID for the lifetime of the agent process.
+/// Returns `0` on missing binary, error, or timeout without failing startup.
+pub async fn probe_pcie_h2d_bandwidth(stage_bin: &Path, uuid: Option<&str>) -> u64 {
+    if !stage_bin.exists() {
+        return 0;
+    }
+    let key = uuid.unwrap_or("");
+    let cache = PCIE_H2D_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap().get(key) {
+        return cached;
+    }
+    let mut command = Command::new(stage_bin);
+    command
+        .arg("probe-pcie")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(u) = uuid {
+        command.env("CUDA_VISIBLE_DEVICES", u);
+    }
+    let output = match tokio::time::timeout(PCIE_PROBE_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => output,
+        Ok(Ok(output)) => {
+            debug!(status = %output.status, "stage_bin probe-pcie failed");
+            return 0;
+        }
+        Ok(Err(e)) => {
+            debug!("stage_bin probe-pcie: {e}");
+            return 0;
+        }
+        Err(_) => {
+            debug!("stage_bin probe-pcie timed out");
+            return 0;
+        }
+    };
+    let bw = parse_pcie_probe_output(&String::from_utf8_lossy(&output.stdout));
+    if bw > 0 {
+        cache.lock().unwrap().insert(key.to_owned(), bw);
+    }
+    bw
 }
 
 pub fn select_stage_vram(
@@ -418,40 +479,16 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_telemetry_during_inference_does_not_lose_gpu() {
-        use crate::engine::{mock::MockEngine, progress::Phase, Limits};
-
         let mut monitor = Monitor::default();
         let cards = interpreta("A, 8192, 0, 0, 40, 20, 555, GPU-a");
         monitor.sample(Ok(&cards), |_| async { false }).await;
-        let second = Duration::from_secs(1);
-        let engine = MockEngine {
-            per_token_delay: Duration::from_millis(10),
-            cheat: false,
-            hang: Default::default(),
-            limits: Limits {
-                prefill_stall: second, decode_stall: second, request_max: second,
-                call_timeout: second, step_timeout: second, probe_timeout: second,
-            },
-            progress: Default::default(),
-        };
-        let request = Default::default();
-        let inference = engine.generate(&request, 1);
-        tokio::pin!(inference);
-        tokio::select! {
-            biased;
-            _ = &mut inference => panic!("expected inference in progress"),
-            _ = async {
-                assert_eq!(engine.progress.snapshot().phase, Phase::Decode);
-                for _ in 0..6 {
-                    monitor.sample(Err(ReadFailure::Timeout), |uuid| async move {
-                        uuid.as_deref() == Some("GPU-a")
-                    }).await;
-                }
-            } => {}
+        for _ in 0..6 {
+            monitor.sample(Err(ReadFailure::Timeout), |uuid| async move {
+                uuid.as_deref() == Some("GPU-a")
+            }).await;
         }
         assert_eq!(monitor.state.device, Device::Ready("GPU-a".into()));
         assert_eq!(monitor.state.loss_generation, 0);
-        assert!(inference.await.is_ok());
     }
 
     #[test]
@@ -501,6 +538,18 @@ mod tests {
         assert_eq!(select_stage_vram(None, Some(10), Some(20), 11), 0);
         assert_eq!(select_stage_vram(None, Some(20), Some(10), 0), 0);
         assert_eq!(select_stage_vram(None, None, Some(20), 10), 0);
+    }
+
+    #[test]
+    fn parses_pcie_probe_output_with_bounds() {
+        assert_eq!(parse_pcie_probe_output(""), 0);
+        assert_eq!(parse_pcie_probe_output("not-a-number\n"), 0);
+        assert_eq!(parse_pcie_probe_output("-100\n"), 0);
+        assert_eq!(parse_pcie_probe_output("499999999\n"), 0);
+        assert_eq!(parse_pcie_probe_output("500000000\n"), 500_000_000);
+        assert_eq!(parse_pcie_probe_output("  24500000000  \nignored line\n"), 24_500_000_000);
+        assert_eq!(parse_pcie_probe_output("256000000000"), 256_000_000_000);
+        assert_eq!(parse_pcie_probe_output("256000000001\n"), 0);
     }
 
     #[test]

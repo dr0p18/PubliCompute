@@ -1,0 +1,7 @@
+{
+  "version": "pc-gguf-merkle-v1",
+  "chunk_size": 16,
+  "tensor1_root": "65c4f33bc13a35d2c7badb64dd30ff4e6c6a9ba6cacc6478b488ddb251dfa073",
+  "tensor2_root": "b0d945bbd25c74346c06d16dcb07e3677ee8c1e2d92a296db403361542e6344b",
+  "merkle_root": "51dc8bfdfb10d1dee3321288f883d2cb5d5a37a817c7743ec11eecb1461be36d"
+}

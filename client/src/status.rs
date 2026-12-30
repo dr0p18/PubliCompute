@@ -1,5 +1,5 @@
-//! Decode the subset of the agent's status that the client displays.
-//! Unknown fields can be ignored because the summary only uses local fields.
+//! Deserializes agent status snapshots and maps health, room, and download state
+//! to prioritized status lines and tones. Unknown fields are ignored.
 
 use serde::Deserialize;
 
@@ -9,8 +9,6 @@ use crate::chat::terminal::single_line;
 pub struct Preference {
     #[serde(default)]
     pub mode: String,
-    pub model: Option<String>,
-    pub quant: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -97,13 +95,21 @@ impl RoomLimits {
 
     pub fn estimate_text(&self) -> String {
         if self.est_tok_s_one_user > 0.0 && self.est_tok_s_full > 0.0 {
-            format!(
-                "{:.1} tok/s with one user, {:.1} tok/s each with every seat taken",
-                self.est_tok_s_one_user, self.est_tok_s_full
-            )
+            format_estimate(self.est_tok_s_one_user, self.est_tok_s_full)
         } else {
             "n/a".into()
         }
+    }
+}
+
+pub(crate) fn format_estimate(one: f32, full: f32) -> String {
+    if one <= 0.0 {
+        return "n/a".into();
+    }
+    if full <= 0.0 || (one - full).abs() < 0.05 {
+        format!("{one:.1} tok/s per user")
+    } else {
+        format!("{one:.1} tok/s solo, {full:.1} tok/s per user when full")
     }
 }
 
@@ -124,12 +130,16 @@ pub struct Network {
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
-pub struct Download {
-    id: String,
-    state: String,
-    bytes: u64,
-    total_bytes: u64,
-    error: Option<String>,
+pub struct BackgroundDownload {
+    pub model_id: String,
+    pub bytes: u64,
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub paused_for_inference: bool,
+}
+
+fn default_download_policy() -> String {
+    "slice".into()
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -157,6 +167,10 @@ pub(crate) struct CacheEntry {
     pub active: bool,
     #[serde(default)]
     pub recorded: bool,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub cached_stages: usize,
 }
 
 pub(crate) fn gib(bytes: u64) -> f64 {
@@ -167,6 +181,10 @@ pub(crate) fn gib(bytes: u64) -> f64 {
 pub struct Status {
     #[serde(default)]
     pub version: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default = "default_download_policy")]
+    pub download_policy: String,
     pub connected: bool,
     pub update_required: Option<String>,
     #[serde(default)]
@@ -176,34 +194,120 @@ pub struct Status {
     pub preference: Preference,
     #[serde(default)]
     pub engine: String,
+    #[serde(default)]
     pub loaded_model: Option<String>,
-    pub loaded_quant: Option<String>,
-    // Verified local weights; in chain mode loaded_model waits for a stage.
-    #[serde(default)]
-    pub weights_model: Option<String>,
-    #[serde(default)]
-    pub weights_quant: Option<String>,
-    pub weights_sha256: Option<String>,
-    pub download: Option<Download>,
     #[serde(default)]
     pub custom_download: Option<CustomDownload>,
     #[serde(default)]
+    pub background_download: Option<BackgroundDownload>,
+    #[serde(default)]
     pub pending_custom_cleanup: Vec<CacheEntry>,
+    #[serde(default)]
+    pub custom_cache: Vec<CacheEntry>,
+    #[serde(default)]
     pub model_error: Option<String>,
     #[serde(default)]
     pub active_leases: u32,
+    #[serde(default)]
     pub chain_id: Option<String>,
+    #[serde(default)]
     pub gpu: Option<Gpu>,
     #[serde(default)]
     pub gpu_lost: bool,
+    #[serde(default)]
     pub contribution: Option<Contribution>,
+    #[serde(default)]
     pub summary: Option<Summary>,
+    #[serde(default)]
     pub network: Option<Network>,
+    #[serde(default)]
+    pub nat_class: Option<String>,
+    #[serde(default)]
+    pub direct_p2p_blocked: bool,
+    #[serde(default)]
+    pub direct_p2p_reason: Option<String>,
 }
 
 impl Status {
     pub fn in_custom_room(&self) -> bool {
         self.contribution.as_ref().is_some_and(|c| c.effective_mode == "custom")
+    }
+
+    pub fn is_lucky(&self) -> bool {
+        self.preference.mode == "lucky"
+            || self.contribution.as_ref().is_some_and(|c| c.effective_mode == "lucky")
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        if self.in_custom_room() {
+            "Room (E2E)"
+        } else if self.is_lucky() {
+            "I feel lucky"
+        } else {
+            "Idle"
+        }
+    }
+
+    pub fn is_idle_for_welcome(&self) -> bool {
+        (self.preference.mode.is_empty() || self.preference.mode == "idle")
+            && self.chain_id.is_none()
+            && !self.in_custom_room()
+            && self.custom_download.is_none()
+            && self.contribution.as_ref().is_none_or(|c| c.serving.is_none() && c.room_id.is_none())
+    }
+
+    pub fn direct_p2p_warning(&self) -> Option<String> {
+        if !self.direct_p2p_blocked && self.nat_class.as_deref() != Some("blocked") {
+            return None;
+        }
+        // Surface the agent's concrete probe failure when available; otherwise explain the relay-free constraint.
+        let reason = self
+            .direct_p2p_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| single_line(s).into_owned());
+        Some(reason.unwrap_or_else(|| {
+            "Direct P2P (UDP hole-punching) failed — relay data-plane is disabled, so this node cannot join Chains."
+                .into()
+        }))
+    }
+
+    pub fn readiness_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.gpu_lost || self.gpu.is_none() {
+            warnings.push("GPU unavailable — check NVIDIA driver".into());
+        }
+        if let Some(n) = &self.network {
+            if (n.download_bits_per_sec > 0 || n.upload_bits_per_sec > 0)
+                && (n.download_bits_per_sec < 100_000_000 || n.upload_bits_per_sec < 100_000_000)
+            {
+                warnings.push(format!(
+                    "Network below standard ({:.0}/{:.0} Mbit/s; 100/100 Mbit/s recommended for fast chains)",
+                    n.download_bits_per_sec as f64 / 1e6,
+                    n.upload_bits_per_sec as f64 / 1e6,
+                ));
+            }
+            if let Some(us) = n.coordinator_rtt_micros {
+                if us > 60_000 {
+                    warnings.push(format!(
+                        "High latency to coordinator ({:.0} ms; <= 60 ms recommended)",
+                        f64::from(us) / 1000.0,
+                    ));
+                }
+            }
+        }
+        warnings
+    }
+
+    pub fn background_download_line(&self) -> Option<String> {
+        let b = self.background_download.as_ref()?;
+        let paused = if b.paused_for_inference { " (paused during inference)" } else { "" };
+        Some(format!(
+            "background download: {} {}{paused}",
+            single_line(&b.model_id),
+            download_progress(b.bytes, b.total_bytes),
+        ))
     }
 
     pub fn update_message(&self) -> Option<String> {
@@ -215,8 +319,7 @@ impl Status {
         Some(format!("Update available: {} — run publicompute update", single_line(version)))
     }
 
-    /// The release `publicompute update` installs. A blocked agent has no newest release, only the
-    /// coordinator's message, which ends with the release it accepts.
+    /// Release `publicompute update` installs; falls back to trailing semver in `update_required`.
     pub fn update_target(&self) -> Option<String> {
         if let Some(version) = &self.update_available {
             return Some(version.clone());
@@ -229,31 +332,10 @@ impl Status {
         })
     }
 
-    pub fn download_line(&self) -> Option<String> {
-        let d = self.download.as_ref()?;
-        let id = single_line(&d.id);
-        Some(match d.state.as_str() {
-            "failed" => format!("! download: {id} failed: {}", single_line(d.error.as_deref().unwrap_or("unknown error"))),
-            "switching" => format!("switching to {id} after current work finishes"),
-            _ => {
-                let verification = if d.state == "verifying" { " (verifying)" } else { "" };
-                format!("download: {id} {}{verification}", download_progress(d.bytes, d.total_bytes))
-            }
-        })
-    }
-
     fn custom_download_line(&self) -> Option<String> {
         let d = self.custom_download.as_ref()?;
         Some(format!("custom download: {} {}", single_line(&d.model_id), download_progress(d.bytes, d.total_bytes)))
     }
-
-    pub fn mirrors_custom_download(&self) -> bool {
-        self.download.as_ref().zip(self.custom_download.as_ref()).is_some_and(|(standard, custom)| {
-            standard.state == "downloading" && standard.id == custom.model_id
-                && standard.bytes == custom.bytes && standard.total_bytes == custom.total_bytes
-        })
-    }
-
 }
 
 fn download_progress(bytes: u64, total_bytes: u64) -> String {
@@ -279,7 +361,14 @@ pub const GPU_LOST: &str = "GPU not available: check the driver, then sudo syste
 
 pub fn status_text(status: &Status, now: u64) -> String {
     let (line, tone) = status_line(status);
-    let mut text = if tone == Tone::Warn { format!("! {line}") } else { line };
+    let mut text = if tone == Tone::Warn { format!("! {line}") } else { line.clone() };
+    if let Some(warning) = status.direct_p2p_warning() {
+        if line == warning {
+            text.push_str("\nDirect P2P: blocked");
+        } else {
+            text.push_str(&format!("\n! Direct P2P: blocked — {warning}"));
+        }
+    }
     if status.in_custom_room() {
         if let Some(c) = &status.contribution {
             if let Some(chains) = c.room_chains_text() {
@@ -290,11 +379,11 @@ pub fn status_text(status: &Status, now: u64) -> String {
             }
         }
     }
-    if let Some(detail) = status.download_line().filter(|_| !status.mirrors_custom_download()) {
+    if let Some(detail) = status.custom_download_line() {
         text.push('\n');
         text.push_str(&detail);
     }
-    if let Some(detail) = status.custom_download_line() {
+    if let Some(detail) = status.background_download_line() {
         text.push('\n');
         text.push_str(&detail);
     }
@@ -327,13 +416,13 @@ pub fn status_text(status: &Status, now: u64) -> String {
     text
 }
 
+// Priority: update > GPU lost > weights/boot > offline > quarantine > pause > recover > direct P2P blocked > busy > room/seat.
 pub fn status_line(s: &Status) -> (String, Tone) {
     use Tone::*;
     if let Some(message) = s.update_message() {
         return (message, Warn);
     }
     let loaded = single_line(s.loaded_model.as_deref().unwrap_or("the model"));
-    let chosen = s.preference.model.as_deref().map_or_else(|| loaded.clone(), single_line);
     if s.gpu_lost {
         return (GPU_LOST.into(), Warn);
     }
@@ -344,7 +433,7 @@ pub fn status_line(s: &Status) -> (String, Tone) {
         return ("Model weights unavailable".into(), Warn);
     }
     if s.engine == "starting" {
-        return (format!("Starting {chosen}"), Plain);
+        return (format!("Starting {loaded}"), Plain);
     }
     if !s.connected {
         return ("Not connected to the coordinator — retrying".into(), Warn);
@@ -358,11 +447,18 @@ pub fn status_line(s: &Status) -> (String, Tone) {
     if s.engine == "recovering" {
         return ("Recovering the engine".into(), Warn);
     }
+    // Surface blocked direct P2P before seat/room details so users immediately see why joins fail.
+    if let Some(warning) = s.direct_p2p_warning() {
+        return (warning, Warn);
+    }
     let Some(c) = &s.contribution else {
-        if s.preference.mode == "free" {
-            return ("Free card — waiting for work".into(), Plain);
+        if s.is_lucky() {
+            return ("I feel lucky — waiting for a chain missing a GPU".into(), Plain);
         }
-        return (format!("Serving {loaded}"), Plain);
+        return match s.loaded_model.as_deref() {
+            Some(model) => (format!("Serving {}", single_line(model)), Plain),
+            None => ("Idle — join a room or choose I feel lucky".into(), Plain),
+        };
     };
     let serving = c.serving.as_deref().map_or_else(|| loaded.clone(), single_line);
     let reason = c.reason.strip_prefix("FREE_SEAT_REASON_").unwrap_or(&c.reason);
@@ -391,37 +487,30 @@ pub fn status_line(s: &Status) -> (String, Tone) {
         return (format!("Free seat active on {serving}{chain}"), Good);
     }
     match reason {
-        "WARMING_UP" => (format!("Starting {serving} — free seat shortly"), Plain),
-        "MODE_FREE" if s.preference.mode == "free" => match c.serving.as_deref() {
-            Some(model) => (format!("Free card — serving {}", single_line(model)), Good),
-            None => ("Free card — waiting for work".into(), Plain),
-        },
-        "MODE_FREE" => (format!("Free card (automatic) — back to use at the next chat on {chosen}"), Plain),
         "NOT_PLACED" => (
-            detail_or(&c.detail, format!("Serving {serving}. The card was not placed in a chain of {chosen}")),
+            detail_or(&c.detail, format!("Serving {serving}. The card was not placed in a chain")),
             Plain,
         ),
-        "UNVERIFIED" => ("Serving, checks in progress — free seat after the first checks".into(), Plain),
-        "BELOW_QUALITY" => (format!("Serving below the speed threshold — no free seat on {chosen}"), Warn),
-        "NO_ACCOUNT" => ("Card without a linked user — link your user on the site".into(), Warn),
-        "MODEL_MISSING" => (format!("{chosen} is not installed on this PC"), Warn),
-        "SUSPENDED" => ("Free seat suspended for 24 h after abrupt exits".into(), Warn),
         // The coordinator explains these with live numbers, so its text wins over ours.
-        "WAITING_PEERS" => (detail_or(&c.detail, format!("Waiting for other cards to form a chain of {chosen}")), Plain),
-        "CHAIN_FULL" => (detail_or(&c.detail, format!("The chains of {chosen} are full — waiting for a seat")), Plain),
+        "WAITING_PEERS" => (detail_or(&c.detail, format!("Waiting for other cards to form a chain of {serving}")), Plain),
+        "CHAIN_FULL" => (detail_or(&c.detail, format!("The chains of {serving} are full — waiting for a seat")), Plain),
         "NETWORK_BELOW_STANDARD" => (
             detail_or(&c.detail, "Network below the chain standard (100 Mbit/s each way, 60 ms)".into()),
             Warn,
         ),
-        "VRAM_TOO_SMALL" => (detail_or(&c.detail, format!("This card cannot hold a stage of {chosen}")), Warn),
+        "VRAM_TOO_SMALL" => (detail_or(&c.detail, format!("This card cannot hold a stage of {serving}")), Warn),
         "INSUFFICIENT_RAM" => (
-            detail_or(&c.detail, format!("Not enough RAM on this PC to run the first stage of {chosen}")),
+            detail_or(&c.detail, format!("Not enough RAM on this PC to run the first stage of {serving}")),
             Warn,
         ),
         "NAT_BLOCKED" => (
             detail_or(&c.detail, "The router blocks incoming connections — the card cannot join a chain".into()),
             Warn,
         ),
+        _ if s.is_lucky() => match c.serving.as_deref() {
+            Some(model) => (format!("I feel lucky — {}", detail_or(&c.detail, format!("serving {}", single_line(model)))), Plain),
+            None => ("I feel lucky — waiting for a chain missing a GPU".into(), Plain),
+        },
         // A reason newer than this client: the detail is the only explanation we have.
         _ => (detail_or(&c.detail, format!("Serving {serving}")), Plain),
     }
@@ -461,10 +550,9 @@ mod tests {
     }
 
     #[test]
-    fn custom_progress_is_indeterminate_and_only_rendered_once_when_mirrored() {
-        let mut status: Status = serde_json::from_value(json!({
+    fn custom_progress_is_indeterminate_and_shows_cleanup_notice() {
+        let status: Status = serde_json::from_value(json!({
             "connected": true, "paused": false,
-            "download": {"id":"custom-1", "state":"downloading", "bytes":1073741824, "total_bytes":0},
             "custom_download": {"model_id":"custom-1", "bytes":1073741824, "total_bytes":0},
             "pending_custom_cleanup": [{
                 "model_fp":"1234567890abcdef", "model_id":"custom-1", "repo":"org/repo",
@@ -472,15 +560,7 @@ mod tests {
             }]
         })).unwrap();
         let text = status_text(&status, 0);
-        assert_eq!(text.matches("download:").count(), 1);
         assert!(text.contains("custom download: custom-1 1.0 GiB downloaded (total unknown)"));
         assert!(text.contains("custom files awaiting cleanup: 1. Run publicompute custom clean"));
-
-        let standard = status.download.as_mut().unwrap();
-        standard.id = "qwen4-35b-a3b".into();
-        standard.total_bytes = 8 << 30;
-        let text = status_text(&status, 0);
-        assert_eq!(text.matches("download:").count(), 2);
-        assert!(text.contains("download: qwen4-35b-a3b 1.0/8.0 GiB"));
     }
 }

@@ -39,9 +39,6 @@ message EnrollBegin {
   bytes hardware_fingerprint = 5;
   // Set when requesting TPM-backed enrollment.
   TpmIdentity tpm = 6;
-  // Secret that associates the node with an owner. An empty token creates a
-  // separate anonymous owner. Keep the token out of logs.
-  string owner_token = 7;
 }
 
 message TpmIdentity {

@@ -10,25 +10,19 @@ set -eu
 MIN_DRIVER=535
 MIN_DRIVER_BLACKWELL=570
 
-# Keep the link code out of the environment inherited by child processes.
-unset link_code
-link_code=${PUBLICOMPUTE_LINK_CODE:-}
-unset PUBLICOMPUTE_LINK_CODE
-
+# Keep the privileged phase inline so piped installation works without a script file.
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
-relink=0
 allow_downgrade=0
 region=${PUBLICOMPUTE_REGION:-EU}
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --relink) relink=1 ;;
         --allow-downgrade) allow_downgrade=1 ;;
         --region)
             [ "$#" -ge 2 ] || fail '--region requires a value.'
             shift
             region=$1 ;;
-        *) fail 'Usage: install.sh [--relink] [--allow-downgrade] [--region REGION]' ;;
+        *) fail 'Usage: install.sh [--allow-downgrade] [--region REGION]' ;;
     esac
     shift
 done
@@ -59,10 +53,7 @@ if [ "$(id -u)" -ne 0 ]; then
     sudo -v || fail 'Administrator privileges are required.'
 fi
 
-# Read interactive input from the terminal because stdin may carry the installer.
-link_file=
 root_pid=
-trap '[ -z "$link_file" ] || rm -f -- "$link_file"' 0
 interrupt() {
     trap '' HUP INT TERM
     if [ -n "$root_pid" ]; then
@@ -72,13 +63,8 @@ interrupt() {
     exit 130
 }
 trap interrupt HUP INT TERM
-if [ -n "$link_code" ]; then
-    link_file=$(umask 077; mktemp)
-    printf '%s\n' "$link_code" > "$link_file"
-    unset link_code
-fi
 
-default_version=0.5.0
+default_version=0.6.0
 version=${PUBLICOMPUTE_VERSION:-$default_version}
 case "$version" in
     ''|*[!A-Za-z0-9._-]*) fail 'Invalid package version.' ;;
@@ -97,11 +83,6 @@ esac
 skip_gpu=${PUBLICOMPUTE_SKIP_GPU_CHECK:-0}
 cpuinfo=${PUBLICOMPUTE_TEST_CPUINFO:-/proc/cpuinfo}
 case "$cpuinfo" in /*) ;; *) cpuinfo=$PWD/$cpuinfo ;; esac
-model_choice=${PUBLICOMPUTE_MODEL:-}
-case "$model_choice" in
-    ''|qwen4|free) ;;
-    *) fail 'PUBLICOMPUTE_MODEL must be qwen4 or free.' ;;
-esac
 
 release_url=https://github.com/dr0p18/PubliCompute/releases/download
 base_url=${PUBLICOMPUTE_BASE_URL:-$release_url/v$version}
@@ -125,8 +106,8 @@ esac
 # Keep the privileged phase inline so piped installation works without a script file.
 as_root sh -s -- "$started" "$downloader" "$version" "$base_url" \
     "$package" "${PUBLICOMPUTE_PACKAGE_SHA256:-}" "${PUBLICOMPUTE_COORDINATOR:-}" \
-    "${PUBLICOMPUTE_SERVER_NAME:-}" "$ca" "${PUBLICOMPUTE_SPEED_URL:-}" "$skip_gpu" "$model_choice" \
-    "$link_file" "$relink" "${SUDO_USER:-$(id -un)}" "$http_fixture" "$allow_downgrade" "$region" \
+    "${PUBLICOMPUTE_SERVER_NAME:-}" "$ca" "${PUBLICOMPUTE_SPEED_URL:-}" "$skip_gpu" \
+    "${SUDO_USER:-$(id -un)}" "$http_fixture" "$allow_downgrade" "$region" \
     "$MIN_DRIVER" "$MIN_DRIVER_BLACKWELL" "$cpuinfo" <<'ROOT' &
 set -eu
 umask 022
@@ -135,8 +116,8 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 started=$1 downloader=$2 version=$3 base_url=$4 package=$5 package_sha=$6 coordinator=$7 server_name=$8 ca=$9
 shift 9
-speed_url=$1 skip_gpu=$2 model_choice=$3 link_file=$4 relink=$5 installer=$6 http_fixture=$7 allow_downgrade=$8 region=$9
-MIN_DRIVER=${10} MIN_DRIVER_BLACKWELL=${11} cpuinfo=${12}
+speed_url=$1 skip_gpu=$2 installer=$3 http_fixture=$4 allow_downgrade=$5 region=$6
+MIN_DRIVER=$7 MIN_DRIVER_BLACKWELL=$8 cpuinfo=$9
 
 valid_region() {
     printf '%s\n' "$1" | LC_ALL=C awk '/^[A-Za-z][A-Za-z0-9-]*$/ && length <= 32 { valid++ }
@@ -278,13 +259,9 @@ rollback() {
         fi
     fi
     restore_file agent.conf "$conf/agent.conf" && restore_file ca.pem "$conf/ca.pem" &&
-        restore_file owner-token "$conf/owner-token" && restore_file unit "$unit_file" || return 1
+        restore_file unit "$unit_file" || return 1
     if [ -f "$previous/identity-saved" ]; then
         restore_file identity.bin "$state/identity.bin" && restore_file key.pem "$state/key.pem" || return 1
-    fi
-    if [ -f "$previous/preference-saved" ]; then
-        restore_file contributo.json "$state/contributo.json" &&
-            restore_file active-model.json "$state/active-model.json" || return 1
     fi
     if [ -f "$previous/new-link" ] && [ "$(readlink "$link" 2>/dev/null || :)" = "$prefix/bin/publicompute" ]; then
         rm -f -- "$link" || return 1
@@ -539,7 +516,7 @@ require_unmounted "$stage"
 chmod -R go-w "$stage"
 [ -f "$stage/VERSION" ] && [ ! -L "$stage/VERSION" ] && [ "$(cat -- "$stage/VERSION")" = "$version" ] ||
     fail "Package VERSION does not match $version."
-for binary in publicompute-agent publicompute-stage publicompute llama-server; do
+for binary in publicompute-agent publicompute-stage publicompute; do
     [ -x "$stage/bin/$binary" ] || fail "Package is missing bin/$binary."
 done
 [ -f "$stage/share/$unit" ] || fail "Package is missing share/$unit."
@@ -608,54 +585,6 @@ if [ -n "$speed_url" ]; then
     fi
 fi
 
-new_token=0
-if [ "$relink" = 1 ] || [ ! -s "$conf/owner-token" ]; then
-    unset token
-    if [ "$relink" = 0 ] && [ -s "$conf/.owner-token.new" ]; then
-        # Resume a pending relink using the staged credential when no new one was requested.
-        IFS= read -r token < "$conf/.owner-token.new"
-    elif [ -n "$link_file" ]; then
-        IFS= read -r token < "$link_file"
-    else
-        [ -t 3 ] 3< /dev/tty 2>/dev/null ||
-            fail 'A terminal is needed for the link code. Use PUBLICOMPUTE_LINK_CODE in automated tests.'
-        stty_restore=$(stty -g < /dev/tty)
-        stty -echo < /dev/tty
-        printf 'Link code: ' > /dev/tty
-        read_ok=0
-        IFS= read -r token < /dev/tty || read_ok=$?
-        stty "$stty_restore" < /dev/tty
-        stty_restore=
-        printf '\n' > /dev/tty
-        [ "$read_ok" = 0 ] || fail 'Cannot read the link code.'
-    fi
-    case "$token" in ''|*[[:space:]]*) fail 'Invalid link code.' ;; esac
-    (umask 077; printf '%s\n' "$token" > "$scratch/owner-token")
-    unset token
-    new_token=1
-fi
-
-# An existing preference is the member's choice: keep it unless PUBLICOMPUTE_MODEL says otherwise.
-keep_preference=0
-if [ -z "$model_choice" ] && [ -f "$state/contributo.json" ] && [ ! -L "$state/contributo.json" ]; then
-    keep_preference=1
-fi
-# stdin carries the privileged script, even when the user has a terminal.
-if [ "$keep_preference" = 0 ] && [ -z "$model_choice" ] && [ -t 3 ] 2>/dev/null 3< /dev/tty; then
-    while :; do
-        printf '%s\n' 'Choose how to use this GPU:' \
-            '  1. Qwen4-35B-A3B Q4_K + MTP (about 32 GiB)' \
-            '  2. Keep the card free' > /dev/tty
-        printf 'Choice [2]: ' > /dev/tty
-        IFS= read -r answer < /dev/tty || answer=
-        case "$answer" in
-            1|qwen4) model_choice=qwen4; break ;;
-            2|free|'') model_choice=free; break ;;
-        esac
-    done
-fi
-model_choice=${model_choice:-free}
-
 printf 'COORDINATOR=%s\nSERVER_NAME=%s\n' "$coordinator" "$server_name" > "$scratch/agent.conf"
 if trusted_config; then
     old_region=$(config_value PUBLICOMPUTE_REGION | sed 's/^[[:blank:]]*//; s/[[:blank:]]*$//')
@@ -678,26 +607,12 @@ backup_file() {
     fi
 }
 
-backup_preference() {
-    # Root creates the snapshot. The service user opens and reads the source.
-    if (umask 077; as_agent "$prefix/bin/publicompute-agent" --data-dir "$state" backup-preference "$1" > "$2"); then
-        [ -f "$2" ] && [ ! -L "$2" ] && [ -s "$2" ] || fail "Invalid snapshot of $1."
-        chown -- "$account:$account" "$2"
-    elif [ "$?" = 3 ]; then
-        # The state file is absent on this installation.
-        rm -f -- "$2"
-    else
-        fail "Cannot back up $1."
-    fi
-}
-
 # Once the package directory moves, the exit trap owns rollback.
 snapshot=$scratch/snapshot
 mkdir "$snapshot"
 if [ -d "$prefix" ]; then stat -c %d:%i "$prefix" > "$snapshot/package"; else : > "$snapshot/package"; fi
 backup_file "$conf/agent.conf" "$snapshot/agent.conf"
 backup_file "$conf/ca.pem" "$snapshot/ca.pem"
-backup_file "$conf/owner-token" "$snapshot/owner-token"
 backup_file "$unit_file" "$snapshot/unit"
 if systemctl is-active --quiet "$unit"; then : > "$snapshot/running"; fi
 if systemctl is-enabled --quiet "$unit"; then : > "$snapshot/enabled"; fi
@@ -710,19 +625,8 @@ backup_file "$state/identity.bin" "$previous/identity.bin"
 backup_file "$state/key.pem" "$previous/key.pem"
 : > "$previous/identity-saved"
 "$stage/bin/publicompute-agent" swap-install "$stage" "$prefix" || fail 'Cannot replace the installation directory.'
-backup_preference contributo.json "$previous/contributo.json"
-backup_preference active-model.json "$previous/active-model.json"
-: > "$previous/preference-saved"
-if [ "$keep_preference" = 0 ]; then
-    as_agent "$prefix/bin/publicompute-agent" --data-dir "$state" install-preference "$model_choice" ||
-        fail 'Cannot save the contribution preference.'
-fi
 install -m 0644 "$scratch/ca.pem" "$conf/ca.pem"
 install -m 0644 "$scratch/agent.conf" "$conf/agent.conf"
-if [ "$new_token" = 1 ]; then
-    rm -f -- "$state/identity.bin" "$state/key.pem"
-    install -m 0600 -o root -g root "$scratch/owner-token" "$conf/owner-token"
-fi
 install -m 0644 "$prefix/share/$unit" "$unit_file"
 systemctl daemon-reload
 # Clear the start limit before launching the candidate so failed attempts cannot suppress this start.
@@ -735,10 +639,6 @@ last=
 while [ "$(date +%s)" -lt "$deadline" ]; do
     service_state=$(systemctl show --property=SubState --property=ExecMainStatus "$unit")
     case "$service_state" in
-        *SubState=auto-restart*ExecMainStatus=75*|*ExecMainStatus=75*SubState=auto-restart*)
-            # A cached model can finish switching before the installer sees the first session.
-            sleep 1
-            continue ;;
         *SubState=failed*|*SubState=dead*|*SubState=auto-restart*)
             fail "The new service failed to start. See journalctl -u $unit." ;;
     esac
@@ -767,9 +667,9 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
                     : > "$previous/enabling"
                     systemctl enable "$unit"
                     mv -T -- "$previous" "$scratch/committed"
-                    rm -f -- "$conf/.owner-token.new"
                     total=$(($(date +%s) - started))
                     printf 'Installation took %s s (%s s excluding downloads).\n' "$total" "$((total - download_seconds))"
+                    printf 'Run publicompute to start.\n'
                     exit 0
                 fi ;;
             *) phase='Waiting for agent status' ;;

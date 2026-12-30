@@ -1,3 +1,5 @@
+//! Dual-bounded (item count + byte budget) non-blocking output queue with sticky saturation.
+
 use std::{fmt, sync::Arc};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 

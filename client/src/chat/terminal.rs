@@ -1,3 +1,6 @@
+//! Nonblocking TTY I/O, signal guards, alternate-screen chat intro, masked input,
+//! and ANSI control-sequence escaping.
+
 use std::{
     borrow::Cow,
     fs::File,
@@ -27,7 +30,7 @@ const POLL_TIMEOUT: Timespec = Timespec {
     tv_sec: 0,
     tv_nsec: 50_000_000,
 };
-const LOGIN_SIGNALS: [i32; 4] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT];
+const SECRET_SIGNALS: [i32; 4] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT];
 
 pub(super) struct Interrupt(Arc<AtomicBool>, Vec<SigId>);
 
@@ -127,7 +130,7 @@ pub(super) fn empty_prompt(
     let input = {
         let screen = ChatScreen(out);
         execute!(screen.0, EnterAlternateScreen)?;
-        // Keep the kernel's line editing. Only the prompt may scroll if a question wraps.
+        // Keep kernel line editing; restrict scroll region to the prompt rows.
         let frame = rows.join("\x1b[E");
         write!(
             screen.0,
@@ -135,8 +138,8 @@ pub(super) fn empty_prompt(
         )?;
         screen.0.flush()?;
         let mut animate = true;
+        // Stop animating after resize so cursor save/restore never drifts.
         let mut redraw = |out: &mut io::StderrLock<'_>| -> io::Result<()> {
-            // A resize can move the prompt. Leave its cursor alone until submission.
             if !animate || !terminal::size().is_ok_and(|size| size == (width, height)) {
                 animate = false;
                 return Ok(());
@@ -185,45 +188,6 @@ impl Drop for ChatScreen<'_, '_> {
     }
 }
 
-pub(super) fn credentials() -> Result<(String, String), String> {
-    let mut tty = File::from(
-        open(
-            "/dev/tty",
-            OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| "login requires a terminal")?,
-    );
-    // Restore the usual signal behavior after echo is safe, including during the login request.
-    let echo_restored = Arc::new(AtomicBool::new(false));
-    for signal in LOGIN_SIGNALS {
-        flag::register_conditional_default(signal, echo_restored.clone())
-            .map_err(|e| format!("cannot handle login signals: {e}"))?;
-    }
-    let interrupt = Interrupt::for_signals(&LOGIN_SIGNALS).map_err(|e| format!("cannot handle login signals: {e}"))?;
-    let read = |tty: &mut File| match read_tty(tty, &interrupt, || Ok(())) {
-        Ok(Input::Line(line)) if !line.trim().is_empty() => Ok(line.trim().to_owned()),
-        Ok(Input::Interrupted) => Err("login cancelled"),
-        Ok(_) => Err("email and access key are required"),
-        Err(_) => Err("cannot read credentials from the terminal"),
-    };
-    let result = (|| {
-        // A single paste can queue both lines before the email read returns.
-        let _no_echo = NoEcho::enter(&tty).map_err(|_| "cannot disable terminal echo")?;
-        write!(tty, "Email: ").map_err(|_| "cannot write to the terminal")?;
-        let email = read(&mut tty)?;
-        write!(tty, "\nAccess key: ").map_err(|_| "cannot write to the terminal")?;
-        Ok((email, read(&mut tty)?))
-    })();
-    echo_restored.store(true, Ordering::SeqCst);
-    let _ = writeln!(tty);
-    if interrupt.take() {
-        Err("login cancelled".into())
-    } else {
-        result
-    }
-}
-
 struct NoEcho(File, Termios);
 
 impl NoEcho {
@@ -242,11 +206,11 @@ pub(crate) fn secret(prompt: &str) -> Result<String, String> {
             .map_err(|_| "a terminal is required, pass the code with --code-stdin")?,
     );
     let restored = Arc::new(AtomicBool::new(false));
-    for signal in LOGIN_SIGNALS {
+    for signal in SECRET_SIGNALS {
         flag::register_conditional_default(signal, restored.clone())
             .map_err(|e| format!("cannot handle terminal signals: {e}"))?;
     }
-    let interrupt = Interrupt::for_signals(&LOGIN_SIGNALS).map_err(|e| format!("cannot handle terminal signals: {e}"))?;
+    let interrupt = Interrupt::for_signals(&SECRET_SIGNALS).map_err(|e| format!("cannot handle terminal signals: {e}"))?;
     let result = (|| {
         let _no_echo = NoEcho::enter(&tty).map_err(|_| "cannot disable terminal echo")?;
         write!(tty, "{prompt}").map_err(|_| "cannot write to the terminal")?;
@@ -269,6 +233,7 @@ pub(crate) fn single_line(text: &str) -> Cow<'_, str> {
     escape_controls(text, false)
 }
 
+// Escape C0/C1/DEL control bytes to block ANSI/OSC injection from untrusted text.
 pub(crate) fn escape_controls(text: &str, multiline: bool) -> Cow<'_, str> {
     let escape = |c: char| c.is_control() && !(multiline && matches!(c, '\n' | '\t'));
     if !text.chars().any(escape) {
@@ -285,6 +250,7 @@ pub(crate) fn escape_controls(text: &str, multiline: bool) -> Cow<'_, str> {
     Cow::Owned(safe)
 }
 
+// Nonblocking stdout lets Ctrl-C and deadlines interrupt a blocked pipe write.
 pub(super) struct AnswerOutput<'a> {
     stdout: io::StdoutLock<'static>,
     cancel: &'a AtomicBool,

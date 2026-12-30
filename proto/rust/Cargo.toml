@@ -1,6 +1,6 @@
 [package]
 name = "publicompute-proto"
-version = "0.5.0"
+version = "0.6.0"
 description = "Protocol messages and framing for the coordinator, relay, and nodes"
 edition.workspace = true
 license.workspace = true

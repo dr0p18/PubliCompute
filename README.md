@@ -4,197 +4,225 @@
 
 <h1 align="center">PubliCompute</h1>
 
-<p align="center">
-  <b>PubliCompute</b> is a network of (smaller) gaming GPUs that run large language models together.<br>
-  Connect to the network to use models that don’t fit in your GPU’s memory, <b>for free</b>.
-</p>
+**Run giant open-weight LLMs by pooling RAM**
 
-<p align="center">
-  <a href="https://publicompute.com">Website</a> ·
-  <a href="#start-here">Install</a> ·
-  <a href="#privacy-of-your-prompts">Privacy</a> ·
-  <a href="#community-todo">Community TODO</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a>
-</p>
+PubliCompute is a free network for distributed AI inference.
+In simpler terms: if your PC doesn't have enough memory (RAM + VRAM, or unified memory) to run your favourite model, you can pool your resources with other PubliCompute nodes and run it.
+It will not be as fast as the same model running locally, but it enables people who have modest PCs to run big models, completely for free.
+
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-blue.svg)](LICENSE)
+[![Platform: Linux x86_64 + WSL2](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20WSL2-informational.svg)](docs/beta-tester-guide.md)
+
+[Website](https://publicompute.com) · [Architecture](docs/architecture.md) · [Local API & Web UI](docs/publicompute-serve.md) · [Beta Guide](docs/beta-tester-guide.md) · [Windows WSL2](docs/windows-wsl2-guide.md) · [Codebase Map](docs/codebase-map.html) · [Contributing](CONTRIBUTING.md)
 
 ---
 
-A model that does not fit on one card is split into stages and distributed across multiple GPUs, forming a **Chain**.
-While your GPU contributes to a Chain, you can use its model for free. Each contributing account gets
-one reserved conversation. Other conversations can borrow spare capacity between turns.
+## The Idea
 
-This project would not exist without **llama.cpp and GGML**: read the
-[acknowledgements](#acknowledgements-to-llamacpp-and-ggml) below.
+Modern open-weight models are extraordinarily capable, but rarely fit on a typical home PC.
 
-## Status
+PubliCompute aims at connecting these smaller rigs together to pool resources — think of it like **BitTorrent for AI inference**:
 
-**Linux beta, by invitation.** Get your invite code by registering on
-[publicompute.com](https://publicompute.com). Things change fast, and the network is small: expect
-rough edges, and tell us about them in [GitHub issues](https://github.com/dr0p18/PubliCompute/issues).
+- **Chains:** Pool 2–4 gaming PCs into a **Chain**. Every contributor gets a guaranteed **100k-context seat** (plus extra borrowed seats when spare capacity is available) on a model none of those PCs could run alone.
+- **End-to-end encrypted:** Every Chain — public lobby or private invite room — encrypts prompts, tool calls, reasoning, and replies directly between your client and the Chain head.
+- **Built for real hardware (`VRAM → RAM → NVMe`):** A three-tier MoE memory hierarchy is on by default (`allow_ram_offload`), letting ordinary `16 GB VRAM + 32 GB RAM + NVMe` gaming PCs run frontier-scale MoE models like **Mistral 5 Flash (`422B`)**.
+- **Works with your existing tools:** Run `publicompute serve` to expose a local browser UI (`127.0.0.1:8421/ui/`), an **Anthropic Messages API** (Claude Code), and an **OpenAI Chat Completions API** (Codex CLI, OpenCode, Cursor).
 
-## Supported hardware
-
-- **NVIDIA GPUs with 8 GB or more**, Turing (RTX 20) and newer.
-- **Linux x86_64** with systemd. Windows via WSL2 is on the [community TODO](#community-todo).
-- **NVIDIA driver 535 or newer** (570 or newer for RTX 50 cards) and an **x86-64-v3 CPU**.
-- **A decent internet connection**: about 100 Mbit/s up and down, and under
-  60 ms to the other nodes. Chains are generally built inside one region to
-  keep latency down.
-
-## Start here
-
-```sh
-curl -fsSL https://publicompute.com/install.sh -o install.sh && sh install.sh
-```
-
-The installer asks for the **link code** that comes with your invitation,
-verifies the signature of `SHA256SUMS` and the package against it, installs the agent as a system
-service and connects your card. Run it again with `--relink` to move the card
-to another account.
-
-Choose Qwen4 during setup, or run `publicompute use qwen4` afterwards. Once the weights
-have downloaded and a Chain is ready, sign in and try your first conversation.
-
-```sh
-publicompute status
-publicompute login
-publicompute chat "What is a GPU good at?"
-```
-
-## Everyday use
-
-```sh
-publicompute                   # open the live terminal view
-publicompute status            # check your GPU, downloads and Chain
-publicompute use qwen4         # request the standard model
-publicompute free              # let your GPU help fill a Chain
-publicompute custom --help     # create or join an invitation-only room
-publicompute serve             # start the local HTTP API for coding tools
-publicompute pause             # leave the network
-publicompute start             # resume
-publicompute uninstall         # remove everything, keep or delete the models
-publicompute login             # sign in to chat from the terminal
-publicompute chat              # chat with your model, or: publicompute chat "question"
-publicompute --version         # client and agent versions
-```
-
-## Models and coding tools
-
-The standard model is **Qwen4-35B-A3B** in GGUF Q4_K. You can also create a custom
-room for a group of people you invite. Run `publicompute custom create qwen4` to use
-the standard model, or supply a supported GGUF URL. Share the room code privately.
-
-For coding tools, run `publicompute login` and leave `publicompute serve` running.
-Use `http://127.0.0.1:8421/v1` for OpenAI Chat Completions or
-`http://127.0.0.1:8421` for Anthropic Messages. The listener runs on your computer.
-Your prompts, including code and tool output, travel through the Chain.
-Read [Privacy of your prompts](#privacy-of-your-prompts) before connecting an editor.
-
-## How it works
-
-1. **The agent** runs on your PC as a background service. It downloads the
-   model files, reports available capacity and starts your stage. You can
-   pause it at any time.
-2. **The coordinator** finds nearby nodes with enough combined GPU memory and
-   assigns each one a range of layers. You may need to wait for other nodes.
-3. **The Chain** passes intermediate results from one stage to the next.
-   The last stage produces the output used to select the next token.
-
-## Speed
-
-Speed depends on the GPUs in your Chain, the round-trip time between them,
-the length of your conversation and how many people are using the Chain.
-When reporting a measurement, include all four and separate time to first
-token from tokens per second during generation.
-
-## Privacy of your prompts
-
-Read this before sending anything personal.
-
-- **The service and the nodes that serve your request can read sensitive data.**
-  The coordinator handles messages. The first stage receives your prompt as tokens
-  and the last stage produces the answer. These are home PCs run by other people.
-- **The stages in the middle receive hidden states.** These can reveal information
-  about the original tokens. Treat the whole Chain as able to read your prompts.
-- So **do not send passwords, personal data, or anything confidential**. Use
-  PubliCompute for what you would not mind a stranger reading.
-- A room code controls who joins. Choose hosts you trust with the contents of your requests.
-
-As the network grows, we plan to look at schemes such as **Cascade**, which
-split the computation of every token across many nodes so that no single node
-sees the whole of it. They need many more nodes and much more bandwidth than a
-young network has, so they remain a goal for now.
+---
 
 ## Motivations
 
-- There are many perfectly capable gaming GPUs held back by their VRAM when
-  running local LLMs. We aim at enabling these users to enter the realm of local(-ish) inference.
-- Before some other genius decides we shouldn’t have any computing power of our own, we should get organized.
-- **Running open models should not require a datacenter, or a subscription. AI is getting too powerful to be a closed
-  product. Demand democratization.**
+There are many perfectly capable gaming GPUs held back by their memory when running local LLMs. We aim at enabling these users to enter the realm of local(-ish) inference.
 
-## AI full disclosure
+Before some other genius decides we shouldn't have any computing power of our own, we should get organized.
 
-This software is developed with **strong assistance from AI coding agents**,
-with humans leading the ideas, the design, the testing and the debugging. We
-say this openly because it shaped how the project was built. If you are not
-happy with AI-developed code, this software is not for you. The
-acknowledgement below is equally important: this would not exist without
-`llama.cpp` and GGML, largely written by hand.
+Running open models should not require a datacenter, or a subscription.
+AI is getting too powerful to be a closed product.
+Demand democratization and free access to AI.
+Treat AI access on par with your education access, because it's as important.
 
-## Acknowledgements to llama.cpp and GGML
+---
 
-The engine is a **small fork of [llama.cpp](https://github.com/ggml-org/llama.cpp)**:
-a set of patches in `engine/patches` that let a process load and run only a
-range of layers of a GGUF model, and pass the hidden state to the next stage.
-Everything else, the kernels, the quantization formats, the GGUF ecosystem, is
-the work of Georgi Gerganov and the llama.cpp contributors. We are grateful,
-and the patches keep their MIT license.
+## Quick Start
 
-## Acknowledgements to antirez and DwarfStar
+### Requirements
 
-The idea for PubliCompute came from studying [DwarfStar](https://github.com/antirez/ds4), the inference engine by
-antirez. I’d like to thank him for his indirect contribution to the project.
+- **OS:** Linux `x86_64` (CPU with AVX2 / `x86-64-v3`) or Windows 11 via WSL2 ([Windows WSL2 guide](docs/windows-wsl2-guide.md))
+- **GPU:** NVIDIA RTX / Ada / Ampere / Turing (`>= 8 GiB` VRAM; driver `>= 535`, or `>= 570` for RTX 50-series)
+- **Network:** `>= 100 Mbit/s` up/down, `<= 60 ms` RTT to peers in your region
 
-## What is open source
+> Chains are latency-sensitive. Keep latency `< 30 ms` between nodes and chains `<= 4` nodes for optimal results.
 
-This repository contains the PubliCompute software that runs on your node.
-It includes the client, agent, Chain stage, protocol definitions, installer,
-engine patches and [Linux package build](tools/pacchetto/README.md).
-The package also uses NVIDIA runtime libraries. The coordinator and scheduler
-run on our servers and remain private.
+### 1. Install
+
+```sh
+curl -fsSL https://publicompute.com/install.sh | sh
+```
+
+The installer verifies your hardware and network, checks the Ed25519 release signature (`SHA256SUMS.sig`), generates a local node identity, and starts `publicompute-agent`.
+
+### 2. Join or create a Chain
+
+```sh
+publicompute
+```
+
+The interactive TUI opens directly into four choices (in clean **Simple** mode by default; toggle **Expert** mode anytime under `[X] Settings`):
+
+```text
+  [1] Browse lobby            4 official launch rooms + open community rooms
+  [2] Join with invite code   Private E2E room (PC-XXXXX-XXXX)
+  [3] Create a new chain      From any Hugging Face GGUF URL
+  [4] I feel lucky            Auto-join any open lobby room missing a GPU
+  [5] Downloaded models       Inspect [FULL] / [SLICE] cache, complete, or delete
+```
+
+Before downloading a single byte, PubliCompute shows the model license, your estimated layer slice, measured RTT/bandwidth, and a personalized `tok/s` estimate — and lets you pick:
+
+- **`[S]` Only my slice:** Downloads only the layers assigned to your GPU (via Hugging Face HTTP Range or P2P from peers).
+- **`[F]` Full model (`slice-first`):** Downloads your assigned slice first so the Chain starts immediately, then completes the rest in the background and seeds verified chunks to other peers.
+
+### 3. Chat or plug in your coding agent
+
+Press **`[C]`** for terminal chat, or press **`[W]`** (or run `publicompute serve`) to start the local gateway on `http://127.0.0.1:8421`:
+
+- **Browser Web UI:** open `http://127.0.0.1:8421/ui/` (embedded in the binary, zero login, strict CSP)
+- **Claude Code:**
+  ```sh
+  export ANTHROPIC_BASE_URL=http://127.0.0.1:8421
+  export ANTHROPIC_AUTH_TOKEN=local
+  claude
+  ```
+- **Codex CLI / OpenCode / OpenAI-compatible clients:** point `base_url` to `http://127.0.0.1:8421/v1` (see [docs/publicompute-serve.md](docs/publicompute-serve.md) for exact configs and optional `PUBLICOMPUTE_SERVE_KEY`).
+
+---
+
+## Launch Lobby & Custom GGUFs
+
+Four official rooms (`[OFFICIAL]`) are pinned at the top of the lobby at launch.
+
+| Room / Model | Scale | Memory Tier | Typical Footprint |
+| --- | --- | --- | --- |
+| **Mistral 5 Flash** | `422B-A24B` (`MXFP4`) | `VRAM → RAM → NVMe` (`O_DIRECT` + `io_uring`) | 4 gaming PCs (`16 GB` VRAM + `32 GB` RAM + NVMe) |
+| **Mistral 5 Nano** | `95B-A7B` (`Q4`) | `VRAM + RAM` offload (`moe_cache`) | 2 gaming PCs (`16 GB` VRAM + `32 GB` RAM) |
+| **Qwen4-35B-A3B** | `35B-A3B` (`Q4_K`) | Pure `VRAM` (or `VRAM + RAM`) | 2 gaming PCs (`12–16 GB` VRAM) |
+| **Qwen4-35B-A3B Uncensored** | `35B-A3B` (`Uncensored`) | Pure `VRAM` (or `VRAM + RAM`) | 2 gaming PCs (`12–16 GB` VRAM) |
+
+If these are not to your liking, you can create your own **custom room** (public in the lobby or private via invite code) from any supported **Hugging Face GGUF** — with `allow_ram_offload` ON by default (`--no-ram-offload` for pure VRAM) and `32k` / `64k` / `100k` context per seat.
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    DEV["Browser UI / Claude Code / CLI\n127.0.0.1:8421"] -->|HTTP loopback| CLI["publicompute"]
+    CLI -->|Unix socket| AG["publicompute-agent"]
+    AG <-->|QUIC / mTLS\nmetadata only| CO["Coordinator"]
+    AG -->|supervises| ST["publicompute-stage\nHead [0..k)"]
+    ST <-->|QUIC / mTLS\nactivations + tokens| P2["Peer Stage\nMiddle / Tail [k..N)"]
+    CLI -.->|ROOM_E2E_V1 ciphertext| ST
+```
+
+1. **Pipeline-parallel stages (`publicompute-stage`):** Transformer layers are split into half-open ranges `[layer_start, layer_end)` across 2 or more nodes using a minimal, pinned patch series (`engine/patches/0001`–`0022`) on top of `llama.cpp`. Stages exchange activations and tokens directly over QUIC/mTLS (with `iroh` NAT traversal when needed).
+2. **Three-tier MoE memory hierarchy:**
+   - **Tier 1 (VRAM):** Resident layers, KV cache, and a dynamic MoE expert cache (`--moe-cache-mib`) shared across context groups via `ctx_other`.
+   - **Tier 2 (Host RAM):** Offloaded routed experts managed by a bounded `ClassLRU` cache (`--ram-expert-cache-mib`).
+   - **Tier 3 (NVMe / SSD):** `O_DIRECT` expert streaming into pinned host buffers via raw Linux `io_uring` syscalls (with automatic `pread` pool fallback) and 4096-byte aligned recomposed GGUF slices.
+3. **Verifiable P2P weight distribution (`pc-gguf-merkle-v1`):** Slice downloads resume per-tensor with SHA-256 verification and can be seeded directly to peers over QUIC. Every chunk is verified against the Merkle manifest in RAM before touching disk.
+4. **Fail-closed E2E encryption (`ROOM_E2E_V1`):** Clients verify the coordinator's signing key against a local pin (`proto/rust/src/room.rs`) before encrypting turns to the Chain head. There is no plaintext fallback.
+
+### Privacy & Trust Model
+
+- **Coordinator is blind to content:** It sees scheduling metadata (room, model, node assignment, seat class, timings, aggregate token counts) and relays opaque ciphertext — never prompts, code, tool results, reasoning, or answers.
+- **Head and tail peers execute inference in plaintext:** Just like any distributed inference network without GPU enclaves, the machines running the first and last stage process your decrypted turn during generation. For confidential code or sensitive prompts, create a private invite-code room with people you trust.
+
+---
+
+## Repository Structure
+
+Everything that runs on a contributor's machine is open source in this repository. The central coordinator and scheduler are kept private during early beta while scheduling and anti-abuse verification stabilize (self-hosted/federated coordinators are on the post-beta roadmap).
+
+| Path | Output | Role |
+| --- | --- | --- |
+| `client/` | `publicompute` | Interactive TUI (`Simple`/`Expert`), CLI, encrypted chat, `serve` HTTP gateway (OpenAI + Anthropic + `/ui/`). |
+| `agent/` | `publicompute-agent` | Ed25519 identity, hardware & `O_DIRECT` probes, slice-first resumable downloads, P2P QUIC seeding, stage supervision. |
+| `stage/` | `publicompute-stage` | Layer-range inference worker (`stage/llama-sys`), peer transport, MoE offload/cache, MTP speculative drafting. |
+| `proto/` | `publicompute-proto` | Protobuf schemas, wire framing, `ROOM_E2E_V1` crypto, `pc-gguf-merkle-v1` Merkle verification. |
+| `engine/` | `patches/0001`–`0022` | Pinned `llama.cpp` base + deterministic reconstruction script (`engine/source.sh` verifies `HEAD^{tree}`). |
+| `web/chat/` | Embedded UI | Zero-login local browser chat UI served at `http://127.0.0.1:8421/ui/`. |
+| `tools/` | Install & packaging | Linux `systemd` unit, Windows 11 WSL2 installer, release packager, `tools/docmap/` HTML tree generator. |
+| `docs/` | Guides & maps | [Architecture](docs/architecture.md), [Local API](docs/publicompute-serve.md), [Beta Guide](docs/beta-tester-guide.md), [Codebase Map](docs/codebase-map.html). |
+
+For contributors and coding agents exploring the codebase, start with [AGENTS.md](AGENTS.md) and [docs/architecture.md](docs/architecture.md).
+
+---
+
+## Build & Test From Source
+
+On Linux without a GPU or model weights (requires stable Rust, C/C++ toolchain, Python 3.11+):
+
+```sh
+# Unit & integration tests (proto, agent, client)
+cargo test --locked -p publicompute-proto -p publicompute-agent -p publicompute
+
+# Stage tests without CUDA/llama backend
+RUST_TEST_THREADS=2 cargo test --locked -p publicompute-stage --no-default-features
+
+# End-to-end HTTP loopback suite (OpenAI, Anthropic, /ui/)
+cargo build --locked -p publicompute
+python3 -B client/tests/serve_loopback.py
+```
+
+To reconstruct and build the patched CUDA `llama.cpp` engine (`sm_75`, `sm_86`, `sm_89`, `sm_120`), see [engine/README.md](engine/README.md) and [tools/pacchetto/README.md](tools/pacchetto/README.md).
+
+---
 
 ## Community TODO
 
-Pick a task below and [open an issue](https://github.com/dr0p18/PubliCompute/issues)
-or join an existing one. The [source map and test commands](CONTRIBUTING.md) cover
-the parts you can work on without joining the network.
+Post-beta priorities we want to build together:
 
-| Task | Where to start | What to send |
-| --- | --- | --- |
-| Test a narrow terminal | [Terminal tests](client/src/tests.rs) | A test with a long room ID and a 30-column window. Show that rows fit and the action keys stay readable. |
-| Test a coding client | [Local API](client/src/serve.rs) | A minimal request with synthetic data, the client version and the expected and actual streamed response. Add a regression test for any fix. |
-| Check Linux installation | [Installer tests](tools/install/prova-install.sh) | A report with the distribution, GPU, driver and results for install, restart and uninstall. Remove private data. |
-| Document Windows via WSL2 | [Linux installer](install.sh) | A reproducible guide from a clean WSL2 installation through GPU detection, service startup and removal. List any manual steps. |
-| Automate WSL2 setup | [Service unit](tools/install/publicompute-agent.service) | After the guide is tested, propose a PowerShell installer that checks prerequisites and can safely run twice. |
+- [ ] **Native Windows client (`x86_64-pc-windows-msvc`) & Gaming-Aware mode** — remove the WSL2 RAM ceiling and `.vhdx` NVMe overhead; auto-drain and pause smoothly when a game or 3D render launches, plus quiet "Silent Night" power/thermal profiles.
+- [ ] **Apple Silicon (Metal Unified Memory), AMD (ROCm / Vulkan) & Intel Arc** — treat high-RAM Macs (`64–192 GB`) as zero-PCIe-penalty anchors, and support multi-GPU single-stage (`--tensor-split`) on multi-card PCs.
+- [ ] **Coding-agent optimizations** — persistent prefix/KV cache on the head stage (`< 1 s` TTFT on large repos), parallel sub-agents over borrowed seats in `publicompute serve`, and distributed vision/audio input.
+- [ ] **Advanced speculative decoding (`DFlash2` / tree speculation)** — generate multiple tokens per WAN round-trip to hide `30–60 ms` cross-region latency.
+- [ ] **Full P2P "Torrent" UX** — clickable `publicompute://` magnet links, full P2P GGUF swarm independent of Hugging Face CDN, and *seed-only* mode for high-bandwidth fiber peers.
+- [ ] **Verifiability & decentralization** — lightweight commit-first Proof-of-Inference block challenges, `/24` anti-colocation & hot-standby rewire, and self-hosted / federated coordinators.
+- [ ] **Cooperative extensions** — asynchronous GPU time-bank ("lend at night, use by day"), overnight batch jobs, and distributed multimodal/LoRA workloads.
 
-## Contributing
+---
+
+## AI Full Disclosure
+
+This software is developed with strong assistance from AI coding agents, with humans leading the ideas, the design, the testing and the debugging. We say this openly because it shaped how the project was built. If you are not happy with AI-developed code, this software is not for you. The acknowledgement below is equally important: this would not exist without `llama.cpp` and GGML, largely written by hand.
+
+## Acknowledgements
+
+### `llama.cpp` and GGML
+
+The engine is a small fork of `llama.cpp`: a set of patches in `engine/patches` that let a process load and run only a range of layers of a GGUF model, and pass the hidden state to the next stage. Everything else — the kernels, the quantization formats, the GGUF ecosystem — is the work of Georgi Gerganov and the `llama.cpp` contributors. We are grateful, and the patches keep their MIT license.
+
+### antirez and DwarfStar
+
+The idea for PubliCompute came from studying DwarfStar, the inference engine by antirez. I'd like to thank him for his indirect contribution to the project.
+
+---
+
+## Contributing & Support
 
 Contributions are welcome, especially bug reports from real hardware and lines.
 
-- Please open an issue before a pull request that adds a feature, so we can
-  discuss it first.
+- Please open an issue before a pull request that adds a feature, so we can discuss it first.
 - Send pull requests to the `dev` branch, not `main`.
-- Follow the existing style: simple code, comments that explain why, no
-  abstractions without a reason.
-- By contributing you agree that your work is released under the license of
-  the files you change.
+- Follow the existing style: simple code, comments that explain why, no abstractions without a reason.
+- By contributing you agree that your work is released under the license of the files you change.
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before sending a pull request.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and test commands. For a list of features to develop see [Community TODO](#community-todo); if you have an idea or implementation of a feature that isn't listed there, open a dedicated issue.
+
+We put great effort into code readability and repo navigation (see [AGENTS.md](AGENTS.md), [docs/architecture.md](docs/architecture.md), and `docs/codebase-map.html`) to ensure everybody can contribute to PubliCompute.
+
+If you'd like to help cover the cooperative's seed infrastructure and testing costs, you can support the project on [Ko-fi](https://ko-fi.com/jacopoleonardi).
 
 ## License
 
-The app, the agent, the Chain stage and the installer are released under the
-[Apache License 2.0](LICENSE). The engine patches in `engine/patches` are released
-under the MIT license, like llama.cpp. "PubliCompute" and the logo are not covered
-by these licenses.
+The app, the agent, the Chain stage and the installer are released under the [Apache License 2.0](LICENSE). The engine patches in `engine/patches` are released under the MIT license, like `llama.cpp`. "PubliCompute" and the logo are not covered by these licenses.

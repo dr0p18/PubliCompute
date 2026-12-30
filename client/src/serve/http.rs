@@ -1,3 +1,5 @@
+//! Loopback HTTP/1.1 parser/writer: enforces framing, Host/Origin/Sec-Fetch-Site, and API key auth.
+
 use std::{
     collections::HashMap,
     io::{self, BufRead, BufReader, Read, Write},
@@ -56,6 +58,7 @@ impl From<io::Error> for Error {
     }
 }
 
+// Reject body overrides so callers cannot bypass the room pinned at startup.
 pub(super) fn check_target(body: &[u8]) -> Result<(), Error> {
     fn reject<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
         Err(serde::de::Error::custom("destination override"))
@@ -80,6 +83,8 @@ pub(super) fn check_target(body: &[u8]) -> Result<(), Error> {
 pub(super) struct Request {
     pub method: String,
     pub path: String,
+    pub content_type: Option<String>,
+    pub accept: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -162,6 +167,23 @@ fn loopback_host(host: &[u8]) -> bool {
     })
 }
 
+fn origin_matches_loopback_host(origin: &[u8], host: &[u8]) -> bool {
+    let (Ok(origin), Ok(host)) = (std::str::from_utf8(origin), std::str::from_utf8(host)) else {
+        return false;
+    };
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    rest.eq_ignore_ascii_case(host) && loopback_host(host.as_bytes())
+}
+
+fn sec_fetch_site_allowed(value: &[u8]) -> bool {
+    value.eq_ignore_ascii_case(b"same-origin") || value.eq_ignore_ascii_case(b"none")
+}
+
 fn invalid_host() -> Error {
     Error::new(
         403,
@@ -170,6 +192,7 @@ fn invalid_host() -> Error {
     )
 }
 
+// Constant-time comparison to avoid leaking API key bytes or length via timing.
 fn key_matches(value: &[u8], key: &[u8]) -> bool {
     let mut difference = value.len() ^ key.len();
     for (index, byte) in key.iter().enumerate() {
@@ -219,6 +242,7 @@ fn chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, Error> {
                     return Ok(body);
                 }
                 let (name, _) = header(&trailer)?;
+                // Block security/framing headers in chunked trailers.
                 if matches!(
                     name.as_str(),
                     "origin"
@@ -281,6 +305,8 @@ pub(super) fn read_request(
     let path = target.split('?').next().unwrap_or(target);
     on_path(path);
     let mut headers = HashMap::new();
+    let mut origin = None;
+    let mut sec_fetch_site = None;
     loop {
         let field = line(&mut reader, &mut budget, 431)?;
         if field.is_empty() {
@@ -288,11 +314,24 @@ pub(super) fn read_request(
         }
         let (name, value) = header(&field)?;
         if name == "origin" {
-            return Err(Error::new(
-                403,
-                "forbidden",
-                "Origin headers are forbidden.",
-            ));
+            if origin.replace(value).is_some() {
+                return Err(Error::new(
+                    403,
+                    "forbidden",
+                    "Duplicate Origin header.",
+                ));
+            }
+            continue;
+        }
+        if name == "sec-fetch-site" {
+            if sec_fetch_site.replace(value).is_some() {
+                return Err(Error::new(
+                    403,
+                    "forbidden",
+                    "Cross-site requests are forbidden.",
+                ));
+            }
+            continue;
         }
         if name == "x-chat-mode" {
             return Err(Error::invalid("Set the chat mode when starting the local server."));
@@ -308,15 +347,42 @@ pub(super) fn read_request(
                 | "expect"
                 | "authorization"
                 | "x-api-key"
-        ) && headers.insert(name, value).is_some()
-        {
-            return Err(Error::invalid("Duplicate HTTP header."));
+                | "content-type"
+                | "accept"
+        ) {
+            // Browsers and proxies may send multiple Accept headers; security-sensitive headers must be unique.
+            let is_accept = name == "accept";
+            if headers.insert(name, value).is_some() && !is_accept {
+                return Err(Error::invalid("Duplicate HTTP header."));
+            }
         }
     }
-    if !headers.contains_key("host") {
+    let Some(host) = headers.get("host") else {
         return Err(invalid_host());
+    };
+    // Only browser-facing routes accept Origin, and only when it matches a loopback Host.
+    // Non-browser API routes reject any Origin header to block cross-origin CSRF.
+    let browser_route = super::ui::is_browser_route(path);
+    if let Some(origin) = origin.as_deref() {
+        if !browser_route || !origin_matches_loopback_host(origin, host) {
+            return Err(Error::new(
+                403,
+                "forbidden",
+                "Origin headers are forbidden.",
+            ));
+        }
     }
-    if key.is_some_and(|key| !authorized(&headers, key.as_bytes())) {
+    if let Some(site) = sec_fetch_site.as_deref() {
+        if !sec_fetch_site_allowed(site) {
+            return Err(Error::new(
+                403,
+                "forbidden",
+                "Cross-site requests are forbidden.",
+            ));
+        }
+    }
+    // Static /ui/ assets carry no secrets and must load before the user enters a serve key.
+    if !super::ui::is_ui_path(path) && key.is_some_and(|key| !authorized(&headers, key.as_bytes())) {
         return Err(Error::new(
             401,
             "invalid_api_key",
@@ -350,6 +416,7 @@ pub(super) fn read_request(
         }
         None => 0,
     };
+    // Answer 100-continue only after Host, Origin, auth, and framing checks pass.
     if let Some(expect) = headers.get("expect") {
         if !expect.eq_ignore_ascii_case(b"100-continue") {
             return Err(Error::new(
@@ -370,9 +437,19 @@ pub(super) fn read_request(
         reader.read_exact(&mut body)?;
         body
     };
+    let content_type = headers
+        .get("content-type")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .map(str::to_owned);
+    let accept = headers
+        .get("accept")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .map(str::to_owned);
     Ok(Request {
         method: method.into(),
         path: path.into(),
+        content_type,
+        accept,
         body,
     })
 }
@@ -390,17 +467,28 @@ impl<'a> Response<'a> {
         }
     }
 
-    fn header(&mut self, status: u16, content_type: &str, length: Option<usize>) -> io::Result<()> {
+    pub fn write_raw_headers(
+        &mut self,
+        status: u16,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        length: Option<usize>,
+    ) -> io::Result<()> {
         let reason = match status {
             200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            302 => "Found",
             400 => "Bad Request",
             401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
             408 => "Request Timeout",
+            409 => "Conflict",
             413 => "Content Too Large",
             417 => "Expectation Failed",
+            422 => "Unprocessable Content",
             429 => "Too Many Requests",
             431 => "Request Header Fields Too Large",
             500 => "Internal Server Error",
@@ -411,11 +499,33 @@ impl<'a> Response<'a> {
             _ => "Error",
         };
         let mut headers = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nConnection: close\r\nCache-Control: no-store\r\n");
+        for (name, value) in extra_headers {
+            headers.push_str(&format!("{name}: {value}\r\n"));
+        }
         if let Some(length) = length {
             headers.push_str(&format!("Content-Length: {length}\r\n"));
         }
         headers.push_str("\r\n");
         self.stream.write_all(headers.as_bytes())
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stream.write_all(bytes)
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+
+    pub fn redirect(&mut self, location: &str) -> io::Result<()> {
+        let headers = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+        );
+        self.stream.write_all(headers.as_bytes())
+    }
+
+    fn header(&mut self, status: u16, content_type: &str, length: Option<usize>) -> io::Result<()> {
+        self.write_raw_headers(status, content_type, &[], length)
     }
 
     pub fn json(&mut self, status: u16, value: &Value) -> io::Result<()> {
@@ -490,6 +600,7 @@ mod tests {
         }
         for (extra, status) in [
             ("Origin:\r\n", 403),
+            ("Origin: http://evil.com\r\n", 403),
             ("", 401),
             ("Authorization: Bearer wrong\r\n", 401),
             ("Authorization: bearer secret\r\n", 200),
@@ -500,6 +611,15 @@ mod tests {
                 exchange(raw.as_bytes(), Some("secret")).map_or_else(|e| e.status, |_| 200),
                 status
             );
+        }
+        // Same-origin browser requests to /ui and proxied routes are allowed; cross-origin or cross-site are rejected.
+        for (req, status) in [
+            ("GET /ui/ HTTP/1.1\r\nHost: 127.0.0.1:8421\r\nOrigin: http://127.0.0.1:8421\r\nSec-Fetch-Site: same-origin\r\n\r\n", 200),
+            ("POST /v1/custom/turns HTTP/1.1\r\nHost: 127.0.0.1:8421\r\nOrigin: http://127.0.0.1:8421\r\nSec-Fetch-Site: same-origin\r\n\r\n", 200),
+            ("POST /v1/custom/turns HTTP/1.1\r\nHost: 127.0.0.1:8421\r\nOrigin: http://127.0.0.1:9999\r\n\r\n", 403),
+            ("POST /v1/custom/turns HTTP/1.1\r\nHost: 127.0.0.1:8421\r\nSec-Fetch-Site: cross-site\r\n\r\n", 403),
+        ] {
+            assert_eq!(exchange(req.as_bytes(), None).map_or_else(|e| e.status, |_| 200), status, "{req}");
         }
     }
 

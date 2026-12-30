@@ -1,5 +1,5 @@
-//! The control socket carries one JSON line in each direction for a one-shot
-//! command. A follow request leaves the read side open for status changes.
+//! Unix control socket client: one JSON line per request with deadline-bounded
+//! nonblocking I/O, plus streaming `follow` status subscriptions.
 
 use std::{
     fmt,
@@ -21,15 +21,12 @@ use serde_json::{json, Value};
 
 use crate::{chat::terminal::single_line, status::Status};
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
-pub struct LocalModel {
-    pub id: String,
-    pub quant: String,
-    pub weights_sha256: Option<String>,
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ApiToken {
+    pub token: String,
     #[serde(default)]
-    pub state: Option<String>,
-    #[serde(default)]
-    pub loaded: bool,
+    pub node_id: String,
+    pub expires_at: u64,
 }
 
 pub const START: &str = "Agent not running. Run sudo systemctl start publicompute-agent";
@@ -46,9 +43,17 @@ pub enum Socket {
 }
 
 impl Socket {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Explicit(path) => Some(path.as_path()),
+            Self::Default => None,
+        }
+    }
+
     fn connect(&self, deadline: Instant) -> Result<UnixStream, String> {
         const RUNTIME_SOCKET: &str = "/run/publicompute-agent/agent.sock";
         let installed = Path::new("/etc/systemd/system/publicompute-agent.service").exists();
+        // Order: explicit --socket/--data-dir, runtime socket, legacy/dev fallback.
         let path = match self {
             Self::Explicit(path) => path.clone(),
             Self::Default => {
@@ -236,6 +241,7 @@ fn check_reply(value: Value) -> Result<Value, RequestError> {
         return Ok(value);
     }
     let code = value["error"].as_str().unwrap_or_default();
+    // Surface effective pause state even when disk persistence could not be confirmed.
     if code == "durability_uncertain" {
         if let Some(paused) = value["paused"].as_bool() {
             return Err(RequestError::Transport(format!("pause state applied (paused={paused}), but durability is uncertain")));
@@ -250,24 +256,47 @@ pub fn get_status(socket: &Socket) -> Result<Status, String> {
     serde_json::from_value(v["status"].clone()).map_err(|e| format!("unexpected status from the agent: {e}"))
 }
 
-pub fn get_models(socket: &Socket) -> Result<Vec<LocalModel>, String> {
-    let v = request(socket, &json!({"op": "models"}))?;
-    serde_json::from_value(v["models"].clone()).map_err(|e| format!("unexpected model list: {e}"))
+pub fn sign_api_token(socket: &Socket) -> Result<ApiToken, RequestError> {
+    let v = request_within(socket, &json!({"op": "sign_api_token"}), REQUEST_TIMEOUT)?;
+    let token: ApiToken = serde_json::from_value(v)
+        .map_err(|e| RequestError::Transport(format!("unexpected token reply from the agent: {e}")))?;
+    if token.token.is_empty() {
+        return Err(RequestError::Transport("the agent returned an empty API token".into()));
+    }
+    Ok(token)
 }
 
-/// `force` downloads the weights even when the line is below the network standard.
-pub fn set_preference(socket: &Socket, model: Option<&str>, quant: Option<&str>, weights_sha256: Option<&str>, force: bool) -> Result<Value, String> {
-    let mut req = match model {
-        Some(m) => json!({"op": "preference", "mode": "use", "model": m, "quant": quant}),
-        None => json!({"op": "preference", "mode": "free"}),
-    };
-    if let Some(sha) = weights_sha256 {
-        req["weights_sha256"] = json!(sha);
+pub fn is_agent_unavailable(err: &str) -> bool {
+    err == INSTALL || err == START
+}
+
+pub fn set_download_policy(socket: &Socket, policy: &str) -> Result<Value, String> {
+    if !matches!(policy, "slice" | "full") {
+        return Err("download policy must be slice or full".into());
     }
-    if force {
-        req["force"] = json!(true);
+    request(socket, &json!({"op": "download_policy", "policy": policy}))
+}
+
+pub fn set_preference(
+    socket: &Socket,
+    mode: &str,
+    download_policy: Option<&str>,
+) -> Result<Value, String> {
+    if !matches!(mode, "idle" | "lucky") {
+        return Err("mode must be idle or lucky".into());
+    }
+    let mut req = json!({"op": "preference", "mode": mode});
+    if let Some(policy) = download_policy {
+        if !matches!(policy, "slice" | "full") {
+            return Err("download policy must be slice or full".into());
+        }
+        req["download_policy"] = json!(policy);
     }
     request(socket, &req)
+}
+
+pub fn set_lucky(socket: &Socket, download_policy: Option<&str>) -> Result<Value, String> {
+    set_preference(socket, "lucky", download_policy)
 }
 
 pub fn set_pause(socket: &Socket, active: bool) -> Result<(), String> {
@@ -310,6 +339,7 @@ fn follow_replies(stream: impl Read + AsFd, silence: Duration, mut on_status: im
             Some(false) => return reply_ok(v).map(|_| ()),
             None => continue,
         }
+        // Ignore malformed/partial snapshots without resetting the silence watchdog.
         if let Ok(st) = serde_json::from_value(v["status"].clone()) {
             deadline = Instant::now() + silence;
             if !on_status(st) {
@@ -341,7 +371,7 @@ mod tests {
     #[test]
     fn write_request_uses_the_remaining_deadline_under_backpressure() {
         let (mut client, _peer) = socket_pair();
-        let request = json!({"op": "preference", "model": "x".repeat(1024 * 1024)});
+        let request = json!({"op": "status", "pad": "x".repeat(1024 * 1024)});
         let started = Instant::now();
         let budget = Duration::from_millis(100);
         let err = write_request(&mut client, &request, started + budget).unwrap_err();

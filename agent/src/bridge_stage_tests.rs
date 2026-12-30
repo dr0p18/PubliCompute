@@ -9,18 +9,13 @@
 //! Release tests bound the increase in median token latency. The teardown
 //! test drops a bridge during generation to exercise stall handling.
 
+use super::real_tests::{
+    test_delta_channel, ChatMessage, ChatRole, InferenceRequest, SamplingParams, TestGeneration, TestHead,
+};
 use super::tests::{prossimo, tempdir};
 use super::*;
-use crate::engine::{
-    progress::Progress,
-    stages::{delta_channel, StadiEngine},
-    Generation, Limits,
-};
 use crate::bridge::{tests::relay_di_prova, Bridge};
-use publicompute_proto::{
-    common::ModelRef,
-    node::{ChatMessage, ChatRole, InferenceRequest, SamplingParams},
-};
+use publicompute_proto::common::ModelRef;
 use sha2::{Digest, Sha256};
 
 const PROMPT: [&str; 4] =
@@ -33,21 +28,10 @@ fn ambiente() -> Option<(PathBuf, PathBuf)> {
     Some((PathBuf::from(std::env::var("PUBLICOMPUTE_STAGE_BIN").ok()?), PathBuf::from(std::env::var("PUBLICOMPUTE_STAGE_MODEL").ok()?)))
 }
 
-fn limiti(stallo_s: u64) -> Limits {
-    Limits {
-        prefill_stall: Duration::from_secs(60),
-        decode_stall: Duration::from_secs(stallo_s),
-        request_max: Duration::from_secs(300),
-        call_timeout: Duration::from_secs(5),
-        step_timeout: Duration::from_secs(5),
-        probe_timeout: Duration::from_secs(5),
-    }
-}
-
 fn request(text: &str, max_tokens: u32) -> InferenceRequest {
     InferenceRequest {
         request_id: "r".into(),
-        messages: vec![ChatMessage { role: ChatRole::User as i32, content: text.into() }],
+        messages: vec![ChatMessage { role: ChatRole::User, content: text.into() }],
         sampling: Some(SamplingParams { max_tokens, temperature: 0.0, ..Default::default() }),
     }
 }
@@ -58,7 +42,7 @@ struct Chain {
     head: Arc<Stages>,
     rx_c: mpsc::Receiver<StageStatus>,
     rx_t: mpsc::Receiver<StageStatus>,
-    eng: Arc<StadiEngine>,
+    eng: Arc<TestHead>,
     log_testa: PathBuf,
     log_coda: PathBuf,
 }
@@ -137,7 +121,7 @@ async fn avvia_catena(name: &str, d: &Path, bin: &Path, model: &Path, sha: &[u8]
     let s = prossimo(&mut rx_t).await;
     assert_eq!(s.state(), State::Ready, "{s:?}");
     println!("chain {name} ready: head started in {:.1} s", s.load_seconds);
-    let eng = Arc::new(StadiEngine { stages: head.clone(), attive: Default::default(), limits: limiti(stallo_s), progress: Arc::new(Progress::default()) });
+    let eng = Arc::new(TestHead { stages: head.clone(), timeout: Duration::from_secs(stallo_s) });
     let log = |role: &str| d.join(format!("{name}-{role}")).join(format!("stage-{name}-1.log"));
     Chain { tail, head, rx_c, rx_t, eng, log_testa: log("head"), log_coda: log("tail") }
 }
@@ -157,12 +141,12 @@ async fn ferma_catena(mut c: Chain) {
 
 /// Run four conversations concurrently and return generations and estimated
 /// token intervals. Divide each delta gap by the number of tokens it covers.
-async fn quattro_insieme(eng: &Arc<StadiEngine>) -> (Vec<Generation>, Vec<f64>) {
+async fn quattro_insieme(eng: &Arc<TestHead>) -> (Vec<TestGeneration>, Vec<f64>) {
     let mut task = Vec::new();
     for p in PROMPT {
         let e = eng.clone();
         task.push(tokio::spawn(async move {
-            let (dtx, mut drx, _) = delta_channel();
+            let (dtx, mut drx, _) = test_delta_channel();
             let timings = tokio::spawn(async move {
                 let (mut v, mut previous) = (Vec::new(), None::<Instant>);
                 while let Some(d) = drx.recv().await {
@@ -190,10 +174,10 @@ async fn quattro_insieme(eng: &Arc<StadiEngine>) -> (Vec<Generation>, Vec<f64>) 
 }
 
 /// Submit each conversation after the previous one finishes to keep batch shapes deterministic.
-async fn quattro_in_fila(eng: &Arc<StadiEngine>) -> (Vec<Generation>, Vec<f64>) {
+async fn quattro_in_fila(eng: &Arc<TestHead>) -> (Vec<TestGeneration>, Vec<f64>) {
     let (mut gen, mut timings) = (Vec::new(), Vec::new());
     for p in PROMPT {
-        let (dtx, mut drx, _) = delta_channel();
+        let (dtx, mut drx, _) = test_delta_channel();
         let e = eng.clone();
         let chat = tokio::spawn(async move { e.chat(&request(p, TOKEN), Some(dtx), None).await.expect("chat") });
         let mut previous = None::<Instant>;
@@ -218,12 +202,12 @@ fn p50(v: &[f64]) -> f64 {
 }
 
 /// Preserve token IDs and exact probability bits for the output comparison.
-fn impronta(g: &[Generation]) -> Vec<(Vec<u32>, Vec<u32>)> {
-    g.iter().map(|x| (x.token_ids.clone(), x.probs.iter().map(|p| p.chosen_logprob.to_bits()).collect())).collect()
+fn impronta(g: &[TestGeneration]) -> Vec<(Vec<u32>, Vec<u32>)> {
+    g.iter().map(|x| (x.token_ids.clone(), x.probs.iter().map(|p| p.to_bits()).collect())).collect()
 }
 
 /// Return counts of mismatched tokens and probability bit patterns by conversation.
-fn differenze(a: &[Generation], b: &[Generation]) -> (usize, usize) {
+fn differenze(a: &[TestGeneration], b: &[TestGeneration]) -> (usize, usize) {
     let (mut tok, mut lp) = (0, 0);
     for (x, y) in impronta(a).iter().zip(impronta(b).iter()) {
         tok += x.0.len().abs_diff(y.0.len()) + x.0.iter().zip(&y.0).filter(|(p, q)| p != q).count();
@@ -604,7 +588,7 @@ async fn real_bridge_disconnect_releases_stages() {
     let g = c.eng.chat(&request(PROMPT[0], 16), None, None).await.unwrap();
     assert_eq!(g.token_ids.len(), 16);
 
-    let (dtx, mut drx, _) = delta_channel();
+    let (dtx, mut drx, _) = test_delta_channel();
     let e = c.eng.clone();
     let chat = tokio::spawn(async move { e.chat(&request(PROMPT[3], 400), Some(dtx), None).await });
     let mut visti = 0;

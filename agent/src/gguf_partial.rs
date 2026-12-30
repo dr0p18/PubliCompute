@@ -1,9 +1,12 @@
+//! Partial GGUF reader and slice-first stage recomposer.
+//! Emits standalone 4 KiB-aligned slices for direct I/O streaming.
+
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     future::Future,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -30,13 +33,15 @@ use crate::{
 const MAX_HEADER_BYTES: usize = 32 * 1024 * 1024;
 const MAX_KV: usize = 4096;
 const MAX_TENSORS: usize = 16384;
-const MAX_SPLITS: usize = 32;
+const MAX_SPLITS: usize = 64;
 const MAX_KEY_LEN: usize = 256;
 const MAX_STRING_LEN: usize = 4096;
 const MAX_TEMPLATE_LEN: usize = 64 * 1024;
 const MAX_TOK_ARRAY_LEN: usize = 1_000_000;
 const GGML_MAX_NAME: usize = 64;
 const DEFAULT_ALIGNMENT: u64 = 32;
+/// 4 KiB alignment for `O_DIRECT`. Merkle roots hash raw tensor bytes, so header padding never changes them.
+pub(crate) const RECOMPOSED_ALIGNMENT: u64 = 4096;
 const DEFAULT_COALESCE_GAP: u64 = 2 * 1024 * 1024;
 const DEFAULT_MAX_RANGE_BYTES: u64 = 128 * 1024 * 1024;
 const DISK_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -1133,14 +1138,18 @@ pub(crate) fn safe_local_name(name: &str) -> bool {
         && !name.contains(['/', '\\', ':', '\0'])
         && !name.contains("..")
         && !name.ends_with(".agent.part")
+        && !name.ends_with(".agent.part.resume")
 }
 
+#[derive(Clone)]
 pub struct ValidatedCustomSource {
     pub model_fp: String,
     /// The files of the model and its PLE table, without the draft file.
     pub source: CustomStageSource,
     /// Separate draft block, kept apart so that header inspection never requests it.
     pub tail_mtp: Option<CustomStageFile>,
+    /// Optional expected GGUF header SHA-256 (`None` for compiled-in manifest models).
+    pub expected_header_sha256: Option<String>,
 }
 
 /// Stage weights and their reports share the cache directory with the files stored under their own name.
@@ -1234,6 +1243,7 @@ pub fn validate_custom_source(
         model_fp: hex::encode(fingerprint),
         source,
         tail_mtp,
+        expected_header_sha256: Some(src.header_sha256.clone()),
     })
 }
 
@@ -1272,7 +1282,10 @@ pub async fn inspect_custom_model<'a>(
         .collect();
     let mut source = HttpRangeSource::with_files(client, &files, MAX_SPLITS + 1)?;
     let (first, bytes) = read_header_cancellable(&mut source, 0, cancel).await?;
-    check_header_sha256(&first.header_sha256, Some(&src.header_sha256))?;
+    check_header_sha256(
+        &first.header_sha256,
+        validated.expected_header_sha256.as_deref(),
+    )?;
     let count = first.split_count(&bytes)?;
     let (_, external_ple) = classify_custom_files(src, count)?;
     source.files.truncate(count);
@@ -1425,6 +1438,8 @@ fn tensor_layer(name: &str, block_count: u32) -> Result<Option<u32>> {
         .ok_or_else(|| invalid(format!("invalid block tensor name {name:?}")))
 }
 
+// Role-based tensor selection: embeddings on head (and tail if tied/MTP); external PLE excluded;
+// output/hc_head_read/output_res_score on tail only; fused layer n_layer on tail with include_mtp.
 fn select_stage_tensors<'a>(
     model: &'a ParsedModel,
     spec: &StageSliceSpec,
@@ -1473,6 +1488,8 @@ fn select_stage_tensors<'a>(
         } else if name.starts_with("output.")
             || name.starts_with("output_norm.")
             || name.starts_with("output_hc_")
+            || name.starts_with("output_res_score.")
+            || name.starts_with("hc_head_read.")
         {
             is_tail
         } else {
@@ -1511,30 +1528,47 @@ fn put_string(bytes: &mut Vec<u8>, value: &str) {
 
 struct OutputHeader {
     bytes: Vec<u8>,
+    alignment: u64,
     data_offset: u64,
     exact_size: u64,
 }
 
+// Strip `split.*`, enforce >= 4 KiB `general.alignment`, and repack tensors contiguously.
 fn build_recomposed_header(model: &ParsedModel, selected: &[&Tensor]) -> Result<OutputHeader> {
-    let mut bytes = b"GGUF".to_vec();
-    bytes.extend_from_slice(&model.first.version.to_le_bytes());
-    bytes.extend_from_slice(&(selected.len() as u64).to_le_bytes());
-    let kept = model
+    let alignment = model.first.alignment.max(RECOMPOSED_ALIGNMENT);
+    if !alignment.is_power_of_two() || alignment > u32::MAX as u64 {
+        return Err(invalid("recomposed alignment overflow"));
+    }
+    let kept: Vec<&Kv> = model
         .first
         .kvs
         .iter()
-        .filter(|kv| !kv.key.starts_with("split."));
-    bytes.extend_from_slice(&(kept.clone().count() as u64).to_le_bytes());
+        .filter(|kv| !kv.key.starts_with("split."))
+        .collect();
+    let has_alignment_kv = kept.iter().any(|kv| kv.key == "general.alignment");
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend_from_slice(&model.first.version.to_le_bytes());
+    bytes.extend_from_slice(&(selected.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&(kept.len() as u64 + u64::from(!has_alignment_kv)).to_le_bytes());
     for kv in kept {
         put_string(&mut bytes, &kv.key);
-        bytes.extend_from_slice(&kv.value_type.to_le_bytes());
-        if model.normalize_nextn && kv.key == "deepseek4.nextn_predict_layers" {
-            bytes.extend_from_slice(&0u32.to_le_bytes());
+        if kv.key == "general.alignment" {
+            bytes.extend_from_slice(&KV_U32.to_le_bytes());
+            bytes.extend_from_slice(&(alignment as u32).to_le_bytes());
         } else {
-            bytes.extend_from_slice(&model.first_bytes[kv.payload.clone()]);
+            bytes.extend_from_slice(&kv.value_type.to_le_bytes());
+            if model.normalize_nextn && kv.key == "deepseek4.nextn_predict_layers" {
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&model.first_bytes[kv.payload.clone()]);
+            }
         }
     }
-    let alignment = model.first.alignment;
+    if !has_alignment_kv {
+        put_string(&mut bytes, "general.alignment");
+        bytes.extend_from_slice(&KV_U32.to_le_bytes());
+        bytes.extend_from_slice(&(alignment as u32).to_le_bytes());
+    }
     let mut offset = 0u64;
     for tensor in selected {
         put_string(&mut bytes, &tensor.name);
@@ -1560,6 +1594,7 @@ fn build_recomposed_header(model: &ParsedModel, selected: &[&Tensor]) -> Result<
         .ok_or_else(|| invalid("output size overflow"))?;
     Ok(OutputHeader {
         bytes,
+        alignment,
         data_offset,
         exact_size,
     })
@@ -1741,16 +1776,255 @@ pub(crate) fn file_stamp(path: &Path, expected_size: u64) -> Result<Option<FileS
     }
 }
 
+const PARTIAL_RESUME_VERSION: u32 = 1;
+const MAX_RESUME_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PartialResume {
+    version: u32,
+    header_sha256: String,
+    exact_size: u64,
+    alignment: u64,
+    data_offset: u64,
+    tensor_sha256: BTreeMap<String, String>,
+}
+
+struct ResumeCheckpoint {
+    path: PathBuf,
+    header_sha256: String,
+    exact_size: u64,
+    alignment: u64,
+    data_offset: u64,
+}
+
+impl ResumeCheckpoint {
+    fn to_resume(&self, tensor_sha256: &BTreeMap<String, String>) -> PartialResume {
+        PartialResume {
+            version: PARTIAL_RESUME_VERSION,
+            header_sha256: self.header_sha256.clone(),
+            exact_size: self.exact_size,
+            alignment: self.alignment,
+            data_offset: self.data_offset,
+            tensor_sha256: tensor_sha256.clone(),
+        }
+    }
+}
+
 fn partial_path(dest: &Path) -> PathBuf {
     let mut part = dest.as_os_str().to_os_string();
     part.push(".agent.part");
     part.into()
 }
 
+fn resume_path(dest: &Path) -> PathBuf {
+    let mut part = dest.as_os_str().to_os_string();
+    part.push(".agent.part.resume");
+    part.into()
+}
+
+fn write_resume_checkpoint(path: &Path, resume: &PartialResume) -> io::Result<()> {
+    let parent = parent_dir(path);
+    let tmp = parent.join(format!(".resume-{:016x}.agent.part", rand::random::<u64>()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let result = (|| {
+        serde_json::to_writer(&mut file, resume)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+async fn save_checkpoint(
+    checkpoint: &ResumeCheckpoint,
+    tensor_sha256: &BTreeMap<String, String>,
+) -> io::Result<()> {
+    let path = checkpoint.path.clone();
+    let resume = checkpoint.to_resume(tensor_sha256);
+    tokio::task::spawn_blocking(move || write_resume_checkpoint(&path, &resume))
+        .await
+        .map_err(io::Error::other)?
+}
+
+async fn sync_and_save_checkpoint(
+    file: &File,
+    checkpoint: &ResumeCheckpoint,
+    tensor_sha256: &BTreeMap<String, String>,
+) -> io::Result<()> {
+    let file = file.try_clone()?;
+    let path = checkpoint.path.clone();
+    let resume = checkpoint.to_resume(tensor_sha256);
+    tokio::task::spawn_blocking(move || {
+        file.sync_data()?;
+        write_resume_checkpoint(&path, &resume)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+fn load_partial_resume(
+    path: &Path,
+    header_sha256: &str,
+    header: &OutputHeader,
+) -> Option<PartialResume> {
+    let file = models::open_file(path, false).ok()?;
+    #[cfg(unix)]
+    if !is_named_file(&file, path) {
+        return None;
+    }
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_RESUME_BYTES {
+        return None;
+    }
+    let resume: PartialResume = serde_json::from_reader(BufReader::new(file)).ok()?;
+    if resume.version != PARTIAL_RESUME_VERSION
+        || resume.header_sha256 != header_sha256
+        || resume.exact_size != header.exact_size
+        || resume.alignment != header.alignment
+        || resume.data_offset != header.data_offset
+        || resume.tensor_sha256.is_empty()
+    {
+        return None;
+    }
+    Some(resume)
+}
+
+fn verify_header_bytes(
+    file: &mut File,
+    header_bytes: &[u8],
+    data_offset: u64,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = [0u8; BUFFER_BYTES];
+    let mut pos = 0usize;
+    while pos < header_bytes.len() {
+        check_cancelled(cancel)?;
+        let n = (header_bytes.len() - pos).min(BUFFER_BYTES);
+        file.read_exact(&mut buf[..n])?;
+        if buf[..n] != header_bytes[pos..pos + n] {
+            return Ok(false);
+        }
+        pos += n;
+    }
+    let mut offset = header_bytes.len() as u64;
+    while offset < data_offset {
+        check_cancelled(cancel)?;
+        let n = (data_offset - offset).min(BUFFER_BYTES as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        offset += n as u64;
+    }
+    Ok(true)
+}
+
+fn hash_file_range(
+    file: &mut File,
+    offset: u64,
+    size: u64,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = [0u8; BUFFER_BYTES];
+    let mut digest = Sha256::new();
+    let mut remaining = size;
+    while remaining > 0 {
+        check_cancelled(cancel)?;
+        let n = remaining.min(BUFFER_BYTES as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        digest.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_resumable(
+    partial: &mut PartialFile,
+    resume: &Path,
+    header_bytes: &[u8],
+    data_offset: u64,
+    alignment: u64,
+    existing_len: u64,
+    saved: &PartialResume,
+    targets: &[(String, u64, u64)],
+    cancel: &AtomicBool,
+    reservation: &mut Option<custom_cache::ReservationGuard>,
+) -> Result<(BTreeMap<String, String>, BTreeMap<u64, u64>, u64)> {
+    let mut copied = BTreeMap::new();
+    let mut prefilled = BTreeMap::new();
+    let mut verified_bytes = 0u64;
+    if verify_header_bytes(&mut partial.file, header_bytes, data_offset, cancel)? {
+        for (name, offset, nbytes) in targets {
+            let Some(expected) = saved.tensor_sha256.get(name) else {
+                break;
+            };
+            if !is_hex(expected, 64) {
+                break;
+            }
+            let Some(end) = offset.checked_add(*nbytes) else {
+                break;
+            };
+            if end > existing_len {
+                break;
+            }
+            let actual = hash_file_range(&mut partial.file, *offset, *nbytes, cancel)?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                break;
+            }
+            copied.insert(name.clone(), actual);
+            prefilled.insert(*offset, end);
+            verified_bytes = pad(end, alignment)?.min(existing_len);
+            if let Some(reservation) = reservation {
+                reservation.shrink_by(*nbytes);
+            }
+        }
+    }
+    if copied.is_empty() {
+        partial.file.set_len(0)?;
+        let _ = fs::remove_file(resume);
+        verified_bytes = 0;
+    }
+    partial.file.seek(SeekFrom::Start(0))?;
+    Ok((copied, prefilled, verified_bytes))
+}
+
+struct ResumedPartial {
+    partial: PartialFile,
+    copied: BTreeMap<String, String>,
+    prefilled: BTreeMap<u64, u64>,
+    verified_bytes: u64,
+}
+
 struct PartialFile {
     file: File,
     path: PathBuf,
+    resume_path: Option<PathBuf>,
     renamed: bool,
+    keep_on_drop: bool,
 }
 
 #[cfg(unix)]
@@ -1763,7 +2037,7 @@ fn is_named_file(file: &File, path: &Path) -> bool {
 }
 
 impl PartialFile {
-    fn open(dest: &Path) -> Result<Self> {
+    fn open_locked(dest: &Path, resume_path: Option<PathBuf>, truncate: bool) -> Result<Self> {
         let path = partial_path(dest);
         let file = models::open_file(&path, true).map_err(io::Error::other)?;
         // Lock before truncating a leftover partial or touching an active writer's file.
@@ -1775,7 +2049,9 @@ impl PartialFile {
         let partial = Self {
             file,
             path,
+            resume_path,
             renamed: false,
+            keep_on_drop: false,
         };
         #[cfg(unix)]
         {
@@ -1784,8 +2060,97 @@ impl PartialFile {
                 .file
                 .set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        partial.file.set_len(0)?;
+        if truncate {
+            partial.file.set_len(0)?;
+        }
         Ok(partial)
+    }
+
+    fn open(dest: &Path) -> Result<Self> {
+        Self::open_locked(dest, None, true)
+    }
+
+    async fn open_resumable(
+        dest: &Path,
+        header_sha256: &str,
+        header: &OutputHeader,
+        selected: &[&Tensor],
+        progress: &mut DownloadProgress<'_>,
+    ) -> Result<ResumedPartial> {
+        let resume = resume_path(dest);
+        let mut partial = Self::open_locked(dest, Some(resume.clone()), false)?;
+        let existing_len = partial.file.metadata()?.len();
+        let saved = if existing_len >= header.data_offset && existing_len <= header.exact_size {
+            load_partial_resume(&resume, header_sha256, header)
+        } else {
+            None
+        };
+        let Some(saved) = saved else {
+            if existing_len != 0 {
+                partial.file.set_len(0)?;
+            }
+            let _ = fs::remove_file(&resume);
+            return Ok(ResumedPartial {
+                partial,
+                copied: BTreeMap::new(),
+                prefilled: BTreeMap::new(),
+                verified_bytes: 0,
+            });
+        };
+
+        let mut targets = Vec::with_capacity(selected.len());
+        let mut offset = header.data_offset;
+        for tensor in selected {
+            targets.push(((*tensor).name.clone(), offset, tensor.nbytes));
+            offset = pad(offset + tensor.nbytes, header.alignment)?;
+        }
+        let header_bytes = header.bytes.clone();
+        let data_offset = header.data_offset;
+        let alignment = header.alignment;
+        let mut reservation = progress.reservation.take();
+        partial.keep_on_drop = true;
+        let (resumed, reservation) =
+            blocking_progress(progress, header.exact_size, move |cancel, _| {
+                let result = verify_resumable(
+                    &mut partial,
+                    &resume,
+                    &header_bytes,
+                    data_offset,
+                    alignment,
+                    existing_len,
+                    &saved,
+                    &targets,
+                    cancel,
+                    &mut reservation,
+                );
+                match result {
+                    Ok((copied, prefilled, verified_bytes)) => {
+                        partial.keep_on_drop = !copied.is_empty();
+                        Ok((
+                            ResumedPartial {
+                                partial,
+                                copied,
+                                prefilled,
+                                verified_bytes,
+                            },
+                            reservation,
+                        ))
+                    }
+                    Err(RecomposeError::Cancelled) => {
+                        partial.keep_on_drop = true;
+                        drop(partial);
+                        Err(RecomposeError::Cancelled)
+                    }
+                    Err(err) => {
+                        partial.keep_on_drop = false;
+                        drop(partial);
+                        Err(err)
+                    }
+                }
+            })
+            .await?;
+        progress.reservation = reservation;
+        Ok(resumed)
     }
 
     fn install(mut self, dest: &Path, cancel: &AtomicBool) -> Result<()> {
@@ -1800,6 +2165,9 @@ impl PartialFile {
         }
         fs::rename(&self.path, dest)?;
         self.renamed = true;
+        if let Some(resume) = &self.resume_path {
+            let _ = fs::remove_file(resume);
+        }
         #[cfg(unix)]
         if let Err(error) = dir.sync_all() {
             if !matches!(
@@ -1832,12 +2200,15 @@ async fn sync_file(file: &File) -> Result<()> {
 
 impl Drop for PartialFile {
     fn drop(&mut self) {
-        if !self.renamed {
+        if !self.renamed && !self.keep_on_drop {
             #[cfg(unix)]
             if !is_named_file(&self.file, &self.path) {
                 return;
             }
             let _ = fs::remove_file(&self.path);
+            if let Some(resume) = &self.resume_path {
+                let _ = fs::remove_file(resume);
+            }
         }
     }
 }
@@ -1948,11 +2319,21 @@ fn copy_siblings(
     sibling: &SiblingSource<'_>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u64),
+    copied: &mut BTreeMap<String, String>,
     prefilled: &mut BTreeMap<u64, u64>,
     reservation: &mut Option<custom_cache::ReservationGuard>,
-) -> Result<BTreeMap<String, String>> {
-    let mut copied = BTreeMap::new();
-    let mut done = 0;
+) -> Result<()> {
+    if copied.len() >= targets.len() {
+        return Ok(());
+    }
+    let mut done = targets
+        .iter()
+        .filter(|target| copied.contains_key(&target.name))
+        .map(|target| target.nbytes)
+        .sum();
+    if done > 0 {
+        on_progress(done);
+    }
     let mut unsynced = 0;
     for (path, sidecar) in custom_cache::read_stage_sidecars(sibling.sibling_dir)? {
         check_cancelled(cancel)?;
@@ -2028,9 +2409,10 @@ fn copy_siblings(
     }
     check_cancelled(cancel)?;
     partial.file.seek(SeekFrom::Start(0))?;
-    Ok(copied)
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_stage(
     source: &mut impl RangeSource,
     model: &ParsedModel,
@@ -2039,10 +2421,11 @@ async fn write_stage(
     options: &RecomposeOptions,
     file: impl Read + Write + Send,
     sync: Option<&File>,
-    mut tensor_sha256: BTreeMap<String, String>,
+    tensor_sha256: &mut BTreeMap<String, String>,
     prefilled: &BTreeMap<u64, u64>,
+    checkpoint: Option<&ResumeCheckpoint>,
     progress: &mut DownloadProgress<'_>,
-) -> Result<(String, BTreeMap<String, String>)> {
+) -> Result<String> {
     let mut output = HashWriter::new(file);
     output.write(&header.bytes)?;
     output.pad_to(header.data_offset, progress.cancel)?;
@@ -2077,11 +2460,20 @@ async fn write_stage(
                 }
             }
             let before = output.written;
-            output.pad_to(pad(before, model.first.alignment)?, progress.cancel)?;
+            output.pad_to(pad(before, header.alignment)?, progress.cancel)?;
             progress.wrote(output.written - before);
             if let Some(file) = sync.filter(|_| output.written - synced >= SYNC_BYTES) {
                 sync_file(file).await?;
                 synced = output.written;
+                if let Some(checkpoint) = checkpoint.filter(|_| !tensor_sha256.is_empty()) {
+                    if let Err(error) = save_checkpoint(checkpoint, tensor_sha256).await {
+                        tracing::warn!(
+                            path = %checkpoint.path.display(),
+                            %error,
+                            "could not update partial download resume checkpoint"
+                        );
+                    }
+                }
             }
             progress.report(output.written + local_remaining, header.exact_size);
             pending = &pending[1..];
@@ -2137,7 +2529,7 @@ async fn write_stage(
                                     );
                                     let before = output.written;
                                     output.pad_to(
-                                        pad(before, model.first.alignment)?,
+                                        pad(before, header.alignment)?,
                                         progress.cancel,
                                     )?;
                                     progress.wrote(output.written - before);
@@ -2156,6 +2548,15 @@ async fn write_stage(
             if let Some(file) = sync.filter(|_| output.written - synced >= SYNC_BYTES) {
                 sync_file(file).await?;
                 synced = output.written;
+                if let Some(checkpoint) = checkpoint.filter(|_| !tensor_sha256.is_empty()) {
+                    if let Err(error) = save_checkpoint(checkpoint, tensor_sha256).await {
+                        tracing::warn!(
+                            path = %checkpoint.path.display(),
+                            %error,
+                            "could not update partial download resume checkpoint"
+                        );
+                    }
+                }
             }
         }
         pending = &pending[count..];
@@ -2165,7 +2566,7 @@ async fn write_stage(
             "incorrect recomposed file length".into(),
         ));
     }
-    Ok((hex::encode(output.digest.finalize()), tensor_sha256))
+    Ok(hex::encode(output.digest.finalize()))
 }
 
 pub async fn recompose(
@@ -2197,7 +2598,8 @@ pub async fn recompose(
     Ok(report)
 }
 
-/// Reuse the parsed headers and the remote validators held by the inspected source.
+/// Recompose one layer slice (slice-first) or a complementary range for full-model completion.
+/// Reuses SHA-256-verified sibling tensors before issuing remote Range requests.
 pub async fn recompose_model_with_progress(
     source: &mut impl RangeSource,
     model: &ParsedModel,
@@ -2222,68 +2624,88 @@ pub async fn recompose_model_with_progress(
     let selected = select_stage_tensors(model, spec)?;
     let header = build_recomposed_header(model, &selected)?;
     prepare_destination(dest)?;
-    let mut partial = PartialFile::open(dest)?;
-    check_space(space, dest, header.exact_size, options.disk_reserve_bytes)?;
-    progress.report(0, header.exact_size);
-    let mut copied = BTreeMap::new();
-    let mut prefilled = BTreeMap::new();
+    let ResumedPartial {
+        mut partial,
+        mut copied,
+        mut prefilled,
+        verified_bytes,
+    } = PartialFile::open_resumable(dest, &model.info.header_sha256, &header, &selected, progress)
+        .await?;
+    let extra_needed = header.exact_size.saturating_sub(verified_bytes);
+    check_space(space, dest, extra_needed, options.disk_reserve_bytes)?;
+    progress.report(verified_bytes, header.exact_size);
     if let Some(sibling) = sibling {
         if sibling.sibling_dir != parent_dir(dest)
             || !is_hex(sibling.expected_model_fp, 64)
             || !is_hex(sibling.expected_commit_sha, 40)
             || !is_hex(sibling.expected_header_sha256, 64)
         {
+            partial.keep_on_drop = false;
             return Err(RecomposeError::InvalidStage(
                 "invalid sibling source identity or directory".into(),
             ));
         }
-        check_header_sha256(
+        if let Err(err) = check_header_sha256(
             &model.info.header_sha256,
             Some(sibling.expected_header_sha256),
-        )?;
-        let mut offset = header.data_offset;
-        let mut targets = Vec::with_capacity(selected.len());
-        for tensor in &selected {
-            targets.push(Tensor {
-                offset,
-                ..(*tensor).clone()
-            });
-            offset = pad(offset + tensor.nbytes, model.first.alignment)?;
+        ) {
+            partial.keep_on_drop = false;
+            return Err(err);
         }
-        let dest = dest.to_path_buf();
-        let dir = sibling.sibling_dir.to_path_buf();
-        let model_fp = sibling.expected_model_fp.to_owned();
-        let commit = sibling.expected_commit_sha.to_owned();
-        let header_sha = sibling.expected_header_sha256.to_owned();
-        let mut reservation = progress.reservation.take();
-        (partial, copied, prefilled, progress.reservation) =
-            blocking_progress(progress, header.exact_size, move |cancel, on_progress| {
-                let sibling = SiblingSource {
-                    sibling_dir: &dir,
-                    expected_model_fp: &model_fp,
-                    expected_commit_sha: &commit,
-                    expected_header_sha256: &header_sha,
-                };
-                let copied = copy_siblings(
-                    &mut partial,
-                    &dest,
-                    targets,
-                    &sibling,
-                    cancel,
-                    on_progress,
-                    &mut prefilled,
-                    &mut reservation,
-                )?;
-                Ok((partial, copied, prefilled, reservation))
-            })
-            .await?;
+        if copied.len() < selected.len() {
+            let mut offset = header.data_offset;
+            let mut targets = Vec::with_capacity(selected.len());
+            for tensor in &selected {
+                targets.push(Tensor {
+                    offset,
+                    ..(*tensor).clone()
+                });
+                offset = pad(offset + tensor.nbytes, header.alignment)?;
+            }
+            let dest = dest.to_path_buf();
+            let dir = sibling.sibling_dir.to_path_buf();
+            let model_fp = sibling.expected_model_fp.to_owned();
+            let commit = sibling.expected_commit_sha.to_owned();
+            let header_sha = sibling.expected_header_sha256.to_owned();
+            let mut reservation = progress.reservation.take();
+            (partial, copied, prefilled, progress.reservation) =
+                blocking_progress(progress, header.exact_size, move |cancel, on_progress| {
+                    let sibling = SiblingSource {
+                        sibling_dir: &dir,
+                        expected_model_fp: &model_fp,
+                        expected_commit_sha: &commit,
+                        expected_header_sha256: &header_sha,
+                    };
+                    copy_siblings(
+                        &mut partial,
+                        &dest,
+                        targets,
+                        &sibling,
+                        cancel,
+                        on_progress,
+                        &mut copied,
+                        &mut prefilled,
+                        &mut reservation,
+                    )?;
+                    Ok((partial, copied, prefilled, reservation))
+                })
+                .await?;
+        }
     }
+    partial.keep_on_drop = false;
     let options = RecomposeOptions {
         max_range_bytes: options.max_range_bytes.min(SYNC_BYTES),
         ..*options
     };
+    let checkpoint = ResumeCheckpoint {
+        path: resume_path(dest),
+        header_sha256: model.info.header_sha256.clone(),
+        exact_size: header.exact_size,
+        alignment: header.alignment,
+        data_offset: header.data_offset,
+    };
     let file = partial.file.try_clone()?;
-    let (output_sha256, tensor_sha256) = write_stage(
+    let output_sha256 = match write_stage(
         source,
         model,
         &selected,
@@ -2291,11 +2713,31 @@ pub async fn recompose_model_with_progress(
         &options,
         &mut partial.file,
         Some(&file),
-        copied,
+        &mut copied,
         &prefilled,
+        Some(&checkpoint),
         progress,
     )
-    .await?;
+    .await
+    {
+        Ok(sha) => sha,
+        Err(err) => {
+            if matches!(err, RecomposeError::Cancelled | RecomposeError::Http(_))
+                && !copied.is_empty()
+            {
+                if let Err(save_err) = sync_and_save_checkpoint(&file, &checkpoint, &copied).await {
+                    tracing::warn!(
+                        path = %checkpoint.path.display(),
+                        %save_err,
+                        "could not save partial download resume checkpoint"
+                    );
+                } else {
+                    partial.keep_on_drop = true;
+                }
+            }
+            return Err(err);
+        }
+    };
     drop(file);
     install_partial(partial, dest, progress).await?;
     let stats = source.stats();
@@ -2303,7 +2745,7 @@ pub async fn recompose_model_with_progress(
         output_bytes: header.exact_size,
         tensor_bytes: selected.iter().map(|tensor| tensor.nbytes).sum(),
         output_sha256,
-        tensor_sha256,
+        tensor_sha256: copied,
         bytes_downloaded: stats.bytes - initial.bytes,
         range_requests: stats.requests - initial.requests,
         n_layer: model.info.n_layer,
@@ -2335,18 +2777,32 @@ fn read_local_header(file: &mut File, size: u64, cancel: &AtomicBool) -> Result<
     }
 }
 
-fn gpu_tensor_bytes<'a>(tensors: impl IntoIterator<Item = &'a Tensor>) -> u64 {
-    tensors
-        .into_iter()
-        .filter(|tensor| !tensor.name.starts_with("per_layer_token_embd."))
-        .map(|tensor| tensor.nbytes)
-        .sum()
+fn routed_expert_layer(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("blk.")?;
+    let (layer, suffix) = rest.split_once('.')?;
+    (suffix.starts_with("ffn_") && suffix.contains("_exps")).then_some(layer)
+}
+
+/// Match routed MoE expert tensors (`blk.<L>.ffn_*_exps*`) that live in host RAM under `--offload-experts-cpu`.
+#[cfg(test)]
+pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
+    routed_expert_layer(name).is_some()
 }
 
 fn local_header(path: &Path) -> Result<(Header, Vec<u8>)> {
     let mut file = models::open_file(path, false).map_err(io::Error::other)?;
     let size = file.metadata()?.len();
     read_local_header(&mut file, size, &AtomicBool::new(false))
+}
+
+/// Return `(name, absolute_file_offset, nbytes)` for every tensor in a local GGUF file.
+pub(crate) fn local_gguf_tensors(path: &Path) -> Result<Vec<(String, u64, u64)>> {
+    let (header, _) = local_header(path)?;
+    Ok(header
+        .tensors
+        .into_iter()
+        .map(|t| (t.name, header.data_offset.saturating_add(t.offset), t.nbytes))
+        .collect())
 }
 
 /// Draft block tensors of a qwen4exp model, named `blk.<layer>.<name>.weight`.
@@ -2383,20 +2839,56 @@ const QWEN4_MTP_TENSORS: [&str; 30] = [
     "nextn.hc_head_up",
 ];
 
-/// Check that a recomposed tail holds everything the stage reads to draft from the fused block.
-/// A missing tensor would otherwise surface only as a crash while the stage loads.
+/// Draft block weight tensors of a nemochonk model, named `blk.<layer>.<name>.weight`.
+const NEMOCHONK_MTP_WEIGHT_TENSORS: [&str; 23] = [
+    "attn_norm",
+    "nextn.eh_proj",
+    "nextn.enorm",
+    "nextn.hnorm",
+    "nextn.shared_head_norm",
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_output",
+    "indexer.q_norm",
+    "indexer.k_norm",
+    "indexer.attn_q_b",
+    "indexer.attn_k",
+    "indexer.proj",
+    "ffn_norm",
+    "ffn_gate_inp",
+    "ffn_latent_down",
+    "ffn_latent_up",
+    "ffn_routed_norm",
+    "ffn_up_exps",
+    "ffn_down_exps",
+    "ffn_up_shexp",
+    "ffn_down_shexp",
+];
+
+/// Draft block bias tensors of a nemochonk model, named `blk.<layer>.<name>.bias`.
+const NEMOCHONK_MTP_BIAS_TENSORS: [&str; 3] = [
+    "indexer.q_norm",
+    "indexer.k_norm",
+    "exp_probs_b",
+];
+
+/// Pre-load check for `qwen4exp`/`nemochonk` fused MTP tails (1 predictive layer, embedding shapes,
+/// required draft tensors, no unknown `nextn.`/`n_layer` tensors) so bad custom weights fail before load.
 pub fn verify_fused_mtp_tail_file(path: &Path) -> Result<()> {
     let (header, bytes) = local_header(path)?;
     let Some((KV_STRING, raw)) = header.value(&bytes, "general.architecture") else {
         return Err(invalid("missing or invalid general.architecture"));
     };
-    if &raw[8..] != b"qwen4exp" {
+    let arch = &raw[8..];
+    if !matches!(arch, b"qwen4exp" | b"nemochonk") {
         return Err(invalid(format!(
             "fused MTP does not support the {:?} architecture",
-            String::from_utf8_lossy(&raw[8..])
+            String::from_utf8_lossy(arch)
         )));
     }
-    let key = |name: &str| header.uint(&bytes, &format!("qwen4exp.{name}"), KV_U32);
+    let arch_str = std::str::from_utf8(arch).unwrap();
+    let key = |name: &str| header.uint(&bytes, &format!("{arch_str}.{name}"), KV_U32);
     if key("nextn_predict_layers")? != Some(1) {
         return Err(invalid("fused MTP needs one predictive layer"));
     }
@@ -2421,15 +2913,35 @@ pub fn verify_fused_mtp_tail_file(path: &Path) -> Result<()> {
         return Err(invalid("output.weight has an invalid shape"));
     }
     let prefix = format!("blk.{n_layer}.");
-    let mut missing: HashSet<String> = QWEN4_MTP_TENSORS
-        .iter()
-        .map(|name| format!("{prefix}{name}.weight"))
-        .chain(["norm", "down", "up"].map(|part| format!("output_hc_{part}.weight")))
-        .collect();
+    let (mut missing, optional_tensor): (HashSet<String>, Option<String>) = if arch == b"qwen4exp"
+    {
+        (
+            QWEN4_MTP_TENSORS
+                .iter()
+                .map(|name| format!("{prefix}{name}.weight"))
+                .chain(["norm", "down", "up"].map(|part| format!("output_hc_{part}.weight")))
+                .collect(),
+            None,
+        )
+    } else {
+        (
+            NEMOCHONK_MTP_WEIGHT_TENSORS
+                .iter()
+                .map(|name| format!("{prefix}{name}.weight"))
+                .chain(
+                    NEMOCHONK_MTP_BIAS_TENSORS
+                        .iter()
+                        .map(|name| format!("{prefix}{name}.bias")),
+                )
+                .chain(["output_norm.weight", "hc_head_read.weight"].map(String::from))
+                .collect(),
+            Some(format!("{prefix}ffn_pre_exp_norm.weight")),
+        )
+    };
     for tensor in &header.tensors {
         let name = tensor.name.as_str();
         let layer = tensor_layer(name, block_count)?;
-        let known = missing.remove(name);
+        let known = missing.remove(name) || optional_tensor.as_deref() == Some(name);
         if !known && (layer == Some(n_layer) || name.contains("nextn.")) {
             return Err(invalid(format!("unexpected draft tensor {name:?}")));
         }
@@ -2440,33 +2952,28 @@ pub fn verify_fused_mtp_tail_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn local_stage_gpu_bytes(path: &Path) -> Result<u64> {
-    let (header, _) = local_header(path)?;
-    Ok(gpu_tensor_bytes(&header.tensors))
+pub(crate) fn is_routed_expert_tensor_in_range(name: &str, range: Range<u32>) -> bool {
+    routed_expert_layer(name)
+        .and_then(|idx| idx.parse::<u32>().ok())
+        .is_some_and(|layer| range.contains(&layer))
 }
 
-pub(crate) fn standard_stage_gpu_bytes(paths: &[&Path], spec: &StageSliceSpec) -> Result<u64> {
-    let mut paths = paths.iter();
-    let (mut first, bytes) = local_header(
-        &paths
-            .next()
-            .ok_or_else(|| invalid("missing trunk GGUF"))?
-            .canonicalize()?,
-    )?;
-    let mut tensors = std::mem::take(&mut first.tensors);
-    // The engine is given the trunk files explicitly. The source split count may include a host PLE shard.
-    for (index, path) in paths.enumerate() {
-        let (header, _) = local_header(&path.canonicalize()?)?;
-        if tensors.len() + header.tensors.len() > MAX_TENSORS {
-            return Err(invalid("total tensor count exceeds the limit"));
-        }
-        tensors.extend(header.tensors.into_iter().map(|mut tensor| {
-            tensor.file_idx = index + 1;
-            tensor
-        }));
-    }
-    let model = parsed_model(first, bytes, tensors, Vec::new())?;
-    Ok(gpu_tensor_bytes(select_stage_tensors(&model, spec)?))
+pub(crate) fn local_stage_gpu_bytes_with_offload(
+    path: &Path,
+    offload_layers: Option<Range<u32>>,
+) -> Result<u64> {
+    let (header, _) = local_header(path)?;
+    Ok(header
+        .tensors
+        .iter()
+        .filter(|tensor| {
+            !tensor.name.starts_with("per_layer_token_embd.")
+                && !offload_layers
+                    .as_ref()
+                    .is_some_and(|range| is_routed_expert_tensor_in_range(&tensor.name, range.clone()))
+        })
+        .map(|tensor| tensor.nbytes)
+        .sum())
 }
 
 fn hash_rest(
@@ -3255,7 +3762,9 @@ pub(crate) mod tests {
             assert_weights(&output, &report, &names, &weights);
             let bytes = fs::read(&output).unwrap();
             let header = load(&bytes);
-            assert_eq!(header.data_offset % alignment as u64, 0);
+            let expected_alignment = alignment.max(RECOMPOSED_ALIGNMENT as u32);
+            assert_eq!(header.alignment, expected_alignment as u64);
+            assert_eq!(header.data_offset % expected_alignment as u64, 0);
             assert_eq!(header.version, version);
             let expected: Vec<_> = kvs
                 .iter()
@@ -3263,10 +3772,18 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(header.kvs.len(), expected.len());
             for (kv, (key, value_type, raw)) in header.kvs.iter().zip(expected) {
-                assert_eq!(
-                    (&kv.key, kv.value_type, &bytes[kv.payload.clone()]),
-                    (key, *value_type, raw.as_slice())
-                );
+                if key == "general.alignment" {
+                    assert_eq!(kv.value_type, KV_U32);
+                    assert_eq!(
+                        &bytes[kv.payload.clone()],
+                        expected_alignment.to_le_bytes().as_slice()
+                    );
+                } else {
+                    assert_eq!(
+                        (&kv.key, kv.value_type, &bytes[kv.payload.clone()]),
+                        (key, *value_type, raw.as_slice())
+                    );
+                }
             }
         }
     }
@@ -3564,46 +4081,6 @@ pub(crate) mod tests {
                 );
             }
         }
-    }
-
-    pub(crate) fn vram_weight_fixture(dir: &Path) -> (models::ModelPaths, u64, u64) {
-        let mut paths = models::ModelPaths::single(dir.join("trunk-1.gguf"));
-        paths.trunk_shards.push(dir.join("trunk-2.gguf"));
-        paths.head_shards.push(dir.join("head.gguf"));
-        let head = vec![
-            weight("token_embd.weight", 8, 1),
-            weight("blk.0.attn_norm.weight", 16, 2),
-            weight("per_layer_token_embd.weight", 1024, 3),
-        ];
-        let rest = vec![
-            weight("blk.1.attn_norm.weight", 64, 4),
-            weight("blk.2.attn_norm.weight", 256, 5),
-            weight("output.weight", 256, 6),
-        ];
-        let external = [weight("per_layer_token_embd.weight", 2048, 7)];
-        let mut kv = metadata("qwen4exp", 3, 32);
-        kv.extend(split_metadata(0, 3, 7));
-        kv.push(entry(
-            "qwen4exp.ple.layers",
-            KV_ARRAY,
-            array(KV_U32, 1, &1u32.to_le_bytes()),
-        ));
-        fs::write(&paths.model, gguf(3, 32, &kv, &head)).unwrap();
-        fs::write(
-            &paths.trunk_shards[0],
-            gguf(3, 32, &split_metadata(1, 3, 7), &rest),
-        )
-        .unwrap();
-        fs::write(
-            &paths.head_shards[0],
-            gguf(3, 32, &split_metadata(2, 3, 7), &external),
-        )
-        .unwrap();
-
-        let head_bytes = (head[0].bytes.len() + head[1].bytes.len()) as u64;
-        // A selected custom GGUF contains the same GPU tensors even if it embeds its PLE table.
-        assert_eq!(local_stage_gpu_bytes(&paths.model).unwrap(), head_bytes);
-        (paths, head_bytes, rest[0].bytes.len() as u64)
     }
 
     #[tokio::test]
@@ -4128,9 +4605,9 @@ pub(crate) mod tests {
         for (extra, count, text) in [
             (&weights[0..6], 12, "duplicate tensor"),
             (&weights[6..11], 12, "tensor count"),
-            (&weights[6..12], 33, "split.count"),
+            (&weights[6..12], 65, "split.count"),
         ] {
-            let split_count = if count == 33 { count } else { 3 };
+            let split_count = if count == 65 { count } else { 3 };
             fs::write(
                 &paths[2],
                 gguf(3, 32, &split_metadata(2, split_count, 12), extra),
@@ -4430,6 +4907,7 @@ pub(crate) mod tests {
         let cancel = AtomicBool::new(false);
         let mut on_progress = |_, _| {};
         let mut progress = DownloadProgress::new(&cancel, &mut on_progress, 0, 0);
+        let mut tensor_sha256 = BTreeMap::new();
         let error = write_stage(
             &mut source,
             &model,
@@ -4438,8 +4916,9 @@ pub(crate) mod tests {
             &Default::default(),
             FullDisk(&mut partial.file, header.data_offset as usize + 8),
             None,
-            BTreeMap::new(),
+            &mut tensor_sha256,
             &BTreeMap::new(),
+            None,
             &mut progress,
         )
         .await
@@ -4524,12 +5003,21 @@ pub(crate) mod tests {
                 let header = load(&output);
                 for kv in &original.kvs {
                     let (kind, raw) = header.value(&output, &kv.key).unwrap();
-                    assert_eq!(
-                        (kind, raw),
-                        (kv.value_type, &file[kv.payload.clone()]),
-                        "{}",
-                        kv.key
-                    );
+                    if kv.key == "general.alignment" {
+                        assert_eq!(kind, KV_U32);
+                        assert_eq!(
+                            raw,
+                            (RECOMPOSED_ALIGNMENT as u32).to_le_bytes().as_slice(),
+                            "general.alignment"
+                        );
+                    } else {
+                        assert_eq!(
+                            (kind, raw),
+                            (kv.value_type, &file[kv.payload.clone()]),
+                            "{}",
+                            kv.key
+                        );
+                    }
                 }
                 assert_eq!(
                     verify_fused_mtp_tail_file(&dest).is_ok(),
@@ -4830,6 +5318,8 @@ pub(crate) mod tests {
                     local_name: format!("{index}.gguf"),
                 })
                 .collect(),
+            merkle_root: Vec::new(),
+            seed_peers: Vec::new(),
         };
         let model = ModelRef {
             model_id: "custom".into(),
@@ -5403,7 +5893,7 @@ pub(crate) mod tests {
             path.parent().unwrap(),
             &fp,
             &sidecar.commit_sha,
-            &sidecar.header_sha256,
+            Some(&sidecar.header_sha256),
             1,
             -1,
             false,
@@ -5864,6 +6354,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn routed_expert_tensor_detection_matches_offload_filter() {
+        assert!(is_routed_expert_tensor("blk.0.ffn_gate_exps.weight"));
+        assert!(is_routed_expert_tensor("blk.39.ffn_up_exps.weight"));
+        assert!(is_routed_expert_tensor("blk.7.ffn_down_exps.weight"));
+        assert!(is_routed_expert_tensor("blk.3.ffn_gate_up_exps.weight"));
+        assert!(!is_routed_expert_tensor("blk.0.attn_q.weight"));
+        assert!(!is_routed_expert_tensor("blk.0.ffn_gate_shexp.weight"));
+        assert!(!is_routed_expert_tensor("blk.0.ffn_gate_inp.weight"));
+        assert!(!is_routed_expert_tensor("token_embd.weight"));
+    }
+
+    #[test]
+    fn per_layer_offload_excludes_only_routed_experts_in_range() {
+        assert!(!is_routed_expert_tensor_in_range("blk.1.ffn_gate_exps.weight", 2..4));
+        assert!(is_routed_expert_tensor_in_range("blk.2.ffn_gate_exps.weight", 2..4));
+        assert!(is_routed_expert_tensor_in_range("blk.3.ffn_up_exps.weight", 2..4));
+        assert!(!is_routed_expert_tensor_in_range("blk.4.ffn_gate_exps.weight", 2..4));
+        assert!(!is_routed_expert_tensor_in_range("blk.2.ffn_gate_shexp.weight", 2..4));
+        assert!(!is_routed_expert_tensor_in_range("blk.2.attn_q.weight", 2..4));
+        assert!(!is_routed_expert_tensor_in_range("blk.x.ffn_gate_exps.weight", 2..4));
+
+        let dir = TempDir::new();
+        let tensors = vec![
+            weight("blk.0.attn_norm.weight", 16, 1),
+            weight("blk.0.ffn_gate_exps.weight", 100, 2),
+            weight("blk.1.ffn_up_exps.weight", 200, 3),
+            weight("blk.2.ffn_gate_exps.weight", 400, 4),
+            weight("blk.3.ffn_down_exps.weight", 800, 5),
+            weight("blk.3.ffn_gate_shexp.weight", 32, 6),
+            // Fused MTP layer stays in GPU bytes when offload range is 2..4.
+            weight("blk.4.ffn_gate_exps.weight", 1600, 7),
+            weight("per_layer_token_embd.weight", 2048, 8),
+        ];
+        let kv = metadata("qwen4exp", 5, 32);
+        let path = dir.write("stage.gguf", &gguf(3, 32, &kv, &tensors));
+
+        let all_gpu = tensors[..7].iter().map(|t| t.bytes.len() as u64).sum::<u64>();
+        assert_eq!(local_stage_gpu_bytes_with_offload(&path, None).unwrap(), all_gpu);
+
+        let expected_partial = (tensors[0].bytes.len()
+            + tensors[1].bytes.len()
+            + tensors[2].bytes.len()
+            + tensors[5].bytes.len()
+            + tensors[6].bytes.len()) as u64;
+        assert_eq!(
+            local_stage_gpu_bytes_with_offload(&path, Some(2..4)).unwrap(),
+            expected_partial
+        );
+    }
+
+    #[test]
     fn retry_after_is_capped() {
         let mut headers = header::HeaderMap::new();
         headers.insert(
@@ -5871,5 +6412,564 @@ pub(crate) mod tests {
             header::HeaderValue::from_static("99999999"),
         );
         assert_eq!(retry_after(&headers), MAX_RETRY_AFTER);
+    }
+
+    #[tokio::test]
+    async fn recomposed_alignment_upgrades_default_and_preserves_merkle_root() {
+        use publicompute_proto::gguf_merkle::{
+            ManifestEntry, MerkleManifest, TensorMerkleTree, DEFAULT_CHUNK_SIZE,
+        };
+
+        let dir = TempDir::new();
+        // Omit general.alignment so parse_header relies on GGUF v3 DEFAULT_ALIGNMENT (32).
+        let kvs = vec![
+            entry("general.architecture", KV_STRING, text("kimi-k31")),
+            entry("kimi-k31.block_count", KV_U32, 2u32.to_le_bytes()),
+        ];
+        let weights = model_weights(2);
+        let src_bytes = gguf(3, DEFAULT_ALIGNMENT as usize, &kvs, &weights);
+        let src_header = load(&src_bytes);
+        assert_eq!(src_header.alignment, DEFAULT_ALIGNMENT);
+        assert!(src_header.kvs.iter().all(|kv| kv.key != "general.alignment"));
+
+        let src_path = dir.write("src-default-align.gguf", &src_bytes);
+        let out_path = dir.path("recomposed-4096.gguf");
+        let mut source = LocalFileSource::new(&[src_path]).unwrap();
+        let model = inspect_model(&mut source).await.unwrap();
+        let spec = stage(0, None);
+        let expected_size = recomposed_size(&model, &spec).unwrap();
+        let report = recompose(&mut source, &spec, &out_path, &SPACE, &Default::default())
+            .await
+            .unwrap();
+
+        let out_bytes = fs::read(&out_path).unwrap();
+        assert_eq!(out_bytes.len() as u64, expected_size);
+        assert_eq!(report.output_bytes, expected_size);
+
+        let out_header = load(&out_bytes);
+        assert_eq!(out_header.alignment, RECOMPOSED_ALIGNMENT);
+        assert_eq!(
+            out_header
+                .kvs
+                .iter()
+                .filter(|kv| kv.key == "general.alignment")
+                .count(),
+            1
+        );
+        assert_eq!(out_header.data_offset % RECOMPOSED_ALIGNMENT, 0);
+        for tensor in &out_header.tensors {
+            assert_eq!(tensor.offset % RECOMPOSED_ALIGNMENT, 0);
+        }
+
+        let names: Vec<_> = weights.iter().map(|w| w.name.as_str()).collect();
+        assert_weights(&out_path, &report, &names, &weights);
+
+        let build_manifest = |bytes: &[u8], header: &Header, header_sha: &str| {
+            let entries = header
+                .tensors
+                .iter()
+                .map(|t| {
+                    let data = contents(bytes, header, t);
+                    ManifestEntry {
+                        name: t.name.clone(),
+                        ggml_type: t.ggml_type,
+                        shape: t.shape.clone(),
+                        nbytes: t.nbytes,
+                        tensor_root: TensorMerkleTree::build(&t.name, data, DEFAULT_CHUNK_SIZE)
+                            .root(),
+                    }
+                })
+                .collect();
+            MerkleManifest {
+                header_sha256: header_sha.to_owned(),
+                entries,
+            }
+        };
+
+        let src_manifest = build_manifest(&src_bytes, &src_header, &src_header.header_sha256);
+        let out_manifest = build_manifest(&out_bytes, &out_header, &src_header.header_sha256);
+        assert_eq!(src_manifest.merkle_root(), out_manifest.merkle_root());
+    }
+
+    #[tokio::test]
+    async fn recomposed_alignment_upgrades_64_and_keeps_8192_without_duplicates() {
+        let dir = TempDir::new();
+        let weights = model_weights(2);
+        for (src_align, expected_align) in [(64u32, RECOMPOSED_ALIGNMENT), (8192u32, 8192)] {
+            let kvs = metadata("qwen35moe", 2, src_align);
+            let src_path = dir.write(
+                &format!("src-{src_align}.gguf"),
+                &gguf(3, src_align as usize, &kvs, &weights),
+            );
+            let out_path = dir.path(&format!("out-{src_align}.gguf"));
+            let mut source = LocalFileSource::new(&[src_path]).unwrap();
+            let model = inspect_model(&mut source).await.unwrap();
+            let expected_size = recomposed_size(&model, &stage(0, None)).unwrap();
+            let report = recompose(
+                &mut source,
+                &stage(0, None),
+                &out_path,
+                &SPACE,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            let out_bytes = fs::read(&out_path).unwrap();
+            assert_eq!(out_bytes.len() as u64, expected_size);
+            assert_eq!(report.output_bytes, expected_size);
+            let out_header = load(&out_bytes);
+            assert_eq!(out_header.alignment, expected_align);
+            assert_eq!(out_header.data_offset % expected_align, 0);
+            assert_eq!(
+                out_header
+                    .kvs
+                    .iter()
+                    .filter(|kv| kv.key == "general.alignment")
+                    .count(),
+                1
+            );
+            let align_val = out_header.uint(&out_bytes, "general.alignment", KV_U32).unwrap();
+            assert_eq!(align_val, Some(expected_align as u32));
+            for tensor in &out_header.tensors {
+                assert_eq!(tensor.offset % expected_align, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn selects_output_res_score_only_in_tail_stage() {
+        let dir = TempDir::new();
+        let mut weights = model_weights(3);
+        weights.push(weight("output_res_score.weight", 31, 77));
+        let file = dir.write(
+            "kimi.gguf",
+            &gguf(3, 32, &metadata("kimi-k31", 3, 32), &weights),
+        );
+        let model = inspect_model(&mut LocalFileSource::new(&[file]).unwrap())
+            .await
+            .unwrap();
+        for (start, end, expect_tail) in [(0, 1, false), (1, 2, false), (2, 3, true)] {
+            let selected = select_stage_tensors(&model, &stage(start, Some(end))).unwrap();
+            let has_res_score = selected
+                .iter()
+                .any(|tensor| tensor.name == "output_res_score.weight");
+            assert_eq!(has_res_score, expect_tail, "stage {start}..{end}");
+        }
+    }
+
+    fn fused_nemochonk_weights(with_optional: bool, extra_draft: Option<&str>) -> Vec<Weight> {
+        let matrix = |name: &str, value| Weight {
+            shape: vec![8, 4],
+            ..weight(name, 32, value)
+        };
+        let mut weights = vec![
+            matrix("token_embd.weight", 1),
+            matrix("output.weight", 2),
+            weight("output_norm.weight", 32, 3),
+            weight("hc_head_read.weight", 32, 4),
+        ];
+        for layer in 0..3 {
+            let name = format!("blk.{layer}.attn_norm.weight");
+            weights.push(weight(&name, 64, 10 + layer));
+        }
+        for (name, value) in NEMOCHONK_MTP_WEIGHT_TENSORS.iter().zip(20u8..) {
+            weights.push(weight(&format!("blk.3.{name}.weight"), 64, value));
+        }
+        for (name, value) in NEMOCHONK_MTP_BIAS_TENSORS.iter().zip(60u8..) {
+            weights.push(weight(&format!("blk.3.{name}.bias"), 32, value));
+        }
+        if with_optional {
+            weights.push(weight("blk.3.ffn_pre_exp_norm.weight", 32, 80));
+        }
+        if let Some(name) = extra_draft {
+            weights.push(weight(name, 32, 90));
+        }
+        weights
+    }
+
+    fn fused_nemochonk_metadata() -> Vec<Entry> {
+        let mut kvs = metadata("nemochonk", 4, 32);
+        kvs.push(entry(
+            "nemochonk.nextn_predict_layers",
+            KV_U32,
+            1u32.to_le_bytes(),
+        ));
+        kvs.push(entry(
+            "nemochonk.embedding_length",
+            KV_U32,
+            8u32.to_le_bytes(),
+        ));
+        kvs
+    }
+
+    #[tokio::test]
+    async fn slices_and_verifies_nemochonk_fused_mtp_tail() {
+        let dir = TempDir::new();
+        let file_bytes = gguf(
+            3,
+            32,
+            &fused_nemochonk_metadata(),
+            &fused_nemochonk_weights(true, None),
+        );
+        let mut source = MemorySource::new(vec![file_bytes.clone()]);
+        let model = inspect_model(&mut source).await.unwrap();
+
+        // hc_head_read.weight is tail-only; blk.3.* is tail-only when include_mtp is true.
+        for (start, end, include_mtp, expect_tail) in [
+            (0, 1, false, false),
+            (1, 2, false, false),
+            (2, 3, false, true),
+            (2, 3, true, true),
+        ] {
+            let spec = StageSliceSpec {
+                include_mtp,
+                ..stage(start, Some(end))
+            };
+            let selected = select_stage_tensors(&model, &spec).unwrap();
+            let has_hc_head_read = selected
+                .iter()
+                .any(|tensor| tensor.name == "hc_head_read.weight");
+            let has_draft = selected
+                .iter()
+                .any(|tensor| tensor.name.starts_with("blk.3."));
+            assert_eq!(
+                has_hc_head_read, expect_tail,
+                "hc_head_read stage {start}..{end} mtp={include_mtp}"
+            );
+            assert_eq!(
+                has_draft, include_mtp,
+                "draft stage {start}..{end} mtp={include_mtp}"
+            );
+        }
+
+        // Recompose tail with optional ffn_pre_exp_norm.weight present: alignment is 4096 B and passes.
+        let tail_spec = StageSliceSpec {
+            include_mtp: true,
+            ..stage(2, None)
+        };
+        let dest_with_opt = dir.path("nemochonk_tail_opt.gguf");
+        let mut source = MemorySource::new(vec![file_bytes]);
+        recompose(
+            &mut source,
+            &tail_spec,
+            &dest_with_opt,
+            &SPACE,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let (out_header, out_bytes) = local_header(&dest_with_opt).unwrap();
+        assert_eq!(
+            out_header.uint(&out_bytes, "general.alignment", KV_U32).unwrap(),
+            Some(RECOMPOSED_ALIGNMENT as u32)
+        );
+        assert_eq!(RECOMPOSED_ALIGNMENT, 4096);
+        assert_eq!(out_header.data_offset % RECOMPOSED_ALIGNMENT, 0);
+        for tensor in &out_header.tensors {
+            assert_eq!(tensor.offset % RECOMPOSED_ALIGNMENT, 0, "{}", tensor.name);
+        }
+        verify_fused_mtp_tail_file(&dest_with_opt).unwrap();
+
+        // Without optional ffn_pre_exp_norm.weight: also passes.
+        let dest_no_opt = dir.path("nemochonk_tail_no_opt.gguf");
+        let mut source_no_opt = MemorySource::new(vec![gguf(
+            3,
+            32,
+            &fused_nemochonk_metadata(),
+            &fused_nemochonk_weights(false, None),
+        )]);
+        recompose(
+            &mut source_no_opt,
+            &tail_spec,
+            &dest_no_opt,
+            &SPACE,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        verify_fused_mtp_tail_file(&dest_no_opt).unwrap();
+
+        // Missing required draft/tail tensors fail verification.
+        for (dropped, expected) in [
+            ("blk.3.nextn.shared_head_norm.weight", "nextn.shared_head_norm"),
+            ("blk.3.indexer.q_norm.bias", "indexer.q_norm.bias"),
+            ("blk.3.exp_probs_b.bias", "exp_probs_b.bias"),
+            ("hc_head_read.weight", "hc_head_read.weight"),
+            ("output_norm.weight", "output_norm.weight"),
+        ] {
+            let dest = dir.path("nemochonk_missing.gguf");
+            let spec = StageSliceSpec {
+                drop_tensors: vec![dropped.into()],
+                ..tail_spec.clone()
+            };
+            let mut source = MemorySource::new(vec![gguf(
+                3,
+                32,
+                &fused_nemochonk_metadata(),
+                &fused_nemochonk_weights(false, None),
+            )]);
+            recompose(&mut source, &spec, &dest, &SPACE, &Default::default())
+                .await
+                .unwrap();
+            let error = verify_fused_mtp_tail_file(&dest).unwrap_err().to_string();
+            assert!(error.contains(expected), "{dropped}: {error}");
+        }
+
+        // Unexpected tensor on layer n_layer fails verification.
+        let dest_extra = dir.path("nemochonk_extra.gguf");
+        let mut source_extra = MemorySource::new(vec![gguf(
+            3,
+            32,
+            &fused_nemochonk_metadata(),
+            &fused_nemochonk_weights(false, Some("blk.3.bogus.weight")),
+        )]);
+        recompose(
+            &mut source_extra,
+            &tail_spec,
+            &dest_extra,
+            &SPACE,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let error = verify_fused_mtp_tail_file(&dest_extra)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unexpected draft tensor"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn accepts_64_splits_and_rejects_65() {
+        let dir = TempDir::new();
+        let total_splits = 64usize;
+        let mut paths = Vec::with_capacity(total_splits);
+        for i in 0..total_splits {
+            let mut kvs = split_metadata(i as u16, total_splits as u16, total_splits as i32);
+            if i == 0 {
+                kvs.extend(metadata("kimi-k31", total_splits as u32, 32));
+            }
+            let w = [weight(&format!("blk.{i}.attn_norm.weight"), 16, i as u8)];
+            let name = format!("kimi-{:05}-of-{total_splits:05}.gguf", i + 1);
+            paths.push(dir.write(&name, &gguf(3, 32, &kvs, &w)));
+        }
+        let info = inspect(&mut LocalFileSource::new(&paths).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(info.n_tensors, total_splits);
+
+        let extra_path = dir.write(
+            "kimi-00065-of-00065.gguf",
+            &gguf(
+                3,
+                32,
+                &split_metadata(64, 65, 65),
+                &[weight("blk.64.attn_norm.weight", 16, 64)],
+            ),
+        );
+        let err = LocalFileSource::new(&[paths.as_slice(), &[extra_path]].concat())
+            .err()
+            .expect("65 split files must be rejected");
+        assert!(err.to_string().contains("invalid number of local source files"), "{err}");
+
+        let bad_header = gguf(
+            3,
+            32,
+            &split_metadata(0, 65, 65),
+            &[weight("blk.0.attn_norm.weight", 16, 0)],
+        );
+        let bad_path = dir.write("kimi-bad-65.gguf", &bad_header);
+        let err = inspect(&mut LocalFileSource::new(&[bad_path]).unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("split.count"), "{err}");
+    }
+
+    struct CancellingSource {
+        inner: MemorySource,
+        cancel: Arc<AtomicBool>,
+        cancel_after_requests: u64,
+    }
+
+    impl RangeSource for CancellingSource {
+        fn file_count(&self) -> usize {
+            self.inner.file_count()
+        }
+
+        fn file_size(&self, file_idx: usize) -> Option<u64> {
+            self.inner.file_size(file_idx)
+        }
+
+        fn stats(&self) -> TransferStats {
+            self.inner.stats()
+        }
+
+        async fn read_range(
+            &mut self,
+            file_idx: usize,
+            range: Range<u64>,
+            consume: impl FnMut(&[u8]) -> Result<()> + Send,
+        ) -> Result<()> {
+            self.inner.read_range(file_idx, range, consume).await?;
+            if self.inner.stats().requests >= self.cancel_after_requests {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn resumes_after_cancel_and_matches_fresh_download() {
+        let dir = TempDir::new();
+        let (file, _) = coalescing_model(3 << 20, 64);
+        let spec = stage(0, Some(1));
+        let fresh_dest = dir.path("fresh.gguf");
+        let mut fresh_source = MemorySource::new(vec![file.clone()]);
+        let fresh_report = recompose(
+            &mut fresh_source,
+            &spec,
+            &fresh_dest,
+            &SPACE,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+
+        let dest = dir.path("resumed.gguf");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut first_source = CancellingSource {
+            inner: MemorySource::new(vec![file.clone()]),
+            cancel: cancel.clone(),
+            cancel_after_requests: 1,
+        };
+        let model = inspect_model(&mut first_source.inner).await.unwrap();
+        let mut on_progress = |_, _| {};
+        let mut progress = DownloadProgress::new(&cancel, &mut on_progress, 0, 0);
+        let err = recompose_model_with_progress(
+            &mut first_source,
+            &model,
+            &spec,
+            &dest,
+            &SPACE,
+            &Default::default(),
+            None,
+            &mut progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RecomposeError::Cancelled), "got {err}");
+        assert!(partial_path(&dest).is_file());
+        assert!(resume_path(&dest).is_file());
+        assert!(!dest.exists());
+
+        // Safe local names must reject .agent.part.resume too.
+        assert!(!safe_local_name("model.gguf.agent.part.resume"));
+
+        // Resume with just enough space for the remaining bytes + reserve (less than full file).
+        let selected = select_stage_tensors(&model, &spec).unwrap();
+        let header = build_recomposed_header(&model, &selected).unwrap();
+        let tight_space = FreeSpace(header.exact_size - 1 + DISK_RESERVE_BYTES);
+        let resume_cancel = AtomicBool::new(false);
+        let mut on_resume_progress = |_, _| {};
+        let mut resume_progress =
+            DownloadProgress::new(&resume_cancel, &mut on_resume_progress, 0, 0);
+        let mut second_source = MemorySource::new(vec![file]);
+        let resumed_report = recompose_model_with_progress(
+            &mut second_source,
+            &model,
+            &spec,
+            &dest,
+            &tight_space,
+            &Default::default(),
+            None,
+            &mut resume_progress,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            resumed_report.bytes_downloaded < fresh_report.bytes_downloaded,
+            "expected resume to skip tensor 1: resumed={} fresh={}",
+            resumed_report.bytes_downloaded,
+            fresh_report.bytes_downloaded
+        );
+        assert_eq!(resumed_report.bytes_downloaded, 64);
+        assert_eq!(resumed_report.output_sha256, fresh_report.output_sha256);
+        assert_eq!(fs::read(&dest).unwrap(), fs::read(&fresh_dest).unwrap());
+        assert!(!partial_path(&dest).exists());
+        assert!(!resume_path(&dest).exists());
+    }
+
+    #[tokio::test]
+    async fn resume_detects_tampered_partial_and_redownloads_cleanly() {
+        let dir = TempDir::new();
+        let (file, _) = coalescing_model(3 << 20, 64);
+        let spec = stage(0, Some(1));
+        let fresh_dest = dir.path("fresh.gguf");
+        let mut fresh_source = MemorySource::new(vec![file.clone()]);
+        let fresh_report = recompose(
+            &mut fresh_source,
+            &spec,
+            &fresh_dest,
+            &SPACE,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+
+        let dest = dir.path("tampered.gguf");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut first_source = CancellingSource {
+            inner: MemorySource::new(vec![file.clone()]),
+            cancel: cancel.clone(),
+            cancel_after_requests: 1,
+        };
+        let model = inspect_model(&mut first_source.inner).await.unwrap();
+        let selected = select_stage_tensors(&model, &spec).unwrap();
+        let header = build_recomposed_header(&model, &selected).unwrap();
+        let mut on_progress = |_, _| {};
+        let mut progress = DownloadProgress::new(&cancel, &mut on_progress, 0, 0);
+        let err = recompose_model_with_progress(
+            &mut first_source,
+            &model,
+            &spec,
+            &dest,
+            &SPACE,
+            &Default::default(),
+            None,
+            &mut progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RecomposeError::Cancelled), "got {err}");
+
+        // Flip 1 byte in tensor 1 inside the saved partial file.
+        let part = partial_path(&dest);
+        let mut bytes = fs::read(&part).unwrap();
+        bytes[header.data_offset as usize] ^= 0xff;
+        fs::write(&part, &bytes).unwrap();
+
+        let resume_cancel = AtomicBool::new(false);
+        let mut on_resume_progress = |_, _| {};
+        let mut resume_progress =
+            DownloadProgress::new(&resume_cancel, &mut on_resume_progress, 0, 0);
+        let mut second_source = MemorySource::new(vec![file]);
+        let resumed_report = recompose_model_with_progress(
+            &mut second_source,
+            &model,
+            &spec,
+            &dest,
+            &SPACE,
+            &Default::default(),
+            None,
+            &mut resume_progress,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resumed_report.output_sha256, fresh_report.output_sha256);
+        assert_eq!(fs::read(&dest).unwrap(), fs::read(&fresh_dest).unwrap());
+        assert_eq!(resumed_report.bytes_downloaded, 96);
+        assert!(!partial_path(&dest).exists());
+        assert!(!resume_path(&dest).exists());
     }
 }

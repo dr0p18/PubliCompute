@@ -1,33 +1,21 @@
-use std::{
-    io::{self, BufRead, BufReader, IsTerminal, Read},
-    time::Instant,
-};
+//! Bounded SSE line reader, thinking indicator, and reasoning tag splitter (`<think>` / `[THINK]`).
 
-use serde_json::Value;
+use std::io::{self, BufRead};
 
-use super::{session::Session, terminal::single_line, MODEL_BLOCKED, ROOM_NOT_READY, ROOM_REVOKED};
-
-const MAX_EVENT: usize = 1024 * 1024;
 pub(super) const UNFINISHED_REASONING: &str = "the stream ended during reasoning";
 pub(super) const REASONING_TOKEN_LIMIT: &str = "the token limit was reached during reasoning";
 
 pub(crate) struct Sse<R> {
     reader: R,
     skip_lf: bool,
-    first_line: bool,
     line_limit: usize,
 }
 
 impl<R: BufRead> Sse<R> {
-    pub(crate) fn new(reader: R) -> Self {
-        Self::bounded(reader, MAX_EVENT)
-    }
-
     pub(crate) fn bounded(reader: R, line_limit: usize) -> Self {
         Self {
             reader,
             skip_lf: false,
-            first_line: true,
             line_limit,
         }
     }
@@ -39,6 +27,7 @@ impl<R: BufRead> Sse<R> {
             if bytes.is_empty() {
                 return Ok(false);
             }
+            // Consume '\n' left behind when a CRLF split across buffer refills.
             if std::mem::take(&mut self.skip_lf) && bytes[0] == b'\n' {
                 self.reader.consume(1);
                 continue;
@@ -56,58 +45,6 @@ impl<R: BufRead> Sse<R> {
             }
         }
     }
-
-    pub(crate) fn next(&mut self) -> io::Result<Option<(String, String)>> {
-        self.next_with_comments(|_| Ok(()))
-    }
-
-    pub(crate) fn next_with_comments(
-        &mut self,
-        mut comment: impl FnMut(&str) -> io::Result<()>,
-    ) -> io::Result<Option<(String, String)>> {
-        let (mut name, mut data, mut line) = (String::new(), String::new(), Vec::new());
-        while self.read_line(&mut line)? {
-            let mut text = std::str::from_utf8(&line).map_err(io::Error::other)?;
-            if std::mem::take(&mut self.first_line) {
-                text = text.strip_prefix('\u{feff}').unwrap_or(text);
-            }
-            if text.is_empty() {
-                if data.pop().is_some() {
-                    return Ok(Some((name, data)));
-                }
-                name.clear();
-                continue;
-            }
-            let (field, value) = text.split_once(':').unwrap_or((text, ""));
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match field {
-                "" => comment(value)?,
-                "event" => {
-                    name.clear();
-                    name.push_str(value);
-                }
-                "data" => {
-                    if data.len() + value.len() >= MAX_EVENT {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "SSE event exceeds 1 MiB"));
-                    }
-                    data.push_str(value);
-                    data.push('\n');
-                }
-                _ => {}
-            }
-        }
-        Ok(None)
-    }
-}
-
-pub(super) struct Completion {
-    pub(super) free_seat: Option<bool>,
-    pub(super) tokens_per_second: Option<f64>,
-}
-
-pub(super) enum Progress {
-    Delta(Instant),
-    Error(&'static str),
 }
 
 pub(super) struct Thinking {
@@ -134,127 +71,6 @@ impl Drop for Thinking {
     }
 }
 
-pub(super) fn consume(
-    input: impl Read,
-    model: &str,
-    architecture: Option<&str>,
-    session: &Session,
-    mut emit: impl FnMut(&str) -> io::Result<()>,
-    mut progress: impl FnMut(Progress),
-) -> Result<Completion, String> {
-    let mut reader = Sse::new(BufReader::new(input));
-    let mut reasoning = Reasoning::new(model, architecture);
-    let mut thinking = Thinking { terminal: io::stderr().is_terminal(), shown: false };
-    let (mut finish_reason, mut free_seat, mut tokens) = (None, None, None);
-    let (mut first, mut last): (Option<Instant>, Option<Instant>) = (None, None);
-    let mut token_prefix = String::new();
-    let mut emit_visible = |text: &str, done: bool| {
-        token_prefix.push_str(text);
-        let token = session.token();
-        let pending = if done {
-            0
-        } else {
-            // A credential echoed by the API may straddle SSE deltas.
-            partial_suffix(token_prefix.split(token).last().unwrap_or_default(), token)
-        };
-        let tail = token_prefix.split_off(token_prefix.len() - pending);
-        let text = session.redact(&std::mem::replace(&mut token_prefix, tail));
-        if !text.is_empty() {
-            emit(&text).map_err(output_error)?;
-        }
-        Ok::<(), String>(())
-    };
-    let result = loop {
-        let (event, data) = match reader.next() {
-            Ok(Some(event)) => event,
-            Ok(None) => {
-                if (first.is_some() || finish_reason.is_some()) && reasoning.hidden() {
-                    break Err(reasoning_error(finish_reason));
-                }
-                break Err("incomplete chat stream: missing final chunk or [DONE]".into());
-            }
-            Err(e) => break Err(format!("incomplete chat stream: {e}")),
-        };
-        if event == "publicompute.route" {
-            continue;
-        }
-        if data == "[DONE]" && event != "error" {
-            if reasoning.hidden() && (first.is_some() || finish_reason.is_some()) {
-                break Err(reasoning_error(finish_reason));
-            }
-            if finish_reason.is_none() {
-                break Err("incomplete chat stream: missing final chunk".into());
-            }
-            let tokens_per_second = match (first, last, tokens) {
-                (Some(start), Some(end), Some(n)) if end > start && n > 1 => {
-                    Some((n - 1) as f64 / end.duration_since(start).as_secs_f64())
-                }
-                _ => None,
-            };
-            break Ok(Completion {
-                free_seat,
-                tokens_per_second,
-            });
-        }
-        let parsed = serde_json::from_str::<Value>(&data);
-        if event == "error" || parsed.as_ref().is_ok_and(|v| !v["error"].is_null()) {
-            thinking.update(false);
-            let kind = parsed.as_ref().ok().and_then(|v| v["error"]["code"].as_str().or(v["error"]["type"].as_str()));
-            let room_error = match kind {
-                Some("room_access_revoked") => Some(("room_access_revoked", ROOM_REVOKED)),
-                Some("room_chain_not_ready") => Some(("room_chain_not_ready", ROOM_NOT_READY)),
-                Some("model_blocked") => Some(("model_blocked", MODEL_BLOCKED)),
-                _ => None,
-            };
-            if let Some((code, message)) = room_error {
-                progress(Progress::Error(code));
-                break Err(message.into());
-            }
-            let (code, message) = match kind {
-                Some("no_capacity") => ("no_capacity", "no free seat on this model, try again in a moment"),
-                Some("timeout") => ("timeout", "the answer took longer than the time limit"),
-                Some("context_length_exceeded") => ("context_length_exceeded", "the conversation is too long for this model"),
-                Some("invalid_request") => ("invalid_request", "the chain could not prepare the conversation"),
-                Some("slow_client") => ("slow_client", "the connection was too slow, the answer stopped"),
-                _ => ("server_error", "the answer was not completed"),
-            };
-            progress(Progress::Error(code));
-            let remote = parsed.as_ref().ok().and_then(|v| v["error"]["message"].as_str())
-                .filter(|s| !s.trim().is_empty());
-            let message = if code == "server_error" {
-                remote.map_or_else(|| message.to_owned(), |message| single_line(&session.redact(message)).into_owned())
-            } else {
-                message.into()
-            };
-            break Err(format!("chat stream error: {message}"));
-        }
-        let Ok(chunk) = parsed else {
-            break Err("invalid JSON in chat stream".into());
-        };
-        let choice = &chunk["choices"][0];
-        if let Some(text) = choice["delta"]["content"].as_str().filter(|s| !s.is_empty()) {
-            let now = Instant::now();
-            progress(Progress::Delta(now));
-            first.get_or_insert(now);
-            last = Some(now);
-            let visible = reasoning.push(text);
-            if !visible.is_empty() {
-                thinking.update(false);
-            }
-            emit_visible(&visible, false)?;
-            thinking.update(reasoning.hidden());
-        }
-        if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty()) {
-            finish_reason = Some(reason == "length");
-            free_seat = chunk["publicompute"]["free_seat"].as_bool();
-        }
-        tokens = chunk["usage"]["completion_tokens"].as_u64().or(tokens);
-    };
-    thinking.update(false);
-    emit_visible(&reasoning.finish(), true)?;
-    result
-}
-
 pub(super) fn reasoning_error(hit_limit: Option<bool>) -> String {
     if hit_limit == Some(true) {
         REASONING_TOKEN_LIMIT.into()
@@ -263,13 +79,12 @@ pub(super) fn reasoning_error(hit_limit: Option<bool>) -> String {
     }
 }
 
-fn output_error(e: io::Error) -> String {
-    format!("cannot write chat response: {e}")
-}
+const OPEN_THINK: &str = "<think>";
+const CLOSE_THINK: &str = "</think>";
+const OPEN_BRACKET: &str = "[THINK]";
+const CLOSE_BRACKET: &str = "[/THINK]";
 
-const OPEN: &str = "<think>";
-const CLOSE: &str = "</think>";
-
+// Longest UTF-8-aligned prefix of `pattern` matching a suffix of `text`.
 pub(crate) fn partial_suffix(text: &str, pattern: &str) -> usize {
     (1..=pattern.len().saturating_sub(1).min(text.len()))
         .rev()
@@ -282,6 +97,31 @@ enum Phase {
     Visible,
 }
 
+#[derive(Clone, Copy)]
+enum CloseTag {
+    Think,
+    Bracket,
+}
+
+impl CloseTag {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Think => CLOSE_THINK,
+            Self::Bracket => CLOSE_BRACKET,
+        }
+    }
+}
+
+fn find_open(text: &str) -> Option<(usize, &'static str, CloseTag)> {
+    [
+        (OPEN_THINK, CloseTag::Think),
+        (OPEN_BRACKET, CloseTag::Bracket),
+    ]
+    .into_iter()
+    .filter_map(|(tag, close)| text.find(tag).map(|idx| (idx, tag, close)))
+    .min_by_key(|&(idx, _, _)| idx)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Segment {
     Reasoning(String),
@@ -290,6 +130,7 @@ pub(crate) enum Segment {
 
 pub(crate) struct ReasoningSplitter {
     phase: Phase,
+    close_tag: CloseTag,
     trim_after_reasoning: bool,
     trim_start: bool,
     initial_open: bool,
@@ -304,6 +145,7 @@ impl ReasoningSplitter {
                 && architecture.is_some_and(|arch| matches!(arch, "qwen4exp" | "qwen35moe")));
         Self {
             phase: if implicit { Phase::Hidden } else { Phase::Visible },
+            close_tag: CloseTag::Think,
             trim_after_reasoning: false,
             trim_start: false,
             initial_open: implicit,
@@ -323,6 +165,10 @@ impl ReasoningSplitter {
         matches!(self.phase, Phase::Hidden)
     }
 
+    pub(crate) fn close_tag(&self) -> &'static str {
+        self.close_tag.as_str()
+    }
+
     fn segment(&self, text: String) -> Segment {
         if self.hidden() { Segment::Reasoning(text) } else { Segment::Text(text) }
     }
@@ -331,13 +177,14 @@ impl ReasoningSplitter {
         let mut input = std::mem::take(&mut self.pending);
         input.push_str(text);
         let mut text = input.as_str();
+        // Strip an optional redundant <think> when the prompt already opened reasoning.
         if self.initial_open {
-            if text.len() < OPEN.len() && OPEN.starts_with(text) {
+            if text.len() < OPEN_THINK.len() && OPEN_THINK.starts_with(text) {
                 self.pending = input;
                 return Vec::new();
             }
             self.initial_open = false;
-            text = text.strip_prefix(OPEN).unwrap_or(text);
+            text = text.strip_prefix(OPEN_THINK).unwrap_or(text);
         }
         let mut segments = Vec::new();
         loop {
@@ -348,18 +195,35 @@ impl ReasoningSplitter {
                 }
                 self.trim_start = false;
             }
-            let hidden = self.hidden();
-            let tag = if hidden { CLOSE } else { OPEN };
-            if let Some((before, after)) = text.split_once(tag) {
-                if hidden || !before.is_empty() {
+            if self.hidden() {
+                let tag = self.close_tag.as_str();
+                if let Some((before, after)) = text.split_once(tag) {
+                    segments.push(self.segment(before.to_owned()));
+                    self.trim_start = self.trim_after_reasoning;
+                    self.phase = Phase::Visible;
+                    self.close_tag = CloseTag::Think;
+                    text = after;
+                    continue;
+                }
+                let partial = partial_suffix(text, tag);
+                let (before, suffix) = text.split_at(text.len() - partial);
+                self.pending.push_str(suffix);
+                if !before.is_empty() {
                     segments.push(self.segment(before.to_owned()));
                 }
-                self.trim_start = hidden && self.trim_after_reasoning;
-                self.phase = if hidden { Phase::Visible } else { Phase::Hidden };
-                text = after;
+                break;
+            }
+            if let Some((idx, tag, close)) = find_open(text) {
+                let before = &text[..idx];
+                if !before.is_empty() {
+                    segments.push(self.segment(before.to_owned()));
+                }
+                self.phase = Phase::Hidden;
+                self.close_tag = close;
+                text = &text[idx + tag.len()..];
                 continue;
             }
-            let partial = partial_suffix(text, tag);
+            let partial = partial_suffix(text, OPEN_THINK).max(partial_suffix(text, OPEN_BRACKET));
             let (before, suffix) = text.split_at(text.len() - partial);
             self.pending.push_str(suffix);
             if !before.is_empty() {
@@ -409,117 +273,7 @@ impl Reasoning {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::session::Endpoint;
-    use ureq::http::HeaderMap;
-
-    fn session() -> Session {
-        let mut headers = HeaderMap::new();
-        headers.append("Set-Cookie", "pc_session=fixture_token; Max-Age=60".parse().unwrap());
-        Session::from_headers(&headers, &Endpoint::parse("http://127.0.0.1").unwrap()).unwrap()
-    }
-
-    struct Split<'a>(&'a [u8]);
-
-    impl Read for Split<'_> {
-        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-            let max = bytes.len().min(3);
-            self.0.read(&mut bytes[..max])
-        }
-    }
-
-    const TEXT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"caffè\"},\"finish_reason\":null}]}\n\n";
-    const FINAL: &str =
-        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"publicompute\":{\"free_seat\":false}}\n\n";
-    const DONE: &str = "data: [DONE]\n\n";
-
-    #[test]
-    fn reports_stream_ending_during_reasoning_without_printing_it() {
-        for (final_chunk, end, expected) in [
-            (FINAL.replace("stop", "length"), DONE, REASONING_TOKEN_LIMIT),
-            (FINAL.into(), DONE, UNFINISHED_REASONING),
-            (String::new(), "", UNFINISHED_REASONING),
-        ] {
-            let input = format!("{TEXT}{final_chunk}{end}");
-            let result = consume(input.as_bytes(), "qwen3", None, &session(), |_| panic!("reasoning leaked"), |_| {});
-            assert!(matches!(result, Err(message) if message == expected));
-        }
-        let input = format!("{}{TEXT}{}{DONE}", TEXT.replace("caffè", "</think>"), FINAL.replace("stop", "length"));
-        assert!(consume(input.as_bytes(), "qwen3", None, &session(), |_| Ok(()), |_| {}).is_ok());
-    }
-
-    #[test]
-    fn reads_split_sse_lines_utf8_comments_and_named_route() {
-        let input = format!("\u{feff}: ok\r\n\r\n: keepalive\r\revent: publicompute.route\r\ndata: route\r\ndata: details\r\n\r\n{TEXT}{FINAL}{DONE}");
-        let mut reader = Sse::new(BufReader::new(Split(input.as_bytes())));
-        assert_eq!(
-            reader.next().unwrap().unwrap(),
-            ("publicompute.route".into(), "route\ndetails".into())
-        );
-        let mut answer = String::new();
-        let done = consume(Split(input.as_bytes()), "gemma", None, &session(), |text| {
-            answer.push_str(text);
-            Ok(())
-        }, |_| {})
-        .unwrap();
-        assert_eq!(answer, "caffè");
-        assert_eq!(done.free_seat, Some(false));
-    }
-
-    #[test]
-    fn reports_named_and_unnamed_stream_errors_after_partial_output() {
-        for event in ["", "event: error\n"] {
-            let input = format!("{TEXT}{event}data: {{\"error\":{{\"message\":\"rete piena fixture_token\",\"type\":\"no_capacity\"}}}}\n\n{DONE}");
-            let mut answer = String::new();
-            let result = consume(input.as_bytes(), "gemma", None, &session(), |text| {
-                answer.push_str(text);
-                Ok(())
-            }, |_| {});
-            assert!(matches!(result, Err(message) if message == "chat stream error: no free seat on this model, try again in a moment"));
-            assert_eq!(answer, "caffè");
-        }
-    }
-
-    #[test]
-    fn uses_the_default_stream_error_for_blank_messages() {
-        for message in ["", " \t\n"] {
-            let error = serde_json::json!({"error": {"message": message}});
-            let input = format!("data: {error}\n\n");
-            let result = consume(input.as_bytes(), "gemma", None, &session(), |_| Ok(()), |_| {});
-            assert!(matches!(result, Err(message) if message == "chat stream error: the answer was not completed"));
-        }
-    }
-
-    #[test]
-    fn requires_both_final_chunk_and_complete_done_event() {
-        for suffix in [
-            String::new(),
-            DONE.into(),
-            FINAL.into(),
-            format!("{FINAL}data: [DONE]\n"),
-        ] {
-            let input = format!("{TEXT}{suffix}");
-            assert!(matches!(consume(input.as_bytes(), "gemma", None, &session(), |_| Ok(()), |_| {}),
-                Err(error) if error.starts_with("incomplete chat stream")));
-        }
-    }
-
-    #[test]
-    fn redacts_a_session_token_split_across_deltas() {
-        let mut events = String::new();
-        for text in ["before fixture_", "token after"] {
-            let chunk = serde_json::json!({"choices": [{"delta": {"content": text}}]});
-            events.push_str(&format!("data: {chunk}\n\n"));
-        }
-        events.push_str(FINAL);
-        events.push_str(DONE);
-        let mut answer = String::new();
-        consume(events.as_bytes(), "gemma", None, &session(), |text| {
-            answer.push_str(text);
-            Ok(())
-        }, |_| {})
-        .unwrap();
-        assert_eq!(answer, "before [redacted] after");
-    }
+    use std::io::BufReader;
 
     fn strip(model: &str, parts: &[&str]) -> String {
         let mut reasoning = Reasoning::new(model, None);
@@ -529,6 +283,19 @@ mod tests {
         }
         answer.push_str(&reasoning.finish());
         answer
+    }
+
+    #[test]
+    fn reads_split_sse_lines_with_bounded_limit() {
+        let mut reader = Sse::bounded(BufReader::new("event: room.record\r\ndata: abc\r\n\r\n".as_bytes()), 1024);
+        let mut line = Vec::new();
+        assert!(reader.read_line(&mut line).unwrap());
+        assert_eq!(line, b"event: room.record");
+        assert!(reader.read_line(&mut line).unwrap());
+        assert_eq!(line, b"data: abc");
+        assert!(reader.read_line(&mut line).unwrap());
+        assert!(line.is_empty());
+        assert!(!reader.read_line(&mut line).unwrap());
     }
 
     #[test]
@@ -586,5 +353,57 @@ mod tests {
         assert_eq!(qwen.push("nk>\n public"), "public");
         assert_eq!(qwen.push(" text"), " text");
         assert!(qwen.finish().is_empty());
+    }
+
+    #[test]
+    fn splits_mistral_bracket_reasoning_across_chunks_and_strips_explicit() {
+        let mut splitter = ReasoningSplitter::new("mistral-5-nano", Some("mistral3"));
+        let mut reasoning = String::new();
+        let mut text = String::new();
+        for chunk in ["pre [TH", "INK]reason ", "</think> still", "[/TH", "INK] answer [TH", "x"] {
+            for seg in splitter.push(chunk) {
+                match seg {
+                    Segment::Reasoning(s) => reasoning.push_str(&s),
+                    Segment::Text(s) => text.push_str(&s),
+                }
+            }
+        }
+        if let Some(seg) = splitter.finish() {
+            match seg {
+                Segment::Reasoning(s) => reasoning.push_str(&s),
+                Segment::Text(s) => text.push_str(&s),
+            }
+        }
+        assert_eq!(reasoning, "reason </think> still");
+        assert_eq!(text, "pre  answer [THx");
+
+        assert_eq!(
+            strip("mistral-5-nano", &["[TH", "INK]private[/TH", "INK]\n", " answer"]),
+            "answer"
+        );
+        assert_eq!(
+            ReasoningSplitter::strip_explicit("a [THINK]secret[/THINK] b <think>hidden</think> c"),
+            "a  b  c"
+        );
+        assert_eq!(ReasoningSplitter::strip_explicit("[THINK]unfinished"), "");
+
+        let mut unclosed = ReasoningSplitter::new("mistral-5-nano", Some("mistral3"));
+        let _ = unclosed.push("[THINK]partial");
+        assert!(unclosed.hidden());
+        assert_eq!(unclosed.close_tag(), "[/THINK]");
+
+        let mut interleaved = ReasoningSplitter::new("", None);
+        let segs = interleaved.push("x <th[THINK]r[/THINK] <think>q</think> [TH");
+        assert_eq!(
+            segs,
+            vec![
+                Segment::Text("x <th".into()),
+                Segment::Reasoning("r".into()),
+                Segment::Text(" ".into()),
+                Segment::Reasoning("q".into()),
+                Segment::Text(" ".into()),
+            ]
+        );
+        assert_eq!(interleaved.finish(), Some(Segment::Text("[TH".into())));
     }
 }

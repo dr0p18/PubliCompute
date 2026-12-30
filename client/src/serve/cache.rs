@@ -1,3 +1,5 @@
+//! Expiring LRU transcript cache for exact raw-byte replay, isolated by destination scope.
+
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, VecDeque},
     hash::{Hash, Hasher},
@@ -21,7 +23,7 @@ pub(super) fn hash(value: impl Hash) -> u64 {
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub(super) struct Scope {
     pub account: u64,
-    /// None is the public network.
+    /// Reserved scope discriminator; rooms are always `Some(room_id)`.
     pub room: Option<String>,
     pub model: String,
     pub quantization: Option<String>,
@@ -63,6 +65,7 @@ impl Transcript {
                 .is_some_and(|(sent, original)| sent.trim() == original.trim()),
         };
         if let Some(raw) = &self.raw_assistant {
+            // Replay raw bytes on matching thinking, or inline mode with omitted thinking.
             if same_thinking || (self.inline && thinking.text.is_none()) {
                 return raw.clone();
             }
@@ -78,6 +81,7 @@ pub(super) fn with_thinking(thinking: Option<&str>, visible: &str) -> String {
     }
 }
 
+// Key tool turns by (scope, first_call_id, shown_hash) so minor history edits still hit.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum TurnKey {
     Text(Context, u64),

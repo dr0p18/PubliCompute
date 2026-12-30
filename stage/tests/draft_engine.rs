@@ -21,7 +21,7 @@ fn percorso() -> Option<String> {
 }
 
 fn load_with(p: &str, k: u32, slots: u32, cache: CacheConfig) -> Engine {
-    Engine::load(&EngineOptions { model: p.into(), shards: Vec::new(), layer_start: 0, layer_end: -1, ngl: 0, threads: std::env::var("PUBLICOMPUTE_TEST_THREADS").ok().and_then(|x| x.parse().ok()).unwrap_or(2), slots, groups: 1, ctx_per_slot: 256, n_batch: 64, experts: false, max_draft_tokens: k, mtp: false, mtp_model: None, cache }).unwrap()
+    Engine::load(&EngineOptions { model: p.into(), shards: Vec::new(), layer_start: 0, layer_end: -1, ngl: 0, threads: std::env::var("PUBLICOMPUTE_TEST_THREADS").ok().and_then(|x| x.parse().ok()).unwrap_or(2), slots, groups: 1, ctx_per_slot: 256, n_batch: 64, experts: false, max_draft_tokens: k, mtp: false, mtp_model: None, cache, offload_experts_cpu: Default::default(), moe_cache: Default::default() }).unwrap()
 }
 
 fn load(p: &str, k: u32) -> Engine {

@@ -1,8 +1,8 @@
 diff --git a/include/llama.h b/include/llama.h
-index 3bfd687ff7364d20d3e8f95c139826a297449c93..36f6f2abf389bc836e154435d3cdf188dc92fc9b 100644
+index 1b45d44..c1fb2c7 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -600,6 +600,19 @@ extern "C" {
+@@ -613,6 +613,19 @@ extern "C" {
      LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
      LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
  
@@ -23,7 +23,7 @@ index 3bfd687ff7364d20d3e8f95c139826a297449c93..36f6f2abf389bc836e154435d3cdf188
      LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 5a680d8d8ff5d8a17118f48ece5b17fff2df4934..5563d981ec31a3d2fc42d718e8a4e1be6f8ebadb 100644
+index 494a048..b63eced 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -6,7 +6,13 @@
@@ -40,7 +40,7 @@ index 5a680d8d8ff5d8a17118f48ece5b17fff2df4934..5563d981ec31a3d2fc42d718e8a4e1be
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -4814,6 +4820,45 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
+@@ -5477,6 +5483,45 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
      return ctx->get_memory();
  }
  
@@ -87,10 +87,10 @@ index 5a680d8d8ff5d8a17118f48ece5b17fff2df4934..5563d981ec31a3d2fc42d718e8a4e1be
      ctx->synchronize();
  
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index acff46e19c5931eeb47120b44ea2cefb01b12282..3f0e16fd6082adcf9e1ac99713b006a2a93418dd 100644
+index 07cd83e..925be28 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -166,6 +166,18 @@ public:
+@@ -179,6 +179,18 @@ public:
      ggml_type type_k() const;
      ggml_type type_v() const;
  

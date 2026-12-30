@@ -3,12 +3,13 @@
 //! vector per row. A non-tail stage returns residuals for all rows, and a
 //! tail exposes logits for the requested rows.
 
-use crate::kv_cache::{mtp_context_limits, CacheConfig, CacheType, EffectiveCacheConfig, FlashAttn};
+use crate::kv_cache::{main_context_outputs_max, mtp_context_limits, CacheConfig, CacheType, EffectiveCacheConfig, FlashAttn};
 use publicompute_llama_sys as sys;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::Mutex;
 
+pub use crate::offload::{build_experts_cpu_override_pattern, validate_moe_cache, ExpertsCpuOffload, MoeCacheConfig};
 pub use publicompute_proto::service::Message;
 
 /// Packed slot: group (context) in the high bits, local sequence in the low 16 bits.
@@ -43,6 +44,14 @@ pub struct EngineOptions {
     pub mtp_model: Option<String>,
     /// Cache types and FlashAttention mode requested for every main context and draft context.
     pub cache: CacheConfig,
+    /// Offload routed MoE expert tensors (ffn_*_exps) to host RAM while keeping attention/router/KV in VRAM.
+    pub offload_experts_cpu: ExpertsCpuOffload,
+    /// Shared VRAM dynamic MoE expert cache budget and CPU-miss share across context groups.
+    pub moe_cache: MoeCacheConfig,
+    /// Allocate output rows for the entire batch (`n_batch`). Enable only for
+    /// `replay`/`verifier_mode` that scores every prompt token; leave `false`
+    /// for normal head/middle/tail serving and generation.
+    pub all_logits: bool,
 }
 
 fn ggml_type(t: CacheType) -> sys::ggml_type {
@@ -180,7 +189,7 @@ pub struct Engine {
     sidecar: *mut sys::llama_model,
     /// MTP context of the last MTP batch (for `mtp_logits`).
     ultimo_mtp: usize,
-    /// Width of the hidden state the MTP block takes with each token (`llama_model_n_embd_out`); 0 without MTP.
+    /// Width of the hidden state the MTP block takes with each token (`llama_model_n_embd_nextn`); 0 without MTP.
     pub mtp_state_width: usize,
     /// Retain the draft block's output state when another proposal may follow.
     /// A single proposal needs only the logits.
@@ -260,7 +269,7 @@ unsafe fn check_mtp_sidecar(trunk: *const sys::llama_model, draft: *const sys::l
     if draft_width != trunk_width {
         return Err(format!("n_embd {draft_width} does not match trunk n_embd {trunk_width}"));
     }
-    if sys::llama_model_n_embd_out(draft) != sys::llama_model_n_embd_out(trunk) {
+    if sys::llama_model_n_embd_nextn(draft) != sys::llama_model_n_embd_nextn(trunk) {
         return Err("MTP hidden state width does not match the trunk".into());
     }
     if sys::llama_model_n_layer_nextn(draft) <= 0 {
@@ -298,16 +307,44 @@ impl Engine {
         if o.mtp && o.mtp_model.is_some() {
             return Err("--mtp and --mtp-model are mutually exclusive".into());
         }
+        validate_moe_cache(o.moe_cache, o.offload_experts_cpu)?;
         // Validate the requested FlashAttention mode before loading the model.
         let flash_attn_requested = o.cache.requested_flash_attn()?;
         init_backend();
         let path = CString::new(o.model.clone()).map_err(|e| e.to_string())?;
+        // Keep the regex pattern and override table alive across model loading.
+        let experts_pattern = if o.offload_experts_cpu != ExpertsCpuOffload::None {
+            let trunk_n_layer = trunk_layers_gguf(&o.model)?;
+            build_experts_cpu_override_pattern(o.offload_experts_cpu, trunk_n_layer)?
+                .map(CString::new)
+                .transpose()
+                .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        let experts_overrides = unsafe {
+            experts_pattern.as_ref().map(|pattern| {
+                vec![
+                    sys::llama_model_tensor_buft_override {
+                        pattern: pattern.as_ptr(),
+                        buft: sys::ggml_backend_cpu_buffer_type(),
+                    },
+                    sys::llama_model_tensor_buft_override {
+                        pattern: std::ptr::null(),
+                        buft: std::ptr::null_mut(),
+                    },
+                ]
+            })
+        };
         unsafe {
             let mut mp = sys::llama_model_default_params();
             mp.n_gpu_layers = o.ngl;
             mp.layer_start = o.layer_start;
             mp.layer_end = o.layer_end;
             mp.load_mtp = o.mtp;
+            if let Some(overrides) = &experts_overrides {
+                mp.tensor_buft_overrides = overrides.as_ptr();
+            }
             let model = if o.shards.is_empty() {
                 sys::llama_model_load_from_file(path.as_ptr(), mp)
             } else {
@@ -360,6 +397,7 @@ impl Engine {
                 let mut params = sys::llama_model_default_params();
                 params.n_gpu_layers = o.ngl;
                 params.load_mtp = true;
+                params.tensor_buft_overrides = std::ptr::null();
                 m.sidecar = sys::llama_model_load_from_file(c_path.as_ptr(), params);
                 if m.sidecar.is_null() {
                     return Err(format!("cannot load MTP sidecar {path}"));
@@ -375,7 +413,7 @@ impl Engine {
                 std::ptr::null_mut()
             };
             if !draft_model.is_null() {
-                m.mtp_state_width = sys::llama_model_n_embd_out(model) as usize;
+                m.mtp_state_width = sys::llama_model_n_embd_nextn(model) as usize;
             }
             // Allocate context memory for exactly the configured slots, not groups x ceil(slots / groups).
             let per_gruppo = crate::admission::slots_per_group(o.slots, o.groups);
@@ -389,6 +427,10 @@ impl Engine {
                 cp.n_ctx = (o.ctx_per_slot * per_ctx).max(min_native_batch);
                 cp.n_batch = native_batch;
                 cp.n_ubatch = native_batch;
+                // Non-tail stages request embeddings on every row via b.logits[i] = 1.
+                // On the tail, hybrid prompt lookup can draft up to `rewind_cap` tokens
+                // per sequence even when `o.max_draft_tokens` is smaller.
+                cp.n_outputs_max = main_context_outputs_max(per_ctx, rewind_cap, native_batch, o.all_logits || !m.tail);
                 cp.n_seq_max = per_ctx;
                 cp.n_threads = o.threads;
                 cp.n_threads_batch = o.threads;
@@ -397,6 +439,16 @@ impl Engine {
                 cp.type_k = ggml_type(o.cache.k);
                 cp.type_v = ggml_type(o.cache.v);
                 cp.flash_attn_type = flash_attn_type(flash_attn_requested);
+                if o.moe_cache.size_mib > 0 {
+                    cp.moe_cache_size = (o.moe_cache.size_mib as usize).saturating_mul(1024 * 1024);
+                    cp.moe_cache_cpu_share = o.moe_cache.cpu_share;
+                    cp.moe_cache_ssd_streaming = o.moe_cache.ssd_streaming;
+                    cp.moe_cache_ram_size = (o.moe_cache.ram_size_mib as usize).saturating_mul(1024 * 1024);
+                    if group > 0 {
+                        // Share group 0's MoE cache pool (VRAM + RAM tier + direct I/O reader) across groups.
+                        cp.ctx_other = m.ctxs[0];
+                    }
+                }
                 if let Some(c) = &m.cattura {
                     cp.cb_eval = Some(cb_eval);
                     cp.cb_eval_user_data = &**c as *const Cattura as *mut c_void;
@@ -915,13 +967,15 @@ impl Engine {
         Ok(t)
     }
 
-    /// Token bytes. Keep Qwen4's reasoning delimiters even when marked as control tokens.
+    /// Token bytes. Keep reasoning delimiters even when marked as control tokens.
     pub fn pezzo(&self, token: i32) -> Vec<u8> {
         let mut buf = vec![0u8; 64];
         unsafe {
-            if sys::llama_vocab_is_control(self.vocab, token) && self.chat_is_qwen4() {
+            if sys::llama_vocab_is_control(self.vocab, token) {
                 let text = CStr::from_ptr(sys::llama_vocab_get_text(self.vocab, token)).to_bytes();
-                if matches!(text, b"<think>" | b"</think>") {
+                if matches!(text, b"[THINK]" | b"[/THINK]")
+                    || (self.chat_is_qwen4() && matches!(text, b"<think>" | b"</think>"))
+                {
                     return text.to_vec();
                 }
             }
@@ -933,6 +987,41 @@ impl Engine {
             buf.truncate(n.max(0) as usize);
         }
         buf
+    }
+}
+
+/// Read the trunk layer count from GGUF metadata without loading weights.
+/// Subtracts `<arch>.nextn_predict_layers` (default 0) from `<arch>.block_count`.
+fn trunk_layers_gguf(path: &str) -> Result<Option<u32>, String> {
+    let p = CString::new(path).map_err(|e| e.to_string())?;
+    unsafe {
+        let ip = sys::gguf_init_params { no_alloc: true, ctx: std::ptr::null_mut() };
+        let g = sys::gguf_init_from_file(p.as_ptr(), ip);
+        if g.is_null() {
+            return Err(format!("{path}: unreadable GGUF"));
+        }
+        let r = (|| {
+            let k = sys::gguf_find_key(g, c"general.architecture".as_ptr());
+            if k < 0 {
+                return Ok(None);
+            }
+            let arch = CStr::from_ptr(sys::gguf_get_val_str(g, k)).to_string_lossy().into_owned();
+            let block_key = CString::new(format!("{arch}.block_count")).map_err(|e| e.to_string())?;
+            let block_idx = sys::gguf_find_key(g, block_key.as_ptr());
+            if block_idx < 0 {
+                return Ok(None);
+            }
+            let block_count = sys::gguf_get_val_u32(g, block_idx);
+            if block_count == 0 {
+                return Ok(None);
+            }
+            let nextn_key = CString::new(format!("{arch}.nextn_predict_layers")).map_err(|e| e.to_string())?;
+            let nextn_idx = sys::gguf_find_key(g, nextn_key.as_ptr());
+            let nextn = if nextn_idx >= 0 { sys::gguf_get_val_u32(g, nextn_idx) } else { 0 };
+            Ok(Some(block_count.saturating_sub(nextn)))
+        })();
+        sys::gguf_free(g);
+        r
     }
 }
 
@@ -969,7 +1058,8 @@ pub fn info_gguf(path: &str) -> Result<(u32, u32), String> {
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
-            for &c in self.ctxs_mtp.iter().chain(&self.ctxs) {
+            // Free in reverse order so group 0 (which owns the shared MoE cache pool) outlives groups borrowing it.
+            for &c in self.ctxs_mtp.iter().chain(self.ctxs.iter().rev()) {
                 sys::llama_free(c);
             }
             if !self.sidecar.is_null() {

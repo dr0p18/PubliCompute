@@ -52,17 +52,6 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 # Probe credential delivery in the container. If the unit cannot read its
 # credential, install a fixture-only override that uses the runtime directory.
 if ! systemd-run --wait --collect -q -p LoadCredential=probe:/etc/hostname \
-        /bin/sh -c 'test -s "$CREDENTIALS_DIRECTORY/probe"' 2>/dev/null; then
-    echo "LoadCredential unavailable in this container: using the fixture drop-in"
-    mkdir -p /etc/systemd/system/publicompute-agent.service.d
-    cat > /etc/systemd/system/publicompute-agent.service.d/fixture-credential.conf <<'UNIT'
-[Service]
-LoadCredential=
-Environment=CREDENTIALS_DIRECTORY=/run/publicompute-agent/credential
-ExecStartPre=+/bin/sh -c 'install -d -m 0700 -o publicompute-agent -g publicompute-agent /run/publicompute-agent/credential && install -m 0400 -o publicompute-agent -g publicompute-agent /etc/publicompute-agent/owner-token /run/publicompute-agent/credential/owner-token'
-UNIT
-fi
-
 prefix=/opt/publicompute-agent
 state=/var/lib/publicompute-agent
 conf=/etc/publicompute-agent
@@ -127,29 +116,8 @@ if sys.argv[1] == "swap-install":
         staging.rename(installed)
     sys.exit(0)
 
-if sys.argv[1] == "--data-dir":
-    _, _, data_dir, command, choice = sys.argv
-    if command == "backup-preference":
-        assert choice in ("contributo.json", "active-model.json")
-        try:
-            fd = os.open(Path(data_dir, choice), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            sys.exit(3)
-        with os.fdopen(fd, "rb") as source:
-            sys.stdout.buffer.write(source.read())
-        sys.exit(0)
-    assert command == "install-preference"
-    path = Path(data_dir, "contributo.json")
-    revision = json.loads(path.read_text())["revisione"] + 1 if path.exists() else 1
-    id_quant = {"qwen4": ("qwen4-35b-a3b", "Q4_K"), "free": None}[choice]
-    model = dict(zip(("id", "quant"), id_quant)) if id_quant else None
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"modo": "uso" if model else "libera", "modello": model, "revisione": revision}))
-    tmp.replace(path)
-    sys.exit(0)
-
 parser = argparse.ArgumentParser()
-for arg in ("engine", "stage-bin", "coordinator", "server-name", "ca", "data-dir", "control-socket", "owner-token-file"):
+for arg in ("stage-bin", "coordinator", "server-name", "ca", "data-dir", "control-socket"):
     parser.add_argument("--" + arg, required=True)
 args = parser.parse_args()
 package = Path(__file__).resolve().parent.parent
@@ -159,8 +127,6 @@ if (package / "FIXTURE_BROKEN").exists():
     print("fixture release cannot start", flush=True)
     sys.exit(1)
 
-token = Path(args.owner_token_file).read_text().strip()
-assert token and token not in sys.argv and token not in os.environ.values()
 data = Path(args.data_dir)
 if not (data / "identity.bin").exists():
     (data / "identity.bin").write_text("fixture identity " + str(os.getpid()))
@@ -259,9 +225,8 @@ publish() {
     mkdir -p "$package/bin" "$package/share" "$release"
     install -m 0755 /client/publicompute "$package/bin/publicompute"
     install -m 0755 "$work/agent.py" "$package/bin/publicompute-agent"
-    printf '#!/bin/sh\nexit 1\n' > "$package/bin/llama-server"
     printf '#!/bin/sh\nexit 1\n' > "$package/bin/publicompute-stage"
-    chmod 0755 "$package/bin/llama-server" "$package/bin/publicompute-stage"
+    chmod 0755 "$package/bin/publicompute-stage"
     cp /src/tools/install/publicompute-agent.service /src/tools/install/uninstall.sh "$package/share/"
     install -m 0755 "$installer" "$package/share/install.sh"
     printf '%s\n' "$version" > "$package/VERSION"
@@ -319,7 +284,7 @@ run_update() {
 
 # Release 0.4.0 as a first installation. No variable is exported: the installer must work with its own defaults,
 # like the copy that sudo starts later.
-env PUBLICOMPUTE_VERSION=0.4.0 PUBLICOMPUTE_LINK_CODE=fixture-code PUBLICOMPUTE_MODEL=qwen4 \
+env PUBLICOMPUTE_VERSION=0.4.0 \
     PUBLICOMPUTE_COORDINATOR=localhost:7777 PUBLICOMPUTE_CA_FILE="$work/ca.pem" sh "$installer"
 # The group of the service gives the member access to the control socket.
 usermod -aG publicompute-agent fixture
@@ -332,7 +297,7 @@ chown publicompute-agent:publicompute-agent "$model"
 model_inode=$(stat -c %i "$model")
 identity=$(cat "$state/identity.bin")
 key=$(cat "$state/key.pem")
-sha256sum "$state/contributo.json" "$conf/agent.conf" "$conf/ca.pem" "$conf/owner-token" > "$work/member-state"
+sha256sum "$conf/agent.conf" "$conf/ca.pem" > "$work/member-state"
 expect_member_state() {
     sha256sum -c --quiet "$work/member-state"
     [ "$(cat "$state/identity.bin")" = "$identity" ] || fail 'identity.bin changed.'

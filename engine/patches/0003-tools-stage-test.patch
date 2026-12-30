@@ -1,5 +1,5 @@
 diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
-index 57d53df256591f9fffd0a8f43fdc3579fafa0689..e53e34f9b765cc184ee28e1601d4dc891096172f 100644
+index 57d53df..e53e34f 100644
 --- a/tools/CMakeLists.txt
 +++ b/tools/CMakeLists.txt
 @@ -28,6 +28,7 @@ else()
@@ -12,7 +12,7 @@ index 57d53df256591f9fffd0a8f43fdc3579fafa0689..e53e34f9b765cc184ee28e1601d4dc89
      if (GGML_RPC)
 diff --git a/tools/publicompute-stage-test/CMakeLists.txt b/tools/publicompute-stage-test/CMakeLists.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..c94b496a6c992587535c814f0649113411f85a67
+index 0000000..c94b496
 --- /dev/null
 +++ b/tools/publicompute-stage-test/CMakeLists.txt
 @@ -0,0 +1,4 @@
@@ -22,7 +22,7 @@ index 0000000000000000000000000000000000000000..c94b496a6c992587535c814f06491134
 +target_compile_features(${TARGET} PRIVATE cxx_std_17)
 diff --git a/tools/publicompute-stage-test/stage-test.cpp b/tools/publicompute-stage-test/stage-test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..09cbf24b5f2b94ecf7f799dd50a0535fdac31cb8
+index 0000000..09cbf24
 --- /dev/null
 +++ b/tools/publicompute-stage-test/stage-test.cpp
 @@ -0,0 +1,955 @@

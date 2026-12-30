@@ -1,4 +1,4 @@
-//! Account commands and streaming chat use the coordinator's HTTP API directly.
+//! Streaming encrypted room chat and coordinator HTTP calls authenticated by the local node key.
 
 mod session;
 pub(crate) mod stream;
@@ -9,14 +9,17 @@ use std::{
     fs::File,
     io::{self, BufRead, IsTerminal, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use publicompute_proto::room::{self, FinishReason, Role};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use ureq::{
     config::Config,
     http::{Response, Uri},
@@ -27,11 +30,16 @@ use ureq::{
     Agent, Body,
 };
 
-use crate::{render, room_chat::{self, Catalog, Target}, sock::{self, Socket}};
-use session::{directory, Endpoint, Session, SessionDir, EXPIRED};
+use crate::{
+    render,
+    room_chat::{self, Catalog, Target},
+    sock::{self, ApiToken, Socket},
+};
+use session::Endpoint;
 use terminal::{AnswerOutput, Input, Interrupt};
 
-pub(crate) const NOT_LOGGED_IN: &str = "not logged in, run publicompute login";
+pub(crate) const UNAUTHORIZED: &str = "node authentication failed; restart publicompute-agent";
+pub(crate) const AGENT_UNAVAILABLE: &str = "agent is not running or not enrolled yet; start publicompute-agent first";
 const DEFAULT_API: &str = "https://api.publicompute.com:8444";
 const MAX_MESSAGES: usize = 200;
 const MAX_CHAT_HISTORY: usize = 1024 * 1024;
@@ -93,71 +101,6 @@ pub(crate) fn http_with_timeout(timeout: Option<Duration>) -> Agent {
     Agent::with_parts(config, DefaultConnector::default(), DirectResolver)
 }
 
-pub(crate) fn api_option(args: &[String]) -> Result<Option<&str>, String> {
-    match args {
-        [] => Ok(None),
-        [flag, url] if flag == "--api" => Ok(Some(url)),
-        _ => Err("expected --api <URL>".into()),
-    }
-}
-
-pub fn login(args: &[String]) -> Result<(), String> {
-    let api = api(api_option(args)?)?;
-    let (email, key) = terminal::credentials()?;
-    let reply = http()
-        .post(api.url("/v1/auth/key"))
-        .send_json(json!({"email": email, "access_key": key}))
-        .map_err(|_| "cannot reach the API for login")?;
-    match reply.status().as_u16() {
-        200 => {}
-        403 => return Err("invalid_credentials: email or access key is incorrect".into()),
-        429 => {
-            let retry = reply
-                .headers()
-                .get("Retry-After")
-                .and_then(|h| h.to_str().ok())
-                .and_then(|h| h.parse::<u64>().ok());
-            return Err(match retry {
-                Some(seconds) => format!("rate_limited: too many login attempts, retry in {seconds} seconds"),
-                None => "rate_limited: too many login attempts, try again later".into(),
-            });
-        }
-        status => return Err(format!("login failed (HTTP {status})")),
-    }
-    let session = Session::from_headers(reply.headers(), &api)?;
-    SessionDir::open(&directory()?, true)
-        .and_then(|dir| dir.save(&session))
-        .map_err(|e| format!("cannot save session: {e}"))?;
-    eprintln!("Logged in.");
-    Ok(())
-}
-
-pub fn logout(args: &[String]) -> Result<(), String> {
-    let requested = api_option(args)?.map(Endpoint::parse).transpose()?;
-    let session = match SessionDir::open(&directory()?, false) {
-        Ok(dir) => dir.take(requested.as_ref()).map_err(|e| format!("cannot remove session: {e}"))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("cannot open session directory: {e}")),
-    };
-    let revoked = match session {
-        Ok(session) => session.endpoint().is_ok_and(|api| {
-            http()
-                .post(api.url("/v1/auth/logout"))
-                .header("Cookie", session.cookie())
-                .send_empty()
-                .is_ok_and(|reply| reply.status().is_success())
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => false,
-    };
-    if revoked {
-        eprintln!("Logged out.");
-    } else {
-        eprintln!("Local session removed, but server revocation could not be confirmed.");
-    }
-    Ok(())
-}
-
 pub fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
     let (mut model, mut url, mut question) = (None, None, None);
     let mut options = true;
@@ -174,29 +117,11 @@ pub fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
             _ => return Err("chat accepts one question, quote it as a single argument".into()),
         }
     }
-    let account = Account::open(url)?;
+    let account = Account::open_with_socket(url, Some(socket))?;
     let catalog = Catalog::load(&account).map_err(|error| error.to_string())?;
-    let model_help = account.model_help(&catalog.models);
-    let serving;
-    let preferred = if model.is_none() && catalog.room_model().is_none() {
-        serving = sock::get_status(socket)
-            .ok()
-            .and_then(|s| s.contribution)
-            .filter(|contribution| contribution.room_id.is_none())
-            .and_then(|contribution| contribution.serving)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| format!("the agent has no serving model, {model_help}"))?;
-        Some(serving.as_str())
-    } else {
-        model
-    };
-    let (target, architecture) = catalog.select(preferred, None).map_err(|error| {
-        if error.0 == 404 { format!("model_not_found: {model_help}") } else { error.to_string() }
-    })?;
-    if matches!(target, Target::Room(_)) {
-        room_chat::pin(&account).map_err(|error| error.to_string())?;
-    }
-    let chat = Chat { account, target, architecture, model_help, debug };
+    let (target, architecture) = catalog.select(model, None).map_err(|error| error.to_string())?;
+    room_chat::pin(&account).map_err(|error| error.to_string())?;
+    let chat = Chat { account, target, architecture, debug };
     if let Some(question) = question {
         let interrupt = Interrupt::install().map_err(|e| format!("cannot handle Ctrl-C: {e}"))?;
         return match chat.interruptible_answer(&[Message::user(question.into())], &interrupt) {
@@ -210,7 +135,8 @@ pub fn run(socket: &Socket, args: &[String]) -> Result<(), String> {
 #[derive(Clone)]
 pub(crate) struct Account {
     api: Endpoint,
-    session: Session,
+    socket: Socket,
+    cached: Arc<Mutex<Option<ApiToken>>>,
     http: Agent,
 }
 
@@ -221,10 +147,6 @@ pub(crate) enum HttpError {
 }
 
 impl HttpError {
-    pub(crate) fn is(&self, status: u16, code: &str) -> bool {
-        matches!(self, Self::Response { status: actual, code: value, .. } if *actual == status && value == code)
-    }
-
     pub(crate) fn unauthorized(&self) -> bool {
         matches!(self, Self::Response { status: 401, .. })
     }
@@ -232,7 +154,7 @@ impl HttpError {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::Uncertain => "could not get a complete response from the API".into(),
-            Self::Response { status: 401, .. } => NOT_LOGGED_IN.into(),
+            Self::Response { status: 401, .. } => UNAUTHORIZED.into(),
             Self::Response { status, message, .. } if message.is_empty() => format!("request failed (HTTP {status})"),
             Self::Response { status, message, .. } => format!("{message} (HTTP {status})"),
         }
@@ -252,12 +174,6 @@ pub(crate) struct CatalogModel {
     pub availability: Availability,
 }
 
-impl CatalogModel {
-    pub(crate) fn public(&self) -> bool {
-        self.room_id.is_none() && self.mode.as_deref().is_none_or(|mode| mode == "OPEN")
-    }
-}
-
 #[derive(Default, Deserialize)]
 pub(crate) struct Availability {
     #[serde(rename = "ROOM_E2E_V1")]
@@ -265,39 +181,60 @@ pub(crate) struct Availability {
 }
 
 impl Account {
-    pub(crate) fn open(url: Option<&str>) -> Result<Self, String> {
-        Self::optional(url)?.ok_or_else(|| NOT_LOGGED_IN.into())
+    pub(crate) fn open_with_socket(url: Option<&str>, socket: Option<&Socket>) -> Result<Self, String> {
+        Self::optional_with_socket(url, socket)?.ok_or_else(|| AGENT_UNAVAILABLE.into())
     }
 
-    pub(crate) fn optional(url: Option<&str>) -> Result<Option<Self>, String> {
+    pub(crate) fn optional_with_socket(url: Option<&str>, socket: Option<&Socket>) -> Result<Option<Self>, String> {
         let api = api(url)?;
-        let session = match SessionDir::open(&directory()?, false).and_then(|dir| dir.load()) {
-            Ok(session) => session,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("cannot read session: {e}")),
-        };
-        if session.check_expiry().is_err() {
+        let Some(socket) = socket else {
             return Ok(None);
+        };
+        match sock::sign_api_token(socket) {
+            Ok(token) => Ok(Some(Self {
+                api,
+                socket: socket.clone(),
+                cached: Arc::new(Mutex::new(Some(token))),
+                http: http(),
+            })),
+            Err(_) => Ok(None),
         }
-        session.check(&api)?;
-        Ok(Some(Self { api, session, http: http() }))
     }
 
-    pub(crate) fn check_current(&self) -> Result<(), String> {
-        let session = SessionDir::open(&directory()?, false)
-            .and_then(|dir| dir.load())
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    NOT_LOGGED_IN.to_owned()
-                } else {
-                    format!("cannot read session: {error}")
-                }
-            })?;
-        session.check(&self.api)?;
-        if session.token() != self.session.token() {
-            return Err(NOT_LOGGED_IN.into());
+    fn node_token(&self) -> Result<ApiToken, String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let mut guard = self.cached.lock().unwrap();
+        if let Some(token) = guard.as_ref() {
+            // Keep a 60 s skew buffer so a token does not expire mid-request.
+            if token.expires_at > now.saturating_add(60) {
+                return Ok(token.clone());
+            }
         }
-        Ok(())
+        let fresh = sock::sign_api_token(&self.socket).map_err(|_| AGENT_UNAVAILABLE.to_owned())?;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    pub(crate) fn node_id(&self) -> Result<String, String> {
+        let token = self.node_token()?;
+        if !token.node_id.is_empty() {
+            return Ok(token.node_id);
+        }
+        let fresh = sock::sign_api_token(&self.socket).map_err(|_| AGENT_UNAVAILABLE.to_owned())?;
+        if fresh.node_id.is_empty() {
+            return Err("the agent did not return a node_id".into());
+        }
+        *self.cached.lock().unwrap() = Some(fresh.clone());
+        Ok(fresh.node_id)
+    }
+
+    pub(crate) fn auth_header(&self) -> Result<(&'static str, String), String> {
+        let token = self.node_token()?;
+        Ok(("Authorization", format!("Bearer {}", token.token)))
+    }
+
+    pub(crate) fn ensure_auth(&self) -> Result<(), String> {
+        self.node_token().map(|_| ())
     }
 
     pub(crate) fn using(&self, agent: &Agent) -> Self {
@@ -308,51 +245,97 @@ impl Account {
         self.api.url(path)
     }
 
-    pub(crate) fn cookie(&self) -> String {
-        self.session.cookie()
+    pub(crate) fn session_token(&self) -> String {
+        self.cached
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|t| t.token.clone())
+            .unwrap_or_default()
     }
 
-    pub(crate) fn session_token(&self) -> &str {
-        self.session.token()
+    /// Stable identifier used to scope local KV transcript caches across rotating node tokens.
+    pub(crate) fn cache_scope_key(&self) -> String {
+        let node_id = self
+            .cached
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|t| t.node_id.clone())
+            .filter(|id| !id.is_empty());
+        if let Some(id) = node_id {
+            format!("node:{id}")
+        } else {
+            match &self.socket {
+                Socket::Explicit(path) => format!("socket:{}", path.display()),
+                Socket::Default => "socket:default".into(),
+            }
+        }
     }
 
-    pub(crate) fn post_chat(
+    pub(crate) fn forward_raw(
         &self,
         agent: &Agent,
+        method: &str,
+        path_and_query: &str,
+        content_type: Option<&str>,
+        accept: Option<&str>,
         body: &[u8],
-        trace: &mut ChatTrace,
+        timeout: Option<Duration>,
     ) -> Result<Response<Body>, String> {
-        let reply = agent
-            .post(self.api.url("/v1/chat/completions"))
-            .header("Cookie", self.session.cookie())
-            .header("Accept", "text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("X-Chat-Mode", "OPEN")
-            .header("X-Client-Request-ID", &trace.client_id)
-            .send(body)
-            .map_err(|_| "cannot reach the API for chat")?;
-        trace.server_id = reply.headers().get("X-Request-ID").and_then(|h| h.to_str().ok())
-            .filter(|id| id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-            .map(|id| self.text(id));
-        trace.log("first_byte", reply.status().as_str());
-        Ok(reply)
+        let (name, value) = self.auth_header()?;
+        let url = self.api.url(path_and_query);
+        let result = match method {
+            "GET" => {
+                let mut req = agent.get(url)
+                    .config().timeout_global(timeout).build()
+                    .header(name, value)
+                    .header("Cache-Control", "no-store");
+                if let Some(a) = accept {
+                    req = req.header("Accept", a);
+                }
+                req.call()
+            }
+            "DELETE" => agent.delete(url)
+                .config().timeout_global(timeout).build()
+                .header(name, value)
+                .header("Cache-Control", "no-store")
+                .call(),
+            "POST" => {
+                let mut req = agent.post(url)
+                    .config().timeout_global(timeout).build()
+                    .header(name, value)
+                    .header("Cache-Control", "no-store");
+                if let Some(ct) = content_type {
+                    req = req.header("Content-Type", ct);
+                }
+                if let Some(a) = accept {
+                    req = req.header("Accept", a);
+                }
+                req.send(body)
+            }
+            _ => return Err("unsupported proxy method".into()),
+        };
+        result.map_err(|_| "cannot reach the coordinator API".into())
     }
 
     pub(crate) fn text(&self, text: &str) -> String {
-        terminal::single_line(&self.session.redact(text)).into_owned()
+        let token = self.session_token();
+        let redacted = session::redact_token(text, &token);
+        terminal::single_line(&redacted).into_owned()
     }
 
     pub(crate) fn request<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T, HttpError> {
-        if self.session.check_expiry().is_err() {
+        let Ok((name, value)) = self.auth_header() else {
             return Err(HttpError::Response { status: 401, code: String::new(), message: String::new() });
-        }
+        };
         let url = self.api.url(path);
         let mut reply = match body {
-            Some(body) => self.http.post(url).header("Cookie", self.session.cookie()).send_json(body),
+            Some(body) => self.http.post(url).header(name, value).send_json(body),
             None => self.http.get(url)
                 .config().timeout_global(Some(Duration::from_secs(10))).build()
                 .header("Cache-Control", "no-store")
-                .header("Cookie", self.session.cookie()).call(),
+                .header(name, value).call(),
         }.map_err(|_| HttpError::Uncertain)?;
         if !reply.status().is_success() {
             return Err(self.response_error(reply));
@@ -382,47 +365,30 @@ impl Account {
 
         self.request::<List>("/v1/models", None).map(|list| list.data).map_err(|error| {
             if error.unauthorized() {
-                NOT_LOGGED_IN.into()
+                UNAUTHORIZED.into()
             } else {
                 format!("model catalog unavailable: {}", error.message())
             }
         })
     }
 
-    pub(crate) fn email(&self) -> Result<String, String> {
-        #[derive(Deserialize)]
-        struct Profile {
-            user: User,
-        }
-
-        #[derive(Deserialize)]
-        struct User {
-            email: String,
-        }
-
-        let profile: Profile = self.request("/v1/me", None).map_err(|error| error.message())?;
-        Ok(self.text(&profile.user.email))
-    }
-
-    fn model_help(&self, models: &[CatalogModel]) -> String {
-        let ids: Vec<_> = models.iter().map(|model| self.text(&model.id)).collect();
-        if ids.is_empty() {
-            "use --model ID (the model catalog is empty)".into()
+    pub(crate) fn account_label(&self) -> Result<String, String> {
+        let token = self.node_token()?;
+        let id = if token.node_id.is_empty() {
+            "local-node"
         } else {
-            format!("use --model ID (available: {})", ids.join(", "))
-        }
+            token.node_id.get(..12).unwrap_or(&token.node_id)
+        };
+        Ok(format!("node {}", self.text(id)))
     }
 }
 
-const ROOM_REVOKED: &str = "room_access_revoked: access to this custom room was revoked";
-const ROOM_NOT_READY: &str = "room_chain_not_ready: your custom room chain is not ready yet";
-const MODEL_BLOCKED: &str = "model_blocked: this custom room model is blocked by policy";
+const ROOM_REVOKED: &str = "room_access_revoked: access to this room was revoked";
 
-// Use the same text as the public chat where the conversation has to end.
 fn room_error(error: room_chat::Failure) -> String {
     match error.1 {
         "room_access_revoked" => ROOM_REVOKED.into(),
-        "unauthorized" => NOT_LOGGED_IN.into(),
+        "unauthorized" => UNAUTHORIZED.into(),
         _ => error.to_string(),
     }
 }
@@ -518,26 +484,25 @@ pub(crate) fn with_chat_deadline<T>(
     })
 }
 
-pub(crate) struct ChatTrace {
+struct ChatTrace {
     enabled: bool,
     client_id: String,
-    server_id: Option<String>,
     started: Instant,
 }
 
 impl ChatTrace {
-    pub(crate) fn new(enabled: bool) -> Self {
+    fn new(enabled: bool) -> Self {
         static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
         let started = Instant::now();
-        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let client_id = format!("{:x}-{:x}-{:x}", std::process::id(), time.as_nanos(), SEQUENCE.fetch_add(1, Ordering::Relaxed));
-        Self { enabled, client_id, server_id: None, started }
+        Self { enabled, client_id, started }
     }
 
     fn log(&self, event: &str, code: &str) {
         if self.enabled {
-            eprintln!("chat event={event} client_request={} chat={} elapsed_ms={} code={code}",
-                self.client_id, self.server_id.as_deref().unwrap_or("-"), self.started.elapsed().as_millis());
+            eprintln!("chat event={event} client_request={} elapsed_ms={} code={code}",
+                self.client_id, self.started.elapsed().as_millis());
         }
     }
 }
@@ -546,35 +511,10 @@ struct Chat {
     account: Account,
     target: Target,
     architecture: Option<String>,
-    model_help: String,
     debug: bool,
 }
 
 impl Chat {
-    fn chat_error(&self, reply: Response<Body>) -> String {
-        let HttpError::Response { status, code, message } = self.account.response_error(reply) else {
-            unreachable!();
-        };
-        match (status, code.as_str()) {
-            (401, _) => NOT_LOGGED_IN.into(),
-            (403, "room_access_revoked") => ROOM_REVOKED.into(),
-            (403, "model_blocked") => MODEL_BLOCKED.into(),
-            (503, "room_chain_not_ready") => ROOM_NOT_READY.into(),
-            (404, _) => format!("model_not_found: {}", self.model_help),
-            (400, "model_not_chat") => "model_not_chat: this model does not support chat, choose another model".into(),
-            (400, "context_length_exceeded") => "context_length_exceeded: the conversation is too long for this model".into(),
-            (400, "invalid_request") => "invalid_request: the chain could not prepare the conversation".into(),
-            (429, _) => "too_many_chats: wait for an active chat to finish and try again".into(),
-            (503, "chain_memory_pending") => "chain_memory_pending: this model is waiting for memory measurements before a chain can form".into(),
-            (503, "no_chain_ready") => "no_chain_ready: no chain is ready for this model yet, try again in a few minutes".into(),
-            (503, "network_full" | "no_capacity") => "network_full: no free seat on this model, try again later".into(),
-            (500, "internal_error") => "internal_error: the server could not complete the chat, try again".into(),
-            (_, _) if !code.is_empty() && !message.is_empty() => format!("{code}: {message} (HTTP {status})"),
-            (_, _) if !message.is_empty() => format!("{message} (HTTP {status})"),
-            _ => format!("chat failed (HTTP {status})"),
-        }
-    }
-
     fn answer(
         &self,
         agent: &Agent,
@@ -584,28 +524,18 @@ impl Chat {
         if request_body(self.target.id(), messages).len() > MAX_CHAT_HISTORY {
             return Err("the question exceeds the 1 MiB chat request limit".into());
         }
-        self.account.session.check_expiry()?;
-        self.target.recheck(&self.account, agent, None).map_err(room_error)?;
-        let mut trace = ChatTrace::new(self.debug);
+        self.account.ensure_auth()?;
+        self.target.recheck(&self.account, agent).map_err(room_error)?;
+        let trace = ChatTrace::new(self.debug);
         trace.log("send", "-");
         trace.log("wait", "-");
         let local_cancel = AtomicBool::new(false);
         let stop = cancel.unwrap_or(&local_cancel);
-        let result = match &self.target {
-            Target::Public(id) => {
-                let body = request_body(id, messages);
-                with_chat_deadline(agent, CHAT_IDLE, CHAT_IDLE, stop, |progress| {
-                    self.stream_answer(agent, &body, stop, cancel.is_some(), &mut trace, progress)
-                })
-            }
-            Target::Room(selection) => {
-                let reserved = room_chat::Reserved::new(&self.account, agent, selection, stop)
-                    .map_err(room_error)?;
-                with_chat_deadline(agent, ROOM_FIRST_DELTA, CHAT_IDLE, stop, |progress| {
-                    self.stream_room(reserved, agent, messages, stop, cancel.is_some(), progress)
-                })
-            }
-        };
+        let reserved = room_chat::Reserved::new(&self.account, agent, self.target.selection(), stop)
+            .map_err(room_error)?;
+        let result = with_chat_deadline(agent, ROOM_FIRST_DELTA, CHAT_IDLE, stop, |progress| {
+            self.stream_room(reserved, agent, messages, stop, cancel.is_some(), progress)
+        });
         match result.as_ref().err().map(String::as_str) {
             Some(FIRST_DELTA_TIMEOUT) => trace.log("timeout", "first_delta"),
             Some(NEXT_DELTA_TIMEOUT) => trace.log("timeout", "next_delta"),
@@ -613,53 +543,6 @@ impl Chat {
             None => trace.log("end", "ok"),
         }
         result
-    }
-
-    fn stream_answer(
-        &self,
-        agent: &Agent,
-        body: &[u8],
-        cancel: &AtomicBool,
-        save_answer: bool,
-        trace: &mut ChatTrace,
-        progress: &mpsc::Sender<Instant>,
-    ) -> Result<Option<String>, String> {
-        let reply = self.account.post_chat(agent, body, trace)?;
-        if !reply.status().is_success() {
-            trace.log("http_error", reply.status().as_str());
-            return Err(self.chat_error(reply));
-        }
-        let mut stdout = AnswerOutput::open(cancel).map_err(|e| format!("cannot open chat output: {e}"))?;
-        let mut answer = save_answer.then(String::new);
-        let mut printed = false;
-        let completion = stream::consume(reply.into_body().into_reader(), self.target.id(), self.architecture.as_deref(), &self.account.session, |text| {
-            stdout.write(text)?;
-            printed = true;
-            if let Some(saved) = &mut answer {
-                if saved.len() + text.len() <= MAX_CHAT_HISTORY {
-                    saved.push_str(text);
-                } else {
-                    answer = None;
-                }
-            }
-            Ok(())
-        }, |event| match event {
-            stream::Progress::Delta(at) => { let _ = progress.send(at); }
-            stream::Progress::Error(code) => trace.log("sse_error", code),
-        });
-        let printed_to_terminal = printed && stdout.terminal;
-        drop(stdout);
-        if printed_to_terminal {
-            eprintln!();
-        }
-        let completion = completion?;
-        if completion.free_seat == Some(false) {
-            eprintln!("contribution seat not used");
-        }
-        if let Some(rate) = completion.tokens_per_second {
-            eprintln!("{rate:.1} tok/s");
-        }
-        Ok(answer)
     }
 
     fn stream_room(
@@ -689,15 +572,17 @@ impl Chat {
         let mut answer = save_answer.then(String::new);
         let mut printed = false;
         let mut pending = String::new();
+        let token = self.account.session_token();
         let mut emit = |text: &str, done: bool| {
             pending.push_str(text);
-            let token = self.account.session.token();
-            let partial = if done { 0 } else {
-                stream::partial_suffix(pending.split(token).last().unwrap_or_default(), token)
+            let partial = if done || token.is_empty() {
+                0
+            } else {
+                stream::partial_suffix(pending.split(&token).last().unwrap_or_default(), &token)
             };
             let tail = pending.split_off(pending.len() - partial);
             let ready = std::mem::replace(&mut pending, tail);
-            let visible = self.account.session.redact(&ready);
+            let visible = session::redact_token(&ready, &token);
             if !visible.is_empty() {
                 stdout.write(&visible).map_err(|e| format!("cannot write chat response: {e}"))?;
                 printed = true;
@@ -794,7 +679,7 @@ impl Chat {
                     "chat history limit reached, the last turn was too large to keep".into()
                 }
                 Some(Err(error)) if matches!(error.as_str(),
-                    NOT_LOGGED_IN | EXPIRED | ROOM_REVOKED | FIRST_DELTA_TIMEOUT | NEXT_DELTA_TIMEOUT |
+                    UNAUTHORIZED | ROOM_REVOKED | FIRST_DELTA_TIMEOUT | NEXT_DELTA_TIMEOUT |
                     stream::UNFINISHED_REASONING | stream::REASONING_TOKEN_LIMIT) => return Err(error),
                 Some(Err(error)) => format!("! {error}"),
                 Some(Ok(None)) => "chat history limit reached, the last turn was too large to keep".into(),
@@ -853,6 +738,7 @@ fn prompt(tty: &mut Option<File>, stdin: &mut impl BufRead, interrupt: &Interrup
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const MODEL: &str = "gemma-4-12b";
 
@@ -860,58 +746,6 @@ mod tests {
         Message {
             role: "assistant",
             content: content.into(),
-        }
-    }
-
-    #[test]
-    fn keepalives_do_not_extend_the_delta_deadline() {
-        use std::net::TcpListener;
-
-        for (first_delta, expected) in [(false, FIRST_DELTA_TIMEOUT), (true, NEXT_DELTA_TIMEOUT)] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let api = Endpoint::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-            let mut headers = ureq::http::HeaderMap::new();
-            headers.append("Set-Cookie", "pc_session=fixture_token; Max-Age=60".parse().unwrap());
-            let session = Session::from_headers(&headers, &api).unwrap();
-            let chat = Chat {
-                account: Account { api, session, http: http() },
-                target: Target::Public("qwen3.6".into()),
-                architecture: None,
-                model_help: String::new(),
-                debug: false,
-            };
-            let server = thread::spawn(move || {
-                let (mut socket, _) = listener.accept().unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                let mut reader = std::io::BufReader::new(&mut socket);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                drop(reader);
-                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
-                if first_delta {
-                    socket.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"hidden\"}}]}\n\n").unwrap();
-                }
-                for _ in 0..100 {
-                    if socket.write_all(b": keepalive\n\nevent: publicompute.route\ndata: {}\n\n").is_err() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-            });
-            let agent = chat_http();
-            let mut trace = ChatTrace::new(false);
-            let cancel = AtomicBool::new(false);
-            let result = with_chat_deadline(&agent, Duration::from_millis(250), Duration::from_millis(250), &cancel, |progress| {
-                chat.stream_answer(&agent, b"", &cancel, false, &mut trace, progress)
-            });
-            assert_eq!(result.unwrap_err(), expected);
-            assert!(cancel.load(Ordering::Relaxed));
-            server.join().unwrap();
         }
     }
 
@@ -928,6 +762,55 @@ mod tests {
         assert_eq!(history.len(), 199);
         assert_eq!(history[0].content, "1");
         assert_eq!(history.last().unwrap().content, "latest");
+    }
+
+    #[test]
+    fn node_auth_caches_refreshes_and_redacts_tokens() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            os::unix::net::UnixListener,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let tok1 = format!("pcn1.nodeabc.{}.sig1", now + 300);
+        let tok2 = format!("pcn1.nodeabc.{}.sig2", now + 600);
+        let tok1_srv = tok1.clone();
+        let tok2_srv = tok2.clone();
+        let server = thread::spawn(move || {
+            for (tok, exp) in [(tok1_srv, now + 300), (tok2_srv, now + 600)] {
+                let (mut peer, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&peer).read_line(&mut line).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], "sign_api_token");
+                writeln!(peer, "{}", json!({"ok": true, "token": tok, "node_id": "nodeabc123456789", "expires_at": exp})).unwrap();
+            }
+        });
+
+        let api = Endpoint::parse("http://127.0.0.1:8444").unwrap();
+        let socket = Socket::Explicit(sock_path);
+        let token = sock::sign_api_token(&socket).unwrap();
+        let account = Account {
+            api,
+            socket,
+            cached: Arc::new(Mutex::new(Some(token))),
+            http: http(),
+        };
+        assert_eq!(account.auth_header().unwrap(), ("Authorization", format!("Bearer {tok1}")));
+        // Cached hit does not call socket again.
+        assert_eq!(account.auth_header().unwrap(), ("Authorization", format!("Bearer {tok1}")));
+        assert_eq!(account.text(&format!("leak {tok1}")), "leak [redacted]");
+        assert_eq!(account.account_label().unwrap(), "node nodeabc12345");
+        assert_eq!(account.cache_scope_key(), "node:nodeabc123456789");
+        assert_eq!(account.node_id().unwrap(), "nodeabc123456789");
+
+        // Force near-expiry to trigger refresh.
+        account.cached.lock().unwrap().as_mut().unwrap().expires_at = now + 30;
+        assert_eq!(account.auth_header().unwrap(), ("Authorization", format!("Bearer {tok2}")));
+        assert_eq!(account.cache_scope_key(), "node:nodeabc123456789");
+        server.join().unwrap();
     }
 
     #[test]

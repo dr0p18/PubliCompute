@@ -5,7 +5,6 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake ninja-build git ca-certificates curl pkg-config \
         patchelf zstd libclang-dev clang protobuf-compiler \
-        libssl-dev libcurl4-openssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Install the workspace toolchain through rustup so compilation uses the required Rust version.

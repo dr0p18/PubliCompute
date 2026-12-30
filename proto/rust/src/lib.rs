@@ -2,6 +2,7 @@
 //! modules follow the protobuf package names. The re-exports give callers
 //! a shorter path to the current message types.
 
+pub mod gguf_merkle;
 pub mod room;
 pub mod wire;
 

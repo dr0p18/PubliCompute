@@ -1,3 +1,5 @@
+//! Deterministic tool prompt serializer and streaming XML/Hermes-JSON call parser.
+
 use std::{collections::BTreeMap, fmt::Write};
 
 use serde_json::{json, Map, Value};
@@ -44,6 +46,7 @@ impl Tools {
                 .filter(|name| function_name(name))
                 .ok_or("Every tool needs a valid function name.")?
                 .to_owned();
+            // Sort keys so identical tool sets render byte-identically for KV-cache hits.
             function.sort_all_objects();
             if functions.insert(name, function).is_some() {
                 return Err("Tool function names must be unique.");
@@ -250,7 +253,7 @@ impl ToolCallParser {
             };
             let close = self.scanned + close;
             self.scanned = close + CLOSE.len();
-            // A closing tag inside a JSON string or an XML parameter is still part of the call.
+            // Advance scanned past false </tool_call> tags embedded in args or JSON strings.
             let Some((name, mut arguments)) = parse_call(&self.pending[OPEN.len()..close], tools)
             else {
                 continue;
@@ -319,6 +322,7 @@ fn parse_call(body: &str, tools: &Tools) -> Option<(String, Value)> {
         if !parameter_name(key) {
             return None;
         }
+        // Treat </parameter> as real only when followed by EOF or the next <parameter=.
         let (value, next) = rest.match_indices(END_PARAMETER).find_map(|(end, _)| {
             let next = rest[end + END_PARAMETER.len()..].trim_start();
             (next.is_empty() || next.starts_with(PARAMETER)).then(|| (&rest[..end], next))
@@ -337,6 +341,7 @@ fn parse_call(body: &str, tools: &Tools) -> Option<(String, Value)> {
     Some((name.to_owned(), Value::Object(args)))
 }
 
+// Parse non-string JSON values only when schema allows that type; keep strings verbatim.
 fn coerce(text: &str, schema: Option<&Value>) -> Value {
     let Some(kind) = schema.map(|schema| &schema["type"]) else {
         return Value::String(text.to_owned());

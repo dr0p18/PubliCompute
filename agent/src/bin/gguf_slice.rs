@@ -1,3 +1,5 @@
+//! Standalone CLI wrapper around `gguf_partial` for local GGUF inspection and layer-range slicing.
+
 #![cfg(not(test))]
 
 #[allow(dead_code)]

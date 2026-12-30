@@ -54,6 +54,8 @@ impl Profile<'_> {
             mtp: false,
             mtp_model: None,
             cache: CacheConfig::parse(Some(self.cache), Some(self.cache), Some("on")).unwrap(),
+            offload_experts_cpu: Default::default(),
+            moe_cache: Default::default(),
         })
         .unwrap();
         assert!(model.supports_parking(), "this fixture must be qwen35moe");
@@ -558,6 +560,8 @@ fn load_single_engine(model: &str, layer_start: i32, layer_end: i32, cache: &str
         mtp: false,
         mtp_model: None,
         cache: CacheConfig::parse(Some(cache), Some(cache), Some("on")).unwrap(),
+        offload_experts_cpu: Default::default(),
+        moe_cache: Default::default(),
     })
     .unwrap()
 }
@@ -935,6 +939,8 @@ fn qwen4_options(cache: &str, mtp: bool) -> EngineOptions {
         mtp: false,
         mtp_model: mtp.then(|| fixture("PUBLICOMPUTE_QWEN4_MTP_GGUF")),
         cache: CacheConfig::parse(Some(cache), Some(cache), Some("on")).unwrap(),
+        offload_experts_cpu: Default::default(),
+        moe_cache: Default::default(),
     }
 }
 

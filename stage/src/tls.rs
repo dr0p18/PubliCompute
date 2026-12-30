@@ -44,7 +44,7 @@ pub struct Capability {
     pub room_id: String,
     pub epoch: u64,
     pub expires_unix: i64,
-    /// Stages in order. `stadi[0]` is the head.
+    /// Stages in order. `stages[0]` is the head.
     pub stages: Vec<CapStage>,
 }
 
@@ -204,7 +204,7 @@ pub struct StageSecurity {
     cap: RwLock<Capability>,
     cap_path: PathBuf,
     cap_pub: Vec<u8>,
-    /// Clock offset from the coordinator in seconds. "Coordinator" time is `ora_unix() + scarto_s`.
+    /// Clock offset from the coordinator in seconds. Coordinator time is `unix_now() + clock_offset_s`.
     clock_offset_s: i64,
     cap_visto: Mutex<Option<(SystemTime, u64)>>,
     chain: Vec<CertificateDer<'static>>,

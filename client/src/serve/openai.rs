@@ -1,3 +1,5 @@
+//! OpenAI `/v1/chat/completions` adapter: normalizes history, tools, reasoning, and SSE.
+
 use std::{
     io,
     sync::{atomic::AtomicBool, Mutex},
@@ -104,6 +106,7 @@ fn prepare(
         let content = text_content(&message.content)?;
         match message.role.as_str() {
             "system" | "developer" | "user" => {
+                // Room protocol has no developer role; fold into system.
                 let role = if message.role == "developer" {
                     "system"
                 } else {
@@ -150,6 +153,7 @@ fn prepare(
                 history.push("assistant", content, fingerprint);
             }
             "tool" => {
+                // Fold consecutive tool messages into one user <tool_response> turn.
                 let mut results = vec![(message.tool_call_id.as_deref(), content)];
                 while let Some(message) = messages.next_if(|next| next.role == "tool") {
                     results.push((
@@ -274,6 +278,7 @@ impl Output<'_, '_> {
             self.start().map_err(write_failed)?;
             self.choice(json!({}), Some(&completion.reason))
                 .map_err(write_failed)?;
+            // Emit usage chunk with empty choices before [DONE].
             if self.include_usage {
                 self.chunk(json!([]), Some(&completion.usage))
                     .map_err(write_failed)?;
@@ -306,6 +311,7 @@ impl Output<'_, '_> {
 
 impl completion::Output for Output<'_, '_> {
     fn redact_model(&mut self, redact: impl FnOnce(&str) -> String) {
+        // Strip control chars before embedding model ID in JSON/SSE.
         self.model = crate::chat::terminal::single_line(&redact(&self.model)).into_owned();
     }
 
@@ -336,11 +342,10 @@ impl completion::Output for Output<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::completion::{read_completion, Redactor};
+    use super::super::completion::{collect_completion, Chunk, End, Redactor};
     use super::*;
     use crate::{chat::stream::Segment, room_chat::Target};
     use publicompute_proto::room::Selection;
-    use super::super::prompt::Request;
     use std::{
         net::{TcpListener, TcpStream},
         sync::mpsc,
@@ -348,7 +353,12 @@ mod tests {
 
     fn model() -> Model {
         Model {
-            target: Target::Public("qwen4-35b-a3b".into()),
+            target: Target(Selection {
+                room_id: "private".into(),
+                model_id: "qwen4-35b-a3b".into(),
+                quantization: "Q4".into(),
+                weights_sha256: [1; 32],
+            }),
             architecture: None,
             scope: Default::default(),
         }
@@ -366,13 +376,7 @@ mod tests {
 
     #[test]
     fn normalizes_history_and_applies_coordinator_limits() {
-        let model = Model {
-            target: Target::Room(Selection {
-                room_id: "private".into(), model_id: model().id().into(),
-                quantization: "Q4".into(), weights_sha256: [1; 32],
-            }),
-            ..model()
-        };
+        let model = model();
         let request = json!({
             "messages": [
                 {"role":"developer","content":[{"type":"text","text":"be "},{"type":"text","text":"brief"}]},
@@ -387,8 +391,7 @@ mod tests {
         });
         let input: Input = serde_json::from_value(request.clone()).unwrap();
         let prompt = prepare(&input, &model, &tools(), &Mutex::default(), true).unwrap();
-        let Request::Room(sealed_input) = prompt.request else { panic!("expected a room request"); };
-        let body = serde_json::to_value(sealed_input).unwrap();
+        let body = serde_json::to_value(prompt.request).unwrap();
         assert!(body.get("room_id").is_none());
         assert!(body.get("model").is_none());
         assert!(body.get("stream").is_none());
@@ -406,7 +409,6 @@ mod tests {
             json!({"role":"user","content":
             "<tool_response>\nfirst\n</tool_response>\n<tool_response>\nsecond\n</tool_response>"})
         );
-        assert_eq!(prompt.turn, 2);
 
         for (field, value) in [
             ("n", json!(2)),
@@ -471,21 +473,22 @@ mod tests {
             created: 0,
         };
         let (progress, _) = mpsc::channel();
-        let mut stream = String::new();
-        for part in pieces {
-            let delta = json!({"choices":[{"delta":{"content":part}}]});
-            stream.push_str(&format!("data: {delta}\n\n"));
-        }
-        let end = json!({"choices":[{"finish_reason":finish}]});
-        stream.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
-        read_completion(
-            stream.as_bytes(),
+        collect_completion(
             &model(),
             mode,
             tools,
             &mut Redactor::new("abcd", "cdefg"),
             &mut output,
             &progress,
+            |emit| {
+                for part in pieces {
+                    emit(Chunk::Text(part))?;
+                }
+                Ok(End {
+                    reason: finish.into(),
+                    usage: Usage::default(),
+                })
+            },
         )
     }
 

@@ -33,12 +33,21 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends binutils zstd >/dev/null
 mkdir /pkg
 tar --zstd -xf /in/package.tar.zst -C /pkg --strip-components=1
-for binary in publicompute publicompute-agent publicompute-stage llama-server; do
+for binary in publicompute publicompute-agent publicompute-stage; do
     test -x "/pkg/bin/$binary"
 done
 for lib in libllama.so libggml-cpu.so libggml-cuda.so; do
     test -f "/pkg/lib/$lib"
 done
+shopt -s nullglob
+for forbidden in /pkg/bin/llama-server /pkg/lib/libmtmd.so* /pkg/lib/libllama-server-impl.so*; do
+    if [ -e "$forbidden" ] || [ -L "$forbidden" ]; then
+        echo "FAIL forbidden artifact present in package: $forbidden" >&2
+        exit 1
+    fi
+done
+shopt -u nullglob
+echo 'PASS no llama-server, libmtmd, or libllama-server-impl artifacts'
 
 # EVEX also encodes AVX-512 instructions that only use xmm or ymm registers.
 if ! command -v objdump >/dev/null; then
@@ -82,7 +91,6 @@ check_startup() {
 check_startup /pkg/bin/publicompute-stage --help
 touch /empty.jsonl
 check_startup /pkg/bin/publicompute-stage compare /empty.jsonl /empty.jsonl --bit-identical
-check_startup /pkg/bin/llama-server --version
 INNER
 
 cat > "$SCRATCH/check-sass.sh" <<'INNER'

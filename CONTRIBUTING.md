@@ -1,64 +1,51 @@
 # Contributing to PubliCompute
 
-Start with the [community TODO](README.md#community-todo) or a bug you can
-reproduce. Check existing issues and comment on one before starting work.
-For a new feature, open an issue first and describe what a user would do
-differently. One small, independently testable change is easier to review.
+Pick an item from the [community TODO](README.md#community-todo) or a reproducible bug. Comment on an existing issue before starting, or open one first for new features. Keep PRs small and independently testable.
 
-## Find your way around
+## Docs
 
-Follow a request from the terminal to the GPU. The client talks to the
-local agent over a Unix socket. The agent connects to the coordinator and
-starts a stage when the node is assigned work. A stage runs its share of
-the model and exchanges data with the other nodes in the Chain.
+- [AGENTS.md](AGENTS.md) — quick orientation, test commands, invariants.
+- [docs/architecture.md](docs/architecture.md) — process map, data flow, `ROOM_E2E_V1`, 3-tier MoE cache, slice-first GGUF.
+- `docs/codebase-map.html` — interactive parent-doc to child-file tree map.
+- Guides: [Beta Tester](docs/beta-tester-guide.md), [Local API & Browser UI](docs/publicompute-serve.md), [Windows 11 WSL2](docs/windows-wsl2-guide.md).
 
-| I want to work on… | Start here |
+## Codebase Map
+
+| Area | Entry points |
 | --- | --- |
-| Terminal commands and display | [Command dispatch](client/src/main.rs), [rendering](client/src/render.rs), [tests](client/src/tests.rs) |
-| Chat, coding tools and rooms | [Chat](client/src/chat.rs), [HTTP API](client/src/serve.rs), [custom rooms](client/src/custom.rs) |
-| Node lifecycle and downloads | [Local control](agent/src/control.rs), [model files](agent/src/models.rs), [stage management](agent/src/stages.rs) |
-| Messages between processes | [Protocol definitions](proto/publicompute/), [Rust framing](proto/rust/src/wire.rs) |
-| Inference | [Stage](stage/src/stage.rs), [native engine interface](stage/src/engine.rs), [engine patches](engine/README.md) |
-| Installation and packaging | [Installer](install.sh), [service](tools/install/publicompute-agent.service), [Linux build](tools/pacchetto/README.md) |
+| CLI / TUI | [client/src/main.rs](client/src/main.rs), [client/src/render.rs](client/src/render.rs), [client/src/tests.rs](client/src/tests.rs) |
+| Chat / API / rooms | [client/src/chat.rs](client/src/chat.rs), [client/src/serve.rs](client/src/serve.rs), [client/src/custom.rs](client/src/custom.rs) |
+| Local browser UI | [web/chat/](web/chat/), [client/src/serve/ui.rs](client/src/serve/ui.rs) |
+| Agent / downloads / stages | [agent/src/control.rs](agent/src/control.rs), [agent/src/models.rs](agent/src/models.rs), [agent/src/stages.rs](agent/src/stages.rs) |
+| Protocol / crypto | [proto/publicompute/](proto/publicompute/), [proto/rust/src/wire.rs](proto/rust/src/wire.rs), [proto/rust/src/room.rs](proto/rust/src/room.rs) |
+| Inference / MoE offload | [stage/src/stage.rs](stage/src/stage.rs), [stage/src/offload.rs](stage/src/offload.rs), [stage/src/engine.rs](stage/src/engine.rs), [engine/README.md](engine/README.md) |
+| Install / packaging / map | [install.sh](install.sh), [tools/install/publicompute-agent.service](tools/install/publicompute-agent.service), [tools/pacchetto/README.md](tools/pacchetto/README.md), `tools/docmap/` |
 
-## Run the tests on Linux
+## Tests (Linux, No GPU or Weights)
 
-From the repository root, use a current stable Rust toolchain, a C/C++ build
-toolchain and a working loopback interface. These tests run without an account,
-GPU or model weights. The second command leaves out the native engine.
+Requires stable Rust, C/C++ toolchain, and loopback networking.
 
 ```sh
 cargo test --locked -p publicompute-proto -p publicompute-agent -p publicompute
 RUST_TEST_THREADS=2 cargo test --locked -p publicompute-stage --no-default-features
 ```
 
-For a quick first change, run just the terminal rendering tests with
-`cargo test --locked -p publicompute render`. To test the HTTP API against
-a local fake server, use Python 3.11 or newer and the debug client.
+Targeted render tests: `cargo test --locked -p publicompute render`.
+
+HTTP loopback test (Python 3.11+):
 
 ```sh
 cargo build --locked -p publicompute
 python3 -B client/tests/serve_loopback.py
 ```
 
-For engine changes, reconstruct the pinned tree and run the parity checks in
-the [engine guide](engine/README.md). For hardware results, include your Linux
-distribution, GPU, VRAM, driver, command and version. State which parts you
-could reproduce and which you could not test.
+Engine changes: follow the reconstruction and parity checks in [engine/README.md](engine/README.md). Include distro, GPU, VRAM, driver, command, and version for hardware reports.
 
-## Send a pull request
+## Pull Requests
 
-Target `dev`. Link the issue, describe the user-visible result, and include
-the smallest example that shows the problem. Add a regression test when
-fixing a bug. List the commands you ran and their results. Use synthetic
-prompts and strip credentials, invite codes, addresses and private paths
-from logs and screenshots.
+- Target `dev`. Link the issue, summarize user-visible behavior, include a minimal repro and regression test for bugs.
+- List exact commands run and results. Strip credentials, invite codes, addresses, and private paths from logs.
+- Keep code direct; English names, UI text, and comments. Comment *why* (memory, timing, cancellation, invariants), not *what*. Omit history and internal task IDs from source comments.
+- Separate unrelated formatting changes.
 
-Keep the code direct. Use English names, UI text and comments. Explain
-why a constraint exists, especially around memory, timing and cancellation.
-Let names and control flow describe the steps. Leave project history and
-internal task numbers out of source comments. Keep unrelated formatting
-changes in a separate pull request.
-
-Contributions use the license of the files they change. The workspace uses
-[Apache-2.0](LICENSE), and the [engine patches](engine/README.md) use MIT.
+License: workspace is [Apache-2.0](LICENSE); [engine patches](engine/README.md) are MIT.
