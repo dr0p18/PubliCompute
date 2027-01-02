@@ -33,16 +33,52 @@ pub(crate) struct Model {
     pub(crate) total_bytes: u64,
 }
 
+fn contains_token_icase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let h = haystack.to_ascii_lowercase();
+    let n = needle.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = h[from..].find(&n) {
+        let start = from + rel;
+        let end = start + n.len();
+        let left_ok = h[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = h[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = h[start..].chars().next().map_or(1, char::len_utf8);
+        from = start + step;
+    }
+    false
+}
+
 pub(crate) fn model_name(model: &Model) -> String {
     let base = if !model.display_name.is_empty() {
         model.display_name.as_str()
     } else {
         model.id.as_str()
     };
-    if !model.quantization.is_empty() && !base.is_empty() {
-        format!("{base} {}", model.quantization)
+    let quant = model.quantization.trim();
+    if !quant.is_empty() && !base.is_empty() && !contains_token_icase(base, quant) {
+        format!("{base} {quant}")
     } else {
         base.to_owned()
+    }
+}
+
+pub(crate) fn format_layer_range(start: u32, end: u32, sep: &str) -> String {
+    if end > start {
+        format!("{start}{sep}{end}")
+    } else {
+        format!("{start}{sep}end")
     }
 }
 
@@ -741,7 +777,14 @@ fn room_status(socket: &Socket, account: &Account) -> Result<String, String> {
         format!("Custom {}", room.label(account)),
         format!("Repository: {}", room.model.repo(account)),
         format!("Type: {}", account.text(&room.model.kind)),
-        format!("Quantization: {}", account.text(&room.model.quantization)),
+        format!(
+            "Quantization: {}",
+            if room.model.quantization.trim().is_empty() {
+                "-".into()
+            } else {
+                account.text(room.model.quantization.trim())
+            }
+        ),
         format!("License: {}", account.text(&room.model.license)),
         format!("Context per slot: {} tokens", room.ctx_per_slot),
         room.limits.lines(account),
@@ -1445,11 +1488,10 @@ fn cache_line(entry: &CacheEntry, full: bool) -> String {
         "pending"
     };
     format!(
-        "{}  {}  layers {}–{}  {:.1} GiB  {state}  room {}",
+        "{}  {}  layers {}  {:.1} GiB  {state}  room {}",
         terminal::single_line(fp),
         terminal::single_line(name),
-        entry.layer_start,
-        entry.layer_end,
+        format_layer_range(entry.layer_start, entry.layer_end, "–"),
         gib(entry.bytes),
         terminal::single_line(&entry.room_id)
     )
@@ -1658,4 +1700,74 @@ fn delete_entry(socket: &Socket, fp: &str) -> Result<String, RequestError> {
 
 fn uncertain_delete(fp: &str, error: &RequestError) -> String {
     format!("deletion outcome for {fp} is uncertain ({error}). Run publicompute custom clean list to check.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_line_formats_unresolved_tail_layer_end_as_end() {
+        let entry = CacheEntry {
+            model_fp: "0123456789abcdef".repeat(4),
+            model_id: "qwen4".into(),
+            repo: "owner/repo".into(),
+            room_id: "room-tail".into(),
+            layer_start: 23,
+            layer_end: 0,
+            bytes: 2 * (1u64 << 30),
+            status: "pending".into(),
+            active: false,
+            recorded: true,
+            complete: false,
+            cached_stages: 0,
+        };
+        let line = cache_line(&entry, false);
+        assert!(line.contains("layers 23–end"), "unexpected line: {line}");
+        assert!(!line.contains("layers 23–0"), "unexpected line: {line}");
+
+        let resolved = CacheEntry {
+            layer_end: 40,
+            ..entry
+        };
+        let line = cache_line(&resolved, false);
+        assert!(line.contains("layers 23–40"), "unexpected line: {line}");
+    }
+
+    #[test]
+    fn model_name_appends_quant_without_duplicating() {
+        let model = |display_name: &str, id: &str, quantization: &str| Model {
+            display_name: display_name.into(),
+            id: id.into(),
+            quantization: quantization.into(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            model_name(&model("Qwen4-35B-A3B", "", "Q4_K")),
+            "Qwen4-35B-A3B Q4_K"
+        );
+        assert_eq!(
+            model_name(&model(
+                "Mistral-5-Flash-422B-A24B-Unbound",
+                "",
+                "MXFP4_MOE"
+            )),
+            "Mistral-5-Flash-422B-A24B-Unbound MXFP4_MOE"
+        );
+        assert_eq!(
+            model_name(&model("Qwen4-35B-A3B-Q4_K_M", "", "Q4_K_M")),
+            "Qwen4-35B-A3B-Q4_K_M"
+        );
+        assert_eq!(
+            model_name(&model("Qwen4-35B-A3B-q4_k_m-chat", "", " Q4_K_M ")),
+            "Qwen4-35B-A3B-q4_k_m-chat"
+        );
+        assert_eq!(
+            model_name(&model("Qwen4-35B-A3B", "", "   ")),
+            "Qwen4-35B-A3B"
+        );
+        assert_eq!(model_name(&model("", "fallback-id", "Q8_0")), "fallback-id Q8_0");
+        assert_eq!(model_name(&model("", "", "Q4_K_M")), "");
+    }
 }

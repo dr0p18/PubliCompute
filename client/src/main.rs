@@ -1547,7 +1547,7 @@ fn interactive(socket: &Socket) -> std::io::Result<()> {
                             let badge = if e.complete {
                                 "[FULL]".into()
                             } else {
-                                format!("[SLICE layers {}-{}]", e.layer_start, e.layer_end)
+                                format!("[SLICE layers {}]", custom::format_layer_range(e.layer_start, e.layer_end, "-"))
                             };
                             let name = if e.repo.is_empty() { &e.model_id } else { &e.repo };
                             let state = if e.active {

@@ -13,7 +13,7 @@ use publicompute_proto::node::CustomStageFile;
 
 use super::{Role, StageAssign, Stages};
 use crate::{
-    custom_cache::{self, FileSidecar, StageSidecar},
+    custom_cache::{self, ActiveGuard, FileSidecar, StageSidecar},
     gguf_partial::{
         self, DownloadProgress, HttpDownloadClient, RecomposeError, RecomposeOptions,
         SiblingSource, StageSliceSpec, ValidatedCustomSource,
@@ -167,6 +167,7 @@ impl Stages {
         assignment: &StageAssign,
         role: Role,
         validated: &ValidatedCustomSource,
+        active_guard: &ActiveGuard,
         cancel: &AtomicBool,
         on_progress: &mut (dyn FnMut(u64, u64) + Send),
     ) -> gguf_partial::Result<Prepared> {
@@ -288,6 +289,7 @@ impl Stages {
                     download.layer_end = Some(end);
                 }
             }
+            active_guard.set_layer_end(end);
             self.notify();
         }
 

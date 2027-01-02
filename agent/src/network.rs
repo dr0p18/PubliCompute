@@ -18,6 +18,8 @@ const BYTE_LIMIT: usize = 75_000_000;
 const GET_LIMIT: usize = 25 * 1024 * 1024;
 const POST_BLOCK: usize = 8 * 1024 * 1024;
 const FIRST_POST_BLOCK: usize = 512 * 1024;
+const UPLOAD_STREAMS: usize = 2;
+const MIN_STEADY_REMAINING: Duration = Duration::from_millis(150);
 const NETWORK_FILE: &str = "network.json";
 const WEEK: u64 = 7 * 24 * 3600;
 // The network standard the coordinator applies to every host that joins a chain.
@@ -362,6 +364,7 @@ pub async fn measure() -> Bandwidth {
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(4)
         .no_proxy()
         .build()
         .inspect_err(|err| tracing::warn!(%err, "could not prepare bandwidth measurement"))
@@ -455,9 +458,10 @@ async fn direction(
             )
         }
         Direction::Up => {
-            let mut sample = TransferSample::default();
+            let sample = Arc::new(Mutex::new(TransferSample::default()));
             let result =
-                time::timeout_at(deadline, upload(http, url, limit, deadline, &mut sample)).await;
+                time::timeout_at(deadline, upload(http, url, limit, deadline, &sample)).await;
+            let sample = *sample.lock().unwrap();
             (sample, result)
         }
     };
@@ -520,7 +524,7 @@ struct Acknowledgement {
     bytes: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct TransferSample {
     bytes: usize,
     elapsed: Duration,
@@ -534,6 +538,7 @@ impl TransferSample {
             .min(u128::from(u64::MAX)) as u64
     }
 
+    #[cfg(test)]
     fn bytes_per_sec(&self) -> f64 {
         if self.elapsed.is_zero() {
             0.0
@@ -542,6 +547,7 @@ impl TransferSample {
         }
     }
 
+    #[cfg(test)]
     fn post_size(&self, remaining: Duration, remaining_bytes: usize) -> usize {
         let size = if self.bytes == 0 {
             FIRST_POST_BLOCK
@@ -555,44 +561,165 @@ impl TransferSample {
     }
 }
 
+struct SteadyUpload {
+    started: Instant,
+    remaining_bytes: usize,
+    bytes: usize,
+    last_ack: Option<Instant>,
+    // Best current estimate of total upload rate (bytes/sec), seeded from the
+    // warmup probe and refined as each steady-state POST is acknowledged.
+    rate: f64,
+}
+
+impl SteadyUpload {
+    fn next_chunk(&mut self, now: Instant, deadline: Instant, stagger: bool) -> usize {
+        if self.remaining_bytes == 0 || now >= deadline {
+            return 0;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining < MIN_STEADY_REMAINING {
+            return 0;
+        }
+        // Size each chunk to finish before the deadline with headroom for RTT
+        // and ACK latency. Keep a FIRST_POST_BLOCK floor while enough time
+        // remains so a slow-start probe cannot trap steady state at tiny POSTs.
+        let per_stream = self.rate / UPLOAD_STREAMS as f64;
+        let mut size = (per_stream * remaining.as_secs_f64() * 0.8) as usize;
+        if remaining >= Duration::from_millis(500) && self.rate >= FIRST_POST_BLOCK as f64 {
+            size = size.max(FIRST_POST_BLOCK);
+        }
+        // Stagger the second worker's first POST so the two HTTP/1.1 streams
+        // alternate their ACK waits instead of going idle together.
+        if stagger && size >= 256 * 1024 {
+            size /= 2;
+        }
+        size = size.min(POST_BLOCK).min(self.remaining_bytes);
+        self.remaining_bytes -= size;
+        size
+    }
+
+    fn record_ack(&mut self, bytes: usize, now: Instant) -> TransferSample {
+        self.bytes += bytes;
+        self.last_ack = Some(now);
+        let elapsed = now.saturating_duration_since(self.started);
+        if !elapsed.is_zero() {
+            self.rate = self.bytes as f64 / elapsed.as_secs_f64();
+        }
+        TransferSample {
+            bytes: self.bytes,
+            elapsed,
+        }
+    }
+}
+
+async fn send_post(http: &Client, url: &str, body: bytes::Bytes) -> Result<usize, TransferError> {
+    let size = body.len();
+    let mut response = checked(
+        http.post(url)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(body)
+            .send()
+            .await?,
+    )?;
+    // A truncated request or an incomplete acknowledgement contributes no bytes.
+    let mut ack = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if ack.len() + chunk.len() > 256 {
+            return Err(TransferError::Failed);
+        }
+        ack.extend_from_slice(&chunk);
+    }
+    let ack: Acknowledgement = serde_json::from_slice(&ack).map_err(|_| TransferError::Failed)?;
+    if ack.bytes != size {
+        return Err(TransferError::Failed);
+    }
+    Ok(ack.bytes)
+}
+
 async fn upload(
     http: &Client,
     url: &str,
     limit: usize,
     deadline: Instant,
-    sample: &mut TransferSample,
+    sample: &Arc<Mutex<TransferSample>>,
 ) -> Transfer {
+    if limit == 0 {
+        return Ok(());
+    }
     let payload = bytes::Bytes::from(vec![0; POST_BLOCK.min(limit)]);
-    let mut attempted = 0;
-    while attempted < limit {
-        let start = Instant::now();
-        let size = sample.post_size(deadline.saturating_duration_since(start), limit - attempted);
-        if size == 0 || start >= deadline {
-            break;
-        }
-        attempted += size;
-        let mut response = checked(
-            http.post(url)
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .body(payload.slice(..size))
-                .send()
-                .await?,
-        )?;
-        // A truncated request or an incomplete acknowledgement contributes no bytes.
-        let mut ack = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if ack.len() + chunk.len() > 256 {
+
+    // Phase 1: warmup probe on one connection to prime TLS/TCP and get an
+    // initial throughput estimate. Keep it as fallback in case the line is too
+    // slow (or the limit too small) for a steady-state POST to finish.
+    let probe_start = Instant::now();
+    let probe_size = FIRST_POST_BLOCK.min(limit);
+    let probe_acked = send_post(http, url, payload.slice(..probe_size)).await?;
+    let probe_elapsed = probe_start.elapsed();
+    *sample.lock().unwrap() = TransferSample {
+        bytes: probe_acked,
+        elapsed: probe_elapsed,
+    };
+
+    let remaining_bytes = limit - probe_acked;
+    let steady_start = Instant::now();
+    if remaining_bytes == 0 || deadline.saturating_duration_since(steady_start) < MIN_STEADY_REMAINING
+    {
+        return Ok(());
+    }
+
+    // Phase 2: overlap two HTTP/1.1 POST streams so per-POST RTT and server ACK
+    // latency do not leave the wire idle. Only fully ACKed POSTs are counted
+    // against (last_ack - steady_start), so slow lines can never be inflated.
+    let probe_rate = if probe_elapsed.is_zero() {
+        f64::INFINITY
+    } else {
+        probe_acked as f64 / probe_elapsed.as_secs_f64()
+    };
+    let steady = Arc::new(Mutex::new(SteadyUpload {
+        started: steady_start,
+        remaining_bytes,
+        bytes: 0,
+        last_ack: None,
+        rate: probe_rate,
+    }));
+
+    let mut workers = tokio::task::JoinSet::new();
+    for worker in 0..UPLOAD_STREAMS {
+        let http = http.clone();
+        let url = url.to_owned();
+        let payload = payload.clone();
+        let steady = Arc::clone(&steady);
+        let sample = Arc::clone(sample);
+        workers.spawn(async move {
+            let mut stagger = worker == 1;
+            loop {
+                let size = steady
+                    .lock()
+                    .unwrap()
+                    .next_chunk(Instant::now(), deadline, stagger);
+                stagger = false;
+                if size == 0 {
+                    return Ok(());
+                }
+                let acked = send_post(&http, &url, payload.slice(..size)).await?;
+                let updated = steady.lock().unwrap().record_ack(acked, Instant::now());
+                *sample.lock().unwrap() = updated;
+            }
+        });
+    }
+
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                workers.abort_all();
+                return Err(err);
+            }
+            Err(_) => {
+                workers.abort_all();
                 return Err(TransferError::Failed);
             }
-            ack.extend_from_slice(&chunk);
         }
-        let ack: Acknowledgement =
-            serde_json::from_slice(&ack).map_err(|_| TransferError::Failed)?;
-        if ack.bytes != size {
-            return Err(TransferError::Failed);
-        }
-        sample.bytes += ack.bytes;
-        sample.elapsed += start.elapsed();
     }
     Ok(())
 }
@@ -684,36 +811,69 @@ mod tests {
                 stream.get_mut().write_all(&vec![0; size]).await.unwrap();
             }
             assert_ne!(urls[0], urls[1]);
-            for size in [
-                FIRST_POST_BLOCK,
-                POST_BLOCK,
-                POST_BLOCK - FIRST_POST_BLOCK - 10,
-            ] {
-                let (mut stream, head) = headers(&server).await;
-                assert!(head.starts_with("POST /api/speed "));
-                assert!(head.contains(&format!("content-length: {size}")));
-                stream.read_exact(&mut vec![0; size]).await.unwrap();
-                let ack = format!(r#"{{"bytes":{size}}}"#);
-                response(
-                    &mut stream,
-                    "200 OK",
-                    &format!("Content-Length: {}\r\n", ack.len()),
-                )
-                .await;
-                stream.get_mut().write_all(ack.as_bytes()).await.unwrap();
+            let expected_total = POST_BLOCK * 2 - 10;
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let total = Arc::new(Mutex::new(0usize));
+            let mut handlers = tokio::task::JoinSet::new();
+            while *total.lock().unwrap() < expected_total {
+                let Ok(accepted) = time::timeout(Duration::from_secs(2), server.accept()).await
+                else {
+                    break;
+                };
+                let (stream, _) = accepted.unwrap();
+                let seen = Arc::clone(&seen);
+                let total = Arc::clone(&total);
+                handlers.spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        head.push_str(&line);
+                    }
+                    assert!(head.starts_with("POST /api/speed "));
+                    let size: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .unwrap()
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    seen.lock().unwrap().push(size);
+                    stream.read_exact(&mut vec![0; size]).await.unwrap();
+                    let ack = format!(r#"{{"bytes":{size}}}"#);
+                    response(
+                        &mut stream,
+                        "200 OK",
+                        &format!("Content-Length: {}\r\n", ack.len()),
+                    )
+                    .await;
+                    stream.get_mut().write_all(ack.as_bytes()).await.unwrap();
+                    *total.lock().unwrap() += size;
+                });
             }
+            while let Some(res) = handlers.join_next().await {
+                res.unwrap();
+            }
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen[0], FIRST_POST_BLOCK);
+            assert_eq!(seen.iter().sum::<usize>(), expected_total);
         });
         let mut down = 0;
-        let mut up = TransferSample::default();
+        let up = Arc::new(Mutex::new(TransferSample::default()));
         assert!(download(&http, &url, GET_LIMIT + 23, &mut down)
             .await
             .is_ok());
         let deadline = Instant::now() + Duration::from_secs(10);
-        assert!(upload(&http, &url, POST_BLOCK * 2 - 10, deadline, &mut up)
+        assert!(upload(&http, &url, POST_BLOCK * 2 - 10, deadline, &up)
             .await
             .is_ok());
         assert_eq!(down, GET_LIMIT + 23);
-        assert_eq!(up.bytes, POST_BLOCK * 2 - 10);
+        // Phase 2 replaces the warmup probe sample with steady-state ACKed bytes.
+        assert_eq!(up.lock().unwrap().bytes, POST_BLOCK * 2 - 10 - FIRST_POST_BLOCK);
         fixture.await.unwrap();
     }
 
@@ -792,6 +952,150 @@ mod tests {
             assert!(sample.elapsed >= DIRECTION_TIME - Duration::from_millis(100));
             assert_eq!(sample.bits_per_sec(), bits_per_sec as u64);
         }
+    }
+
+    struct SharedRateLimiter {
+        bytes_per_sec: f64,
+        next_slot: Mutex<Instant>,
+    }
+
+    impl SharedRateLimiter {
+        fn new(bytes_per_sec: f64) -> Self {
+            Self {
+                bytes_per_sec,
+                next_slot: Mutex::new(Instant::now()),
+            }
+        }
+
+        async fn consume(&self, bytes: usize) {
+            let wait_until = {
+                let mut next = self.next_slot.lock().unwrap();
+                let now = Instant::now();
+                // Keep exact pacing across short timer jitter while resetting
+                // after real idle gaps (e.g. Phase 1 ACK wait) so no free burst
+                // credit accumulates.
+                let start = if now.saturating_duration_since(*next) > Duration::from_millis(20) {
+                    now
+                } else {
+                    *next
+                };
+                let end = start + Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec);
+                *next = end;
+                end
+            };
+            time::sleep_until(wait_until).await;
+        }
+    }
+
+    async fn measure_upload_under_rtt(bits_per_sec: f64, window: Duration) -> (u64, bool) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/speed", listener.local_addr().unwrap());
+        let http = Client::builder()
+            .pool_max_idle_per_host(4)
+            .no_proxy()
+            .build()
+            .unwrap();
+        let limiter = Arc::new(SharedRateLimiter::new(bits_per_sec / 8.0));
+        let post_overhead = Duration::from_millis(60 + 40); // 60 ms RTT + 40 ms ACK delay
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let limiter = Arc::clone(&limiter);
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let mut head = String::new();
+                        let mut line = String::new();
+                        match stream.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => head.push_str(&line),
+                        }
+                        let mut eof = false;
+                        while line != "\r\n" {
+                            line.clear();
+                            match stream.read_line(&mut line).await {
+                                Ok(0) | Err(_) => {
+                                    eof = true;
+                                    break;
+                                }
+                                Ok(_) => head.push_str(&line),
+                            }
+                        }
+                        if eof {
+                            break;
+                        }
+                        let size: usize = head
+                            .lines()
+                            .find_map(|line| {
+                                let lower = line.to_ascii_lowercase();
+                                lower
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().to_owned())
+                            })
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        let mut remaining = size;
+                        while remaining > 0 {
+                            let want = remaining.min(buf.len());
+                            let Ok(n) = stream.read(&mut buf[..want]).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            limiter.consume(n).await;
+                            remaining -= n;
+                        }
+                        time::sleep(post_overhead).await;
+                        let ack = format!(r#"{{"bytes":{size}}}"#);
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{ack}",
+                            ack.len()
+                        );
+                        if stream.get_mut().write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let result = direction(&http, &url, window, BYTE_LIMIT, Direction::Up)
+            .await
+            .unwrap();
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn upload_at_60ms_rtt_measures_fast_line_above_standard() {
+        let (bps, ok) = measure_upload_under_rtt(120_000_000.0, Duration::from_secs(2)).await;
+        eprintln!("120 Mbit/s @ 60 ms RTT + 40 ms ACK => {:.2} Mbit/s", bps as f64 / 1e6);
+        assert!(ok);
+        assert!(
+            (100_000_000..=125_000_000).contains(&bps),
+            "expected 100..=125 Mbit/s, got {:.2} Mbit/s",
+            bps as f64 / 1e6
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_at_60ms_rtt_does_not_inflate_slow_line() {
+        let (bps, ok) = measure_upload_under_rtt(40_000_000.0, Duration::from_secs(2)).await;
+        eprintln!("40 Mbit/s @ 60 ms RTT + 40 ms ACK => {:.2} Mbit/s", bps as f64 / 1e6);
+        assert!(ok);
+        assert!(
+            bps <= 45_000_000,
+            "expected <= 45 Mbit/s on a 40 Mbit/s line, got {:.2} Mbit/s",
+            bps as f64 / 1e6
+        );
+        assert!(bps < MIN_BANDWIDTH_BPS);
     }
 
     async fn wait_for_save(store: &Store) {

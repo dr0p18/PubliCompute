@@ -9,10 +9,12 @@ use std::{
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
+    task::Poll,
     time::{Duration, SystemTime},
 };
 
@@ -50,6 +52,9 @@ const BUFFER_BYTES: usize = 64 * 1024;
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(150);
 const MAX_ATTEMPTS: u32 = 4;
+/// Parallel Range requests per download: one stream rarely fills a WAN link to the CDN.
+const DEFAULT_HTTP_RANGE_CONCURRENCY: usize = 4;
+const MAX_HTTP_RANGE_CONCURRENCY: usize = 8;
 const SYNC_BYTES: u64 = 64 * 1024 * 1024;
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 
@@ -108,6 +113,32 @@ impl std::error::Error for RecomposeError {
 impl From<io::Error> for RecomposeError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+fn is_enospc(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error()) {
+        return true;
+    }
+    false
+}
+
+fn map_enospc(
+    error: RecomposeError,
+    required: u64,
+    space: &dyn SpaceChecker,
+    dest: &Path,
+) -> RecomposeError {
+    match error {
+        RecomposeError::Io(ref io_err) if is_enospc(io_err) => RecomposeError::InsufficientSpace {
+            required,
+            available: space.available_bytes(parent_dir(dest)).unwrap_or(0),
+        },
+        other => other,
     }
 }
 
@@ -556,6 +587,17 @@ pub trait RangeSource {
         range: Range<u64>,
         consume: impl FnMut(&[u8]) -> Result<()> + Send,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// An independent copy for a concurrent range. Sources that cannot fork are read sequentially.
+    fn fork(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Adds the transfer counted by a fork, so reports cover every connection.
+    fn absorb(&mut self, _fork: TransferStats) {}
 }
 
 pub struct LocalFileSource {
@@ -745,6 +787,7 @@ pub struct HttpSourceFile {
     pub expected_size: Option<u64>,
 }
 
+#[derive(Clone)]
 struct RemoteFile {
     url: Url,
     expected_size: Option<u64>,
@@ -893,6 +936,23 @@ impl RangeSource for HttpRangeSource {
 
     fn stats(&self) -> TransferStats {
         self.stats
+    }
+
+    // The fork keeps the learned size and ETag, so every stream sends the same If-Match.
+    fn fork(&self) -> Option<Self> {
+        Some(Self {
+            client: self.client.clone(),
+            files: self.files.clone(),
+            stats: TransferStats::default(),
+            stall_timeout: self.stall_timeout,
+            no_progress_timeout: self.no_progress_timeout,
+            backoff: self.backoff,
+        })
+    }
+
+    fn absorb(&mut self, fork: TransferStats) {
+        self.stats.bytes += fork.bytes;
+        self.stats.requests += fork.requests;
     }
 
     async fn read_range(
@@ -2007,6 +2067,8 @@ fn verify_resumable(
         partial.file.set_len(0)?;
         let _ = fs::remove_file(resume);
         verified_bytes = 0;
+    } else if existing_len > verified_bytes {
+        partial.file.set_len(verified_bytes)?;
     }
     partial.file.seek(SeekFrom::Start(0))?;
     Ok((copied, prefilled, verified_bytes))
@@ -2378,7 +2440,7 @@ fn copy_siblings(
                 continue;
             }
             let end = prefilled.entry(target.offset).or_insert(target.offset);
-            if let Ok(actual) = copy_tensor(
+            match copy_tensor(
                 &mut file,
                 header.data_offset + tensor.offset,
                 &mut partial.file,
@@ -2396,10 +2458,17 @@ fn copy_siblings(
                     }
                 },
             ) {
-                if actual.eq_ignore_ascii_case(expected) {
-                    copied.insert(target.name.clone(), actual);
-                    done += target.nbytes;
-                    on_progress(done);
+                Ok(actual) => {
+                    if actual.eq_ignore_ascii_case(expected) {
+                        copied.insert(target.name.clone(), actual);
+                        done += target.nbytes;
+                        on_progress(done);
+                    }
+                }
+                Err(err) => {
+                    if matches!(&err, RecomposeError::Io(io_err) if is_enospc(io_err)) {
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -2412,6 +2481,358 @@ fn copy_siblings(
     Ok(())
 }
 
+fn download_concurrency() -> usize {
+    parse_concurrency(
+        std::env::var("PUBLICOMPUTE_DOWNLOAD_CONCURRENCY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_concurrency(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(DEFAULT_HTTP_RANGE_CONCURRENCY)
+        .clamp(1, MAX_HTTP_RANGE_CONCURRENCY)
+}
+
+// Positioned I/O lets streams share one handle without racing on its cursor.
+#[cfg(unix)]
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_write(file, buf, offset)?;
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_read(file, buf, offset)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+/// Flushes and records finished tensors once enough new bytes have landed.
+async fn sync_due(
+    sync: Option<&File>,
+    checkpoint: Option<&ResumeCheckpoint>,
+    written: u64,
+    synced: &mut u64,
+    tensor_sha256: &BTreeMap<String, String>,
+) -> Result<()> {
+    let Some(file) = sync.filter(|_| written - *synced >= SYNC_BYTES) else {
+        return Ok(());
+    };
+    sync_file(file).await?;
+    *synced = written;
+    if let Some(checkpoint) = checkpoint.filter(|_| !tensor_sha256.is_empty()) {
+        if let Err(error) = save_checkpoint(checkpoint, tensor_sha256).await {
+            if is_enospc(&error) {
+                return Err(RecomposeError::Io(error));
+            }
+            tracing::warn!(
+                path = %checkpoint.path.display(),
+                %error,
+                "could not update partial download resume checkpoint"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Polls all tasks inside the caller's task; the first error drops the rest, which
+/// aborts their requests at once.
+async fn try_join_all<F: Future<Output = Result<()>>>(tasks: Vec<F>) -> Result<()> {
+    let mut tasks: Vec<Pin<Box<F>>> = tasks.into_iter().map(Box::pin).collect();
+    std::future::poll_fn(|cx| {
+        let mut i = 0;
+        while i < tasks.len() {
+            match tasks[i].as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => {
+                    tasks.swap_remove(i);
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => i += 1,
+            }
+        }
+        if tasks.is_empty() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Ranges finish out of order, but the file digest and each tensor digest must see
+/// bytes in file order. The frontier re-reads finished ranges from the partial, in
+/// plan order, so the digests match a sequential download exactly.
+struct Frontier<'a> {
+    next: usize,
+    written: &'a mut u64,
+    digest: &'a mut Sha256,
+    tensor_digest: Sha256,
+    tensor_sha256: &'a mut BTreeMap<String, String>,
+    synced: &'a mut u64,
+    buf: Vec<u8>,
+}
+
+/// Shared by the streams of one run of remote tensors. Everything runs in one task, so
+/// the locks are never contended; they only keep the future `Send`.
+struct ParallelGroup<'a, 'p> {
+    plans: &'a [RangePlan],
+    remote: &'a [&'a Tensor],
+    data_offsets: &'a [u64],
+    file: &'a File,
+    cancel: &'a AtomicBool,
+    alignment: u64,
+    prefilled: &'a BTreeMap<u64, u64>,
+    checkpoint: Option<&'a ResumeCheckpoint>,
+    // Output offset of each remote tensor.
+    out_start: Vec<u64>,
+    next_plan: AtomicUsize,
+    done: Vec<AtomicBool>,
+    // Progress before the group, plus the bytes the group has landed so far.
+    base: u64,
+    total: u64,
+    progress: Mutex<(&'a mut DownloadProgress<'p>, u64)>,
+    frontier: tokio::sync::Mutex<Frontier<'a>>,
+}
+
+impl ParallelGroup<'_, '_> {
+    fn out_offset(&self, tensor_idx: usize, source_pos: u64) -> u64 {
+        let tensor = self.remote[tensor_idx];
+        self.out_start[tensor_idx] + source_pos - (self.data_offsets[tensor.file_idx] + tensor.offset)
+    }
+
+    fn landed(&self, bytes: u64, new_bytes: u64) {
+        let mut guard = self.progress.lock().unwrap();
+        let (progress, written) = &mut *guard;
+        progress.wrote(new_bytes);
+        *written += bytes;
+        progress.report(self.base + *written, self.total);
+    }
+
+    /// Takes plans in order until none are left, so the frontier never waits for a
+    /// plan that no stream has started.
+    async fn stream(&self, source: &mut impl RangeSource) -> Result<()> {
+        loop {
+            check_cancelled(self.cancel)?;
+            let idx = self.next_plan.fetch_add(1, Ordering::Relaxed);
+            let Some(plan) = self.plans.get(idx) else {
+                return Ok(());
+            };
+            self.fetch(source, plan).await?;
+            self.done[idx].store(true, Ordering::Release);
+            self.advance().await?;
+        }
+    }
+
+    async fn fetch(&self, source: &mut impl RangeSource, plan: &RangePlan) -> Result<()> {
+        let mut pos = plan.start;
+        let mut item_idx = 0;
+        source
+            .read_range(
+                plan.file_idx,
+                plan.start..plan.end_inclusive + 1,
+                |mut data| {
+                    check_cancelled(self.cancel)?;
+                    while !data.is_empty() {
+                        let item = plan
+                            .items
+                            .get(item_idx)
+                            .ok_or_else(|| http("extra range data"))?;
+                        if pos < item.start {
+                            let skip = (item.start - pos).min(data.len() as u64) as usize;
+                            pos += skip as u64;
+                            data = &data[skip..];
+                            continue;
+                        }
+                        let len = (item.end - pos).min(data.len() as u64) as usize;
+                        let (weights, rest) = data.split_at(len);
+                        let at = self.out_offset(item.tensor_idx, pos);
+                        write_all_at(self.file, weights, at)?;
+                        // A rejected local copy may already have written a prefix of the tensor.
+                        let existing_end = self
+                            .prefilled
+                            .range(..=at)
+                            .next_back()
+                            .map_or(at, |(_, end)| (*end).clamp(at, at + len as u64));
+                        self.landed(len as u64, at + len as u64 - existing_end);
+                        pos += len as u64;
+                        data = rest;
+                        if pos == item.end {
+                            item_idx += 1;
+                            if item.completes_tensor {
+                                let end = self.out_start[item.tensor_idx]
+                                    + self.remote[item.tensor_idx].nbytes;
+                                let padding = pad(end, self.alignment)? - end;
+                                self.landed(padding, padding);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        if pos != plan.end_inclusive + 1 {
+            return Err(http("incomplete range data"));
+        }
+        Ok(())
+    }
+
+    /// Hashes every finished plan at the head of the queue. Whoever finishes a plan
+    /// calls this, so the last finisher always drains the queue.
+    async fn advance(&self) -> Result<()> {
+        let mut guard = self.frontier.lock().await;
+        let f = &mut *guard;
+        while f.next < self.plans.len() && self.done[f.next].load(Ordering::Acquire) {
+            self.hash_plan(f).await?;
+            f.next += 1;
+            sync_due(
+                Some(self.file),
+                self.checkpoint,
+                *f.written,
+                f.synced,
+                f.tensor_sha256,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn hash_plan(&self, f: &mut Frontier<'_>) -> Result<()> {
+        static ZEROS: [u8; BUFFER_BYTES] = [0; BUFFER_BYTES];
+        for item in &self.plans[f.next].items {
+            if self.out_offset(item.tensor_idx, item.start) != *f.written {
+                return Err(RecomposeError::Integrity(
+                    "parallel ranges were hashed out of order".into(),
+                ));
+            }
+            let mut left = item.end - item.start;
+            let mut since_yield = 0;
+            while left != 0 {
+                check_cancelled(self.cancel)?;
+                let len = left.min(BUFFER_BYTES as u64) as usize;
+                read_exact_at(self.file, &mut f.buf[..len], *f.written)?;
+                f.digest.update(&f.buf[..len]);
+                f.tensor_digest.update(&f.buf[..len]);
+                *f.written += len as u64;
+                left -= len as u64;
+                since_yield += len;
+                if since_yield >= 4 * 1024 * 1024 {
+                    tokio::task::yield_now().await;
+                    since_yield = 0;
+                }
+            }
+            if item.completes_tensor {
+                f.tensor_sha256.insert(
+                    self.remote[item.tensor_idx].name.clone(),
+                    hex::encode(f.tensor_digest.finalize_reset()),
+                );
+                // Padding is zero in the output and in both digests.
+                let end = pad(*f.written, self.alignment)?;
+                while *f.written < end {
+                    let len = (end - *f.written).min(BUFFER_BYTES as u64) as usize;
+                    write_all_at(self.file, &ZEROS[..len], *f.written)?;
+                    f.digest.update(&ZEROS[..len]);
+                    *f.written += len as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Downloads `plans` over one connection per fork, writing each piece at its final
+/// offset. `file` must share its cursor with `output`'s file, which is left at the end.
+#[allow(clippy::too_many_arguments)]
+async fn write_parallel<S: RangeSource, W>(
+    source: &mut S,
+    mut forks: Vec<S>,
+    plans: &[RangePlan],
+    remote: &[&Tensor],
+    model: &ParsedModel,
+    header: &OutputHeader,
+    prefilled: &BTreeMap<u64, u64>,
+    file: &File,
+    output: &mut HashWriter<W>,
+    tensor_sha256: &mut BTreeMap<String, String>,
+    synced: &mut u64,
+    checkpoint: Option<&ResumeCheckpoint>,
+    local_remaining: u64,
+    progress: &mut DownloadProgress<'_>,
+) -> Result<()> {
+    let mut out_start = Vec::with_capacity(remote.len());
+    let mut end = output.written;
+    for tensor in remote {
+        out_start.push(end);
+        end = pad(end + tensor.nbytes, header.alignment)?;
+    }
+    let cancel = progress.cancel;
+    let HashWriter {
+        digest, written, ..
+    } = output;
+    let group = ParallelGroup {
+        plans,
+        remote,
+        data_offsets: &model.data_offsets,
+        file,
+        cancel,
+        alignment: header.alignment,
+        prefilled,
+        checkpoint,
+        out_start,
+        next_plan: AtomicUsize::new(0),
+        done: plans.iter().map(|_| AtomicBool::new(false)).collect(),
+        base: *written + local_remaining,
+        total: header.exact_size,
+        progress: Mutex::new((progress, 0)),
+        frontier: tokio::sync::Mutex::new(Frontier {
+            next: 0,
+            written,
+            digest,
+            tensor_digest: Sha256::new(),
+            tensor_sha256,
+            synced,
+            buf: vec![0; BUFFER_BYTES],
+        }),
+    };
+    let streams = forks.iter_mut().map(|fork| group.stream(fork)).collect();
+    let result = until_cancelled(cancel, try_join_all(streams)).await;
+    for fork in &forks {
+        source.absorb(fork.stats());
+    }
+    result??;
+    let frontier = group.frontier.into_inner();
+    if frontier.next != plans.len() || *frontier.written != end {
+        return Err(RecomposeError::Integrity(
+            "parallel download left the output incomplete".into(),
+        ));
+    }
+    let mut cursor = file;
+    cursor.seek(SeekFrom::Start(end))?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn write_stage(
     source: &mut impl RangeSource,
@@ -2419,6 +2840,7 @@ async fn write_stage(
     selected: &[&Tensor],
     header: &OutputHeader,
     options: &RecomposeOptions,
+    workers: usize,
     file: impl Read + Write + Send,
     sync: Option<&File>,
     tensor_sha256: &mut BTreeMap<String, String>,
@@ -2462,19 +2884,7 @@ async fn write_stage(
             let before = output.written;
             output.pad_to(pad(before, header.alignment)?, progress.cancel)?;
             progress.wrote(output.written - before);
-            if let Some(file) = sync.filter(|_| output.written - synced >= SYNC_BYTES) {
-                sync_file(file).await?;
-                synced = output.written;
-                if let Some(checkpoint) = checkpoint.filter(|_| !tensor_sha256.is_empty()) {
-                    if let Err(error) = save_checkpoint(checkpoint, tensor_sha256).await {
-                        tracing::warn!(
-                            path = %checkpoint.path.display(),
-                            %error,
-                            "could not update partial download resume checkpoint"
-                        );
-                    }
-                }
-            }
+            sync_due(sync, checkpoint, output.written, &mut synced, tensor_sha256).await?;
             progress.report(output.written + local_remaining, header.exact_size);
             pending = &pending[1..];
             continue;
@@ -2485,7 +2895,34 @@ async fn write_stage(
             .take_while(|tensor| !tensor_sha256.contains_key(&tensor.name))
             .count();
         let remote = &pending[..count];
-        for plan in plan_ranges(remote, &model.data_offsets, options) {
+        let plans: Vec<_> = plan_ranges(remote, &model.data_offsets, options).collect();
+        // One range gains nothing from forking. Streams write by position, so they need the
+        // real file handle; a generic writer is always filled sequentially.
+        let forks = sync
+            .filter(|_| workers > 1 && plans.len() > 1)
+            .and_then(|_| (0..workers.min(plans.len())).map(|_| source.fork()).collect());
+        if let (Some(forks), Some(file)) = (forks, sync) {
+            write_parallel(
+                source,
+                forks,
+                &plans,
+                remote,
+                model,
+                header,
+                prefilled,
+                file,
+                &mut output,
+                tensor_sha256,
+                &mut synced,
+                checkpoint,
+                local_remaining,
+                progress,
+            )
+            .await?;
+            pending = &pending[count..];
+            continue;
+        }
+        for plan in &plans {
             let mut pos = plan.start;
             let mut item_idx = 0;
             until_cancelled(
@@ -2545,19 +2982,7 @@ async fn write_stage(
             if pos != plan.end_inclusive + 1 {
                 return Err(http("incomplete range data"));
             }
-            if let Some(file) = sync.filter(|_| output.written - synced >= SYNC_BYTES) {
-                sync_file(file).await?;
-                synced = output.written;
-                if let Some(checkpoint) = checkpoint.filter(|_| !tensor_sha256.is_empty()) {
-                    if let Err(error) = save_checkpoint(checkpoint, tensor_sha256).await {
-                        tracing::warn!(
-                            path = %checkpoint.path.display(),
-                            %error,
-                            "could not update partial download resume checkpoint"
-                        );
-                    }
-                }
-            }
+            sync_due(sync, checkpoint, output.written, &mut synced, tensor_sha256).await?;
         }
         pending = &pending[count..];
     }
@@ -2610,6 +3035,32 @@ pub async fn recompose_model_with_progress(
     sibling: Option<SiblingSource<'_>>,
     progress: &mut DownloadProgress<'_>,
 ) -> Result<RecomposeReport> {
+    recompose_model(
+        source,
+        model,
+        spec,
+        dest,
+        space,
+        options,
+        sibling,
+        progress,
+        download_concurrency(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recompose_model(
+    source: &mut impl RangeSource,
+    model: &ParsedModel,
+    spec: &StageSliceSpec,
+    dest: &Path,
+    space: &dyn SpaceChecker,
+    options: &RecomposeOptions,
+    sibling: Option<SiblingSource<'_>>,
+    progress: &mut DownloadProgress<'_>,
+    workers: usize,
+) -> Result<RecomposeReport> {
     check_cancelled(progress.cancel)?;
     check_header_sha256(
         &model.info.header_sha256,
@@ -2631,8 +3082,13 @@ pub async fn recompose_model_with_progress(
         verified_bytes,
     } = PartialFile::open_resumable(dest, &model.info.header_sha256, &header, &selected, progress)
         .await?;
+    let required = header.exact_size.saturating_add(options.disk_reserve_bytes);
     let extra_needed = header.exact_size.saturating_sub(verified_bytes);
-    check_space(space, dest, extra_needed, options.disk_reserve_bytes)?;
+    if let Err(err) = check_space(space, dest, extra_needed, options.disk_reserve_bytes) {
+        partial.keep_on_drop = false;
+        drop(partial);
+        return Err(err);
+    }
     progress.report(verified_bytes, header.exact_size);
     if let Some(sibling) = sibling {
         if sibling.sibling_dir != parent_dir(dest)
@@ -2662,7 +3118,7 @@ pub async fn recompose_model_with_progress(
                 });
                 offset = pad(offset + tensor.nbytes, header.alignment)?;
             }
-            let dest = dest.to_path_buf();
+            let dest_buf = dest.to_path_buf();
             let dir = sibling.sibling_dir.to_path_buf();
             let model_fp = sibling.expected_model_fp.to_owned();
             let commit = sibling.expected_commit_sha.to_owned();
@@ -2676,9 +3132,9 @@ pub async fn recompose_model_with_progress(
                         expected_commit_sha: &commit,
                         expected_header_sha256: &header_sha,
                     };
-                    copy_siblings(
+                    if let Err(err) = copy_siblings(
                         &mut partial,
-                        &dest,
+                        &dest_buf,
                         targets,
                         &sibling,
                         cancel,
@@ -2686,10 +3142,15 @@ pub async fn recompose_model_with_progress(
                         &mut copied,
                         &mut prefilled,
                         &mut reservation,
-                    )?;
+                    ) {
+                        partial.keep_on_drop = false;
+                        drop(partial);
+                        return Err(err);
+                    }
                     Ok((partial, copied, prefilled, reservation))
                 })
-                .await?;
+                .await
+                .map_err(|err| map_enospc(err, required, space, dest))?;
         }
     }
     partial.keep_on_drop = false;
@@ -2711,6 +3172,7 @@ pub async fn recompose_model_with_progress(
         &selected,
         &header,
         &options,
+        workers,
         &mut partial.file,
         Some(&file),
         &mut copied,
@@ -2722,10 +3184,27 @@ pub async fn recompose_model_with_progress(
     {
         Ok(sha) => sha,
         Err(err) => {
+            if matches!(&err, RecomposeError::Io(io_err) if is_enospc(io_err)) {
+                partial.keep_on_drop = false;
+                drop(file);
+                drop(partial);
+                return Err(map_enospc(err, required, space, dest));
+            }
             if matches!(err, RecomposeError::Cancelled | RecomposeError::Http(_))
                 && !copied.is_empty()
             {
                 if let Err(save_err) = sync_and_save_checkpoint(&file, &checkpoint, &copied).await {
+                    if is_enospc(&save_err) {
+                        partial.keep_on_drop = false;
+                        drop(file);
+                        drop(partial);
+                        return Err(map_enospc(
+                            RecomposeError::Io(save_err),
+                            required,
+                            space,
+                            dest,
+                        ));
+                    }
                     tracing::warn!(
                         path = %checkpoint.path.display(),
                         %save_err,
@@ -2739,7 +3218,9 @@ pub async fn recompose_model_with_progress(
         }
     };
     drop(file);
-    install_partial(partial, dest, progress).await?;
+    install_partial(partial, dest, progress)
+        .await
+        .map_err(|err| map_enospc(err, required, space, dest))?;
     let stats = source.stats();
     Ok(RecomposeReport {
         output_bytes: header.exact_size,
@@ -3266,6 +3747,7 @@ pub(crate) async fn transfer_external_file(
     validate_file_sha256(expected_sha256)?;
     prepare_destination(dest)?;
     check_space(space, dest, expected_size, DISK_RESERVE_BYTES)?;
+    let required = expected_size.saturating_add(DISK_RESERVE_BYTES);
     let mut partial = PartialFile::open(dest)?;
     let mut transfer = PleTransfer {
         output: HashWriter::new(&mut partial.file),
@@ -3294,14 +3776,22 @@ pub(crate) async fn transfer_external_file(
                         "incorrect external file SHA-256".into(),
                     ));
                 }
-                install_partial(partial, dest, progress).await?;
+                install_partial(partial, dest, progress)
+                    .await
+                    .map_err(|err| map_enospc(err, required, space, dest))?;
                 let stamp = file_stamp(dest, expected_size)?.ok_or_else(|| {
                     RecomposeError::Integrity("installed external file changed".into())
                 })?;
                 progress.report(expected_size, expected_size);
                 return Ok(stamp);
             }
-            Err(AttemptError::Stop(error)) => return Err(error),
+            Err(AttemptError::Stop(error)) => {
+                if matches!(&error, RecomposeError::Io(io_err) if is_enospc(io_err)) {
+                    drop(partial);
+                    return Err(map_enospc(error, required, space, dest));
+                }
+                return Err(error);
+            }
             Err(AttemptError::Retry(error, retry_after)) => {
                 if attempt + 1 == MAX_ATTEMPTS || transfer.output.written == expected_size {
                     return Err(error);
@@ -4193,7 +4683,17 @@ pub(crate) mod tests {
         client: HttpDownloadClient,
         base: String,
         log: std::sync::Arc<std::sync::Mutex<Vec<Request>>>,
+        max_in_flight: Arc<AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
+    }
+
+    /// Counts a request as in flight from its headers until its connection task ends.
+    struct InFlight(Arc<AtomicUsize>);
+
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl Server {
@@ -4238,6 +4738,9 @@ pub(crate) mod tests {
             let base = format!("https://huggingface.co:{}", addr.port());
             let log = Arc::new(Mutex::new(Vec::new()));
             let requests = log.clone();
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_in_flight = Arc::new(AtomicUsize::new(0));
+            let (active, peak) = (in_flight.clone(), max_in_flight.clone());
             let handler = Arc::new(handler);
             let task = tokio::spawn(async move {
                 let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
@@ -4250,6 +4753,7 @@ pub(crate) mod tests {
                             let acceptor = acceptor.clone();
                             let requests = requests.clone();
                             let handler = handler.clone();
+                            let (active, peak) = (active.clone(), peak.clone());
                             connections.spawn(async move {
                                 let Ok(stream) = acceptor.accept(stream).await else { return };
                                 let mut stream = BufReader::new(stream);
@@ -4283,6 +4787,8 @@ pub(crate) mod tests {
                                     log.push(request.clone());
                                     index
                                 };
+                                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                                let _in_flight = InFlight(active);
                                 let reply = handler(index, &request);
                                 let head = format!("HTTP/1.1 {}\r\nConnection: close\r\n{}\r\n", reply.status, reply.headers);
                                 if stream.get_mut().write_all(head.as_bytes()).await.is_err() {
@@ -4311,6 +4817,7 @@ pub(crate) mod tests {
                 client,
                 base,
                 log,
+                max_in_flight,
                 task,
             }
         }
@@ -4914,6 +5421,7 @@ pub(crate) mod tests {
             &selected,
             &header,
             &Default::default(),
+            1,
             FullDisk(&mut partial.file, header.data_offset as usize + 8),
             None,
             &mut tensor_sha256,
@@ -6817,6 +7325,213 @@ pub(crate) mod tests {
         }
     }
 
+    /// Six 512 KiB tensors with position-dependent bytes: a misplaced or reordered
+    /// chunk changes the output and the digests.
+    fn parallel_model() -> Vec<u8> {
+        let mut weights = vec![weight("token_embd.weight", 32, 0x11)];
+        for layer in 0..6usize {
+            let mut tensor = weight(&format!("blk.{layer}.weight"), 512 * 1024, 0);
+            for (i, byte) in tensor.bytes.iter_mut().enumerate() {
+                *byte = (i * 31 + i / 251 + layer * 7) as u8;
+            }
+            weights.push(tensor);
+        }
+        gguf(3, 32, &metadata("qwen35moe", 6, 32), &weights)
+    }
+
+    /// Each tensor becomes two 256 KiB ranges, so a download has 13 ranges.
+    async fn recompose_parallel(
+        server: &Server,
+        size: u64,
+        dest: &Path,
+        workers: usize,
+        cancel: &AtomicBool,
+    ) -> Result<(RecomposeReport, Vec<(u64, u64)>)> {
+        let mut source = server.source(&[Some(size)]);
+        let model = inspect_model(&mut source).await?;
+        let options = RecomposeOptions {
+            max_range_bytes: 256 * 1024,
+            ..Default::default()
+        };
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let sink = reports.clone();
+        let mut on_progress = move |done, total| sink.lock().unwrap().push((done, total));
+        let mut progress = DownloadProgress::new(cancel, &mut on_progress, 0, 0);
+        let report = recompose_model(
+            &mut source,
+            &model,
+            &stage(0, None),
+            dest,
+            &SPACE,
+            &options,
+            None,
+            &mut progress,
+            workers,
+        )
+        .await?;
+        let reports = reports.lock().unwrap().clone();
+        Ok((report, reports))
+    }
+
+    #[test]
+    fn download_concurrency_is_clamped() {
+        for (value, expected) in [
+            (None, DEFAULT_HTTP_RANGE_CONCURRENCY),
+            (Some("1"), 1),
+            (Some(" 6 "), 6),
+            (Some("0"), 1),
+            (Some("99"), MAX_HTTP_RANGE_CONCURRENCY),
+            (Some("many"), DEFAULT_HTTP_RANGE_CONCURRENCY),
+        ] {
+            assert_eq!(parse_concurrency(value), expected, "{value:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_parallel_ranges_overlap_and_match_sequential_output() {
+        let dir = TempDir::new();
+        let file = parallel_model();
+        let size = file.len() as u64;
+        let mut runs = Vec::new();
+        for workers in [1, 4] {
+            let body = file.clone();
+            let server = Server::start_streaming(
+                move |_, request| Reply::range(request, &body),
+                Duration::from_millis(20),
+            )
+            .await;
+            let dest = dir.path(&format!("out-{workers}.gguf"));
+            let cancel = AtomicBool::new(false);
+            let (report, progress) = recompose_parallel(&server, size, &dest, workers, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(server.requests().len(), 1 + 13);
+            assert!(!partial_path(&dest).exists() && !resume_path(&dest).exists());
+            runs.push((
+                server.max_in_flight.load(Ordering::SeqCst),
+                report,
+                fs::read(&dest).unwrap(),
+                progress,
+            ));
+        }
+        let [(seq_peak, seq, seq_bytes, seq_progress), (par_peak, par, par_bytes, par_progress)] =
+            <[_; 2]>::try_from(runs).ok().unwrap();
+        assert_eq!(seq_peak, 1);
+        assert!((2..=4).contains(&par_peak), "peak in flight {par_peak}");
+        // Identical bytes mean identical per-tensor Merkle roots.
+        assert_eq!(par_bytes, seq_bytes);
+        assert_eq!(par.output_sha256, seq.output_sha256);
+        assert_eq!(par.tensor_sha256, seq.tensor_sha256);
+        assert_eq!(par.tensor_sha256.len(), 7);
+        assert_eq!(par.bytes_downloaded, seq.bytes_downloaded);
+        assert_eq!(par.range_requests, seq.range_requests);
+        assert_eq!(par_bytes.len() as u64, par.output_bytes);
+        for progress in [seq_progress, par_progress] {
+            assert!(progress.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            assert_eq!(progress.last(), Some(&(par.output_bytes, par.output_bytes)));
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_cancel_during_parallel_download_keeps_finished_tensors() {
+        let dir = TempDir::new();
+        let file = parallel_model();
+        let size = file.len() as u64;
+        let (fresh_body, resumed_body) = (file.clone(), file.clone());
+        let fresh_server =
+            Server::start(move |_, request| Reply::range(request, &fresh_body)).await;
+        let fresh_dest = dir.path("fresh.gguf");
+        let (fresh, _) =
+            recompose_parallel(&fresh_server, size, &fresh_dest, 1, &AtomicBool::new(false))
+                .await
+                .unwrap();
+
+        // After the first seven ranges, every stream hangs in the middle of a body.
+        let server = Server::start(move |index, request| {
+            let mut reply = Reply::range(request, &file);
+            if index >= 8 {
+                reply.body.truncate(reply.body.len() / 2);
+                reply.stall = true;
+            }
+            reply
+        })
+        .await;
+        let dest = dir.path("cancelled.gguf");
+        let cancel = AtomicBool::new(false);
+        let canceller = async {
+            while server.requests().len() < 12 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Let the finished ranges reach the frontier before cancelling.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel.store(true, Ordering::Relaxed);
+        };
+        let (result, ()) = tokio::time::timeout(
+            Duration::from_secs(2),
+            async { tokio::join!(recompose_parallel(&server, size, &dest, 4, &cancel), canceller) },
+        )
+        .await
+        .expect("cancel must stop every stream promptly");
+        assert!(matches!(result, Err(RecomposeError::Cancelled)), "{result:?}");
+        assert!(!dest.exists());
+        assert!(partial_path(&dest).is_file());
+        let saved: PartialResume =
+            serde_json::from_slice(&fs::read(resume_path(&dest)).unwrap()).unwrap();
+        assert!(!saved.tensor_sha256.is_empty());
+        assert!(saved.tensor_sha256.len() < 7);
+
+        let resumed_server =
+            Server::start(move |_, request| Reply::range(request, &resumed_body)).await;
+        let (resumed, _) =
+            recompose_parallel(&resumed_server, size, &dest, 4, &AtomicBool::new(false))
+                .await
+                .unwrap();
+        assert!(resumed.bytes_downloaded < fresh.bytes_downloaded);
+        assert_eq!(resumed.output_sha256, fresh.output_sha256);
+        assert_eq!(resumed.tensor_sha256, fresh.tensor_sha256);
+        assert_eq!(fs::read(&dest).unwrap(), fs::read(&fresh_dest).unwrap());
+        assert!(!partial_path(&dest).exists() && !resume_path(&dest).exists());
+    }
+
+    #[tokio::test]
+    async fn tls_remote_change_aborts_parallel_streams_without_hanging() {
+        let dir = TempDir::new();
+        for drift in [false, true] {
+            let file = parallel_model();
+            let size = file.len() as u64;
+            // Three streams hang mid-body while the fourth request discovers the change.
+            let server = Server::start(move |index, request| {
+                if index == 4 && !drift {
+                    return Reply::empty("412 Precondition Failed", "Content-Length: 0\r\n");
+                }
+                let mut reply = Reply::range(request, &file);
+                if index == 4 {
+                    reply.headers = reply.headers.replace("file-v1", "file-v2");
+                } else if index > 0 {
+                    reply.body.truncate(reply.body.len() / 2);
+                    reply.stall = true;
+                }
+                reply
+            })
+            .await;
+            let dest = dir.path("drift.gguf");
+            let cancel = AtomicBool::new(false);
+            // The stall timeout is 3 s: finishing sooner proves the siblings were dropped.
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                recompose_parallel(&server, size, &dest, 4, &cancel),
+            )
+            .await
+            .expect("remote change must abort sibling streams");
+            assert!(
+                matches!(result, Err(RecomposeError::RemoteChanged)),
+                "{result:?}"
+            );
+            assert_not_installed(&dest);
+            assert!(!resume_path(&dest).exists());
+        }
+    }
+
     #[tokio::test]
     async fn resumes_after_cancel_and_matches_fresh_download() {
         let dir = TempDir::new();
@@ -6969,6 +7684,333 @@ pub(crate) mod tests {
         assert_eq!(resumed_report.output_sha256, fresh_report.output_sha256);
         assert_eq!(fs::read(&dest).unwrap(), fs::read(&fresh_dest).unwrap());
         assert_eq!(resumed_report.bytes_downloaded, 96);
+        assert!(!partial_path(&dest).exists());
+        assert!(!resume_path(&dest).exists());
+    }
+
+    #[tokio::test]
+    async fn enospc_error_maps_to_insufficient_space_and_cleans_partial_and_resume() {
+        let dir = TempDir::new();
+        let dest = dir.path("mapped.gguf");
+        let space = FreeSpace(42);
+
+        assert!(is_enospc(&io::Error::from(io::ErrorKind::StorageFull)));
+        #[cfg(unix)]
+        assert!(is_enospc(&io::Error::from_raw_os_error(
+            rustix::io::Errno::NOSPC.raw_os_error()
+        )));
+        assert!(!is_enospc(&io::Error::from(io::ErrorKind::PermissionDenied)));
+
+        let mapped = map_enospc(
+            RecomposeError::Io(io::Error::from(io::ErrorKind::StorageFull)),
+            1000,
+            &space,
+            &dest,
+        );
+        assert!(matches!(
+            mapped,
+            RecomposeError::InsufficientSpace {
+                required: 1000,
+                available: 42
+            }
+        ));
+        #[cfg(unix)]
+        {
+            let mapped_raw = map_enospc(
+                RecomposeError::Io(io::Error::from_raw_os_error(
+                    rustix::io::Errno::NOSPC.raw_os_error(),
+                )),
+                2000,
+                &space,
+                &dest,
+            );
+            assert!(matches!(
+                mapped_raw,
+                RecomposeError::InsufficientSpace {
+                    required: 2000,
+                    available: 42
+                }
+            ));
+        }
+        assert!(matches!(
+            map_enospc(
+                RecomposeError::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
+                1000,
+                &space,
+                &dest,
+            ),
+            RecomposeError::Io(err) if err.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert!(matches!(
+            map_enospc(RecomposeError::Cancelled, 1000, &space, &dest),
+            RecomposeError::Cancelled
+        ));
+
+        // Create a resumed partial with tensor 0 verified and checkpointed.
+        let (file, _) = coalescing_model(3 << 20, 64);
+        let spec = stage(0, Some(1));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut first_source = CancellingSource {
+            inner: MemorySource::new(vec![file.clone()]),
+            cancel: cancel.clone(),
+            cancel_after_requests: 1,
+        };
+        let model = inspect_model(&mut first_source.inner).await.unwrap();
+        let selected = select_stage_tensors(&model, &spec).unwrap();
+        let header = build_recomposed_header(&model, &selected).unwrap();
+        let mut on_progress = |_, _| {};
+        let mut progress = DownloadProgress::new(&cancel, &mut on_progress, 0, 0);
+        let err = recompose_model_with_progress(
+            &mut first_source,
+            &model,
+            &spec,
+            &dest,
+            &SPACE,
+            &Default::default(),
+            None,
+            &mut progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RecomposeError::Cancelled), "got {err}");
+        assert!(partial_path(&dest).is_file());
+        assert!(resume_path(&dest).is_file());
+
+        // Resume with 1 byte less than needed: InsufficientSpace must immediately delete both files.
+        let verified_bytes = pad(header.data_offset + selected[0].nbytes, header.alignment)
+            .unwrap()
+            .min(fs::metadata(partial_path(&dest)).unwrap().len());
+        let extra_needed = header.exact_size.saturating_sub(verified_bytes);
+        let required = extra_needed + DISK_RESERVE_BYTES;
+        let tight_space = FreeSpace(required - 1);
+        let resume_cancel = AtomicBool::new(false);
+        let mut on_resume_progress = |_, _| {};
+        let mut resume_progress =
+            DownloadProgress::new(&resume_cancel, &mut on_resume_progress, 0, 0);
+        let mut second_source = MemorySource::new(vec![file]);
+        let err = recompose_model_with_progress(
+            &mut second_source,
+            &model,
+            &spec,
+            &dest,
+            &tight_space,
+            &Default::default(),
+            None,
+            &mut resume_progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RecomposeError::InsufficientSpace {
+                    required: r,
+                    available: a
+                } if r == required && a == required - 1
+            ),
+            "got {err}"
+        );
+        assert!(!partial_path(&dest).exists());
+        assert!(!resume_path(&dest).exists());
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn enospc_during_write_removes_partial_and_resume_and_maps_error() {
+        struct StorageFullSource {
+            inner: MemorySource,
+        }
+        impl RangeSource for StorageFullSource {
+            fn file_count(&self) -> usize {
+                self.inner.file_count()
+            }
+            fn file_size(&self, file_idx: usize) -> Option<u64> {
+                self.inner.file_size(file_idx)
+            }
+            fn stats(&self) -> TransferStats {
+                self.inner.stats()
+            }
+            async fn read_range(
+                &mut self,
+                _file_idx: usize,
+                _range: Range<u64>,
+                _consume: impl FnMut(&[u8]) -> Result<()> + Send,
+            ) -> Result<()> {
+                Err(RecomposeError::Io(io::Error::from(
+                    io::ErrorKind::StorageFull,
+                )))
+            }
+        }
+
+        let dir = TempDir::new();
+        let (file, _) = coalescing_model(3 << 20, 64);
+        let spec = stage(0, Some(1));
+        let dest = dir.path("enospc_write.gguf");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut first_source = CancellingSource {
+            inner: MemorySource::new(vec![file.clone()]),
+            cancel: cancel.clone(),
+            cancel_after_requests: 1,
+        };
+        let model = inspect_model(&mut first_source.inner).await.unwrap();
+        let selected = select_stage_tensors(&model, &spec).unwrap();
+        let header = build_recomposed_header(&model, &selected).unwrap();
+        let mut on_progress = |_, _| {};
+        let mut progress = DownloadProgress::new(&cancel, &mut on_progress, 0, 0);
+        let err = recompose_model_with_progress(
+            &mut first_source,
+            &model,
+            &spec,
+            &dest,
+            &SPACE,
+            &Default::default(),
+            None,
+            &mut progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RecomposeError::Cancelled), "got {err}");
+        assert!(partial_path(&dest).is_file());
+        assert!(resume_path(&dest).is_file());
+
+        let avail = header.exact_size + DISK_RESERVE_BYTES + 123;
+        let expected_required = header.exact_size + DISK_RESERVE_BYTES;
+        let resume_cancel = AtomicBool::new(false);
+        let mut on_resume_progress = |_, _| {};
+        let mut resume_progress =
+            DownloadProgress::new(&resume_cancel, &mut on_resume_progress, 0, 0);
+        let mut failing_source = StorageFullSource {
+            inner: MemorySource::new(vec![file]),
+        };
+        let err = recompose_model_with_progress(
+            &mut failing_source,
+            &model,
+            &spec,
+            &dest,
+            &FreeSpace(avail),
+            &Default::default(),
+            None,
+            &mut resume_progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RecomposeError::InsufficientSpace {
+                    required,
+                    available
+                } if required == expected_required && available == avail
+            ),
+            "got {err}"
+        );
+        assert!(!partial_path(&dest).exists());
+        assert!(!resume_path(&dest).exists());
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn corrupt_partial_tail_is_truncated_before_space_check() {
+        struct DiskAwareSpace {
+            part_path: PathBuf,
+            free_bytes: u64,
+            observed_part_len: Arc<Mutex<Option<u64>>>,
+        }
+        impl SpaceChecker for DiskAwareSpace {
+            fn available_bytes(&self, _parent: &Path) -> io::Result<u64> {
+                let len = fs::metadata(&self.part_path).ok().map(|m| m.len());
+                *self.observed_part_len.lock().unwrap() = len;
+                Ok(self.free_bytes)
+            }
+        }
+
+        let dir = TempDir::new();
+        let (file, _) = coalescing_model(3 << 20, 64 * 1024);
+        let spec = stage(0, Some(1));
+        let fresh_dest = dir.path("fresh.gguf");
+        let mut fresh_source = MemorySource::new(vec![file.clone()]);
+        let fresh_report = recompose(
+            &mut fresh_source,
+            &spec,
+            &fresh_dest,
+            &SPACE,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+
+        let dest = dir.path("corrupt_tail.gguf");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut first_source = CancellingSource {
+            inner: MemorySource::new(vec![file.clone()]),
+            cancel: cancel.clone(),
+            cancel_after_requests: 1,
+        };
+        let model = inspect_model(&mut first_source.inner).await.unwrap();
+        let selected = select_stage_tensors(&model, &spec).unwrap();
+        let header = build_recomposed_header(&model, &selected).unwrap();
+        let mut on_progress = |_, _| {};
+        let mut progress = DownloadProgress::new(&cancel, &mut on_progress, 0, 0);
+        let err = recompose_model_with_progress(
+            &mut first_source,
+            &model,
+            &spec,
+            &dest,
+            &SPACE,
+            &Default::default(),
+            None,
+            &mut progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RecomposeError::Cancelled), "got {err}");
+
+        // Keep tensor 0 valid, append a corrupt tail up to header.exact_size, and record a bogus
+        // SHA-256 for tensor 1 so verify_resumable fails on tensor 1 with non-empty `copied`.
+        let part = partial_path(&dest);
+        let mut partial_bytes = fs::read(&part).unwrap();
+        let expected_verified =
+            pad(header.data_offset + selected[0].nbytes, header.alignment).unwrap();
+        assert!(expected_verified < header.exact_size);
+        partial_bytes.resize(header.exact_size as usize, 0xaa);
+        fs::write(&part, &partial_bytes).unwrap();
+        assert_eq!(fs::metadata(&part).unwrap().len(), header.exact_size);
+
+        let resume_file = resume_path(&dest);
+        let mut saved: PartialResume = serde_json::from_slice(&fs::read(&resume_file).unwrap()).unwrap();
+        saved
+            .tensor_sha256
+            .insert(selected[1].name.clone(), "0".repeat(64));
+        fs::write(&resume_file, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+        let observed = Arc::new(Mutex::new(None));
+        let extra_needed = header.exact_size - expected_verified;
+        let tight_space = DiskAwareSpace {
+            part_path: part.clone(),
+            free_bytes: extra_needed + DISK_RESERVE_BYTES,
+            observed_part_len: observed.clone(),
+        };
+        let resume_cancel = AtomicBool::new(false);
+        let mut on_resume_progress = |_, _| {};
+        let mut resume_progress =
+            DownloadProgress::new(&resume_cancel, &mut on_resume_progress, 0, 0);
+        let mut second_source = MemorySource::new(vec![file]);
+        let resumed_report = recompose_model_with_progress(
+            &mut second_source,
+            &model,
+            &spec,
+            &dest,
+            &tight_space,
+            &Default::default(),
+            None,
+            &mut resume_progress,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*observed.lock().unwrap(), Some(expected_verified));
+        assert_eq!(resumed_report.output_sha256, fresh_report.output_sha256);
+        assert_eq!(fs::read(&dest).unwrap(), fs::read(&fresh_dest).unwrap());
         assert!(!partial_path(&dest).exists());
         assert!(!resume_path(&dest).exists());
     }

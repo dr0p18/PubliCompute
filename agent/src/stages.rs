@@ -1677,7 +1677,7 @@ impl Stages {
             let cancel = AtomicBool::new(false);
             let result = {
                 let mut report = |done, total| progress.update(done, total);
-                let prepare = self.prepare_custom(a, role, &source, &cancel, &mut report);
+                let prepare = self.prepare_custom(a, role, &source, &guard, &cancel, &mut report);
                 tokio::pin!(prepare);
                 tokio::select! {
                     biased;

@@ -13,7 +13,7 @@ It will not be as fast as the same model running locally, but it enables people 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-blue.svg)](LICENSE)
 [![Platform: Linux x86_64 + WSL2](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20WSL2-informational.svg)](docs/beta-tester-guide.md)
 
-[Website](https://publicompute.com) · [Architecture](docs/architecture.md) · [Local API & Web UI](docs/publicompute-serve.md) · [Beta Guide](docs/beta-tester-guide.md) · [Windows WSL2](docs/windows-wsl2-guide.md) · [Codebase Map](docs/codebase-map.html) · [Contributing](CONTRIBUTING.md)
+[Website](https://publicompute.com) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Local API & Web UI](docs/publicompute-serve.md) · [Beta Guide](docs/beta-tester-guide.md) · [Windows WSL2](docs/windows-wsl2-guide.md) · [Codebase Map](https://publicompute.com/codebase-map) · [r/PubliCompute](https://www.reddit.com/r/PubliCompute/) · [Contributing](CONTRIBUTING.md)
 
 ---
 
@@ -67,7 +67,7 @@ The installer verifies your hardware and network, checks the Ed25519 release sig
 publicompute
 ```
 
-The interactive TUI opens directly into four choices (in clean **Simple** mode by default; toggle **Expert** mode anytime under `[X] Settings`):
+The interactive TUI opens directly into five main choices (in clean **Simple** mode by default; toggle **Expert** mode anytime under `[X] Settings`):
 
 ```text
   [1] Browse lobby            4 official launch rooms + open community rooms
@@ -152,7 +152,7 @@ Everything that runs on a contributor's machine is open source in this repositor
 | `engine/` | `patches/0001`–`0022` | Pinned `llama.cpp` base + deterministic reconstruction script (`engine/source.sh` verifies `HEAD^{tree}`). |
 | `web/chat/` | Embedded UI | Zero-login local browser chat UI served at `http://127.0.0.1:8421/ui/`. |
 | `tools/` | Install & packaging | Linux `systemd` unit, Windows 11 WSL2 installer, release packager, `tools/docmap/` HTML tree generator. |
-| `docs/` | Guides & maps | [Architecture](docs/architecture.md), [Local API](docs/publicompute-serve.md), [Beta Guide](docs/beta-tester-guide.md), [Codebase Map](docs/codebase-map.html). |
+| `docs/` | Guides & maps | [Architecture](docs/architecture.md), [Roadmap](docs/roadmap.md), [Local API](docs/publicompute-serve.md), [Beta Guide](docs/beta-tester-guide.md), [Codebase Map](https://publicompute.com/codebase-map) (local copy: `docs/codebase-map.html`). |
 
 For contributors and coding agents exploring the codebase, start with [AGENTS.md](AGENTS.md) and [docs/architecture.md](docs/architecture.md).
 
@@ -180,7 +180,7 @@ To reconstruct and build the patched CUDA `llama.cpp` engine (`sm_75`, `sm_86`, 
 
 ## Community TODO
 
-Post-beta priorities we want to build together:
+Post-beta priorities we want to build together — see the **[Full Contributor Roadmap](docs/roadmap.md)** for detailed specs, entry points, and "Where to start" hints for every item:
 
 - [ ] **Native Windows client (`x86_64-pc-windows-msvc`) & Gaming-Aware mode** — remove the WSL2 RAM ceiling and `.vhdx` NVMe overhead; auto-drain and pause smoothly when a game or 3D render launches, plus quiet "Silent Night" power/thermal profiles.
 - [ ] **Apple Silicon (Metal Unified Memory), AMD (ROCm / Vulkan) & Intel Arc** — treat high-RAM Macs (`64–192 GB`) as zero-PCIe-penalty anchors, and support multi-GPU single-stage (`--tensor-split`) on multi-card PCs.
@@ -217,9 +217,9 @@ Contributions are welcome, especially bug reports from real hardware and lines.
 - Follow the existing style: simple code, comments that explain why, no abstractions without a reason.
 - By contributing you agree that your work is released under the license of the files you change.
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and test commands. For a list of features to develop see [Community TODO](#community-todo); if you have an idea or implementation of a feature that isn't listed there, open a dedicated issue.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and test commands. For a list of features to develop see [Community TODO](#community-todo); if you have an idea or implementation of a feature that isn't listed there, open a dedicated issue or join the discussion on [r/PubliCompute](https://www.reddit.com/r/PubliCompute/).
 
-We put great effort into code readability and repo navigation (see [AGENTS.md](AGENTS.md), [docs/architecture.md](docs/architecture.md), and `docs/codebase-map.html`) to ensure everybody can contribute to PubliCompute.
+We put great effort into code readability and repo navigation (see [AGENTS.md](AGENTS.md), [docs/architecture.md](docs/architecture.md), and the interactive [Codebase Map](https://publicompute.com/codebase-map)) to ensure everybody can contribute to PubliCompute.
 
 If you'd like to help cover the cooperative's seed infrastructure and testing costs, you can support the project on [Ko-fi](https://ko-fi.com/jacopoleonardi).
 

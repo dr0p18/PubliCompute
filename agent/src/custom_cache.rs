@@ -356,6 +356,18 @@ pub(crate) struct ActiveGuard {
 }
 
 impl ActiveGuard {
+    pub(crate) fn set_layer_end(&self, end: u32) {
+        if end == 0 {
+            return;
+        }
+        let mut state = self.cache.0.state.lock().unwrap();
+        if let Some(item) = state.items.get_mut(&self.model_fp) {
+            item.entry.layer_end = end;
+        }
+        drop(state);
+        (self.cache.0.on_change)();
+    }
+
     pub(crate) fn set_prepared(&self, end: u32) {
         let mut state = self.cache.0.state.lock().unwrap();
         let mut stages_changed = false;
@@ -387,6 +399,24 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn resolve_entry_layer_end(entry: &mut CustomCacheEntry, cached_stages: &[CachedCustomStage]) {
+    if entry.layer_end > entry.layer_start {
+        return;
+    }
+    let resolved = cached_stages
+        .iter()
+        .find(|stage| stage.layer_start == entry.layer_start && stage.layer_end > entry.layer_start)
+        .or_else(|| {
+            cached_stages
+                .iter()
+                .find(|stage| stage.layer_end > entry.layer_start)
+        })
+        .map(|stage| stage.layer_end);
+    if let Some(end) = resolved {
+        entry.layer_end = end;
+    }
 }
 
 fn cached_stages_from_sidecars(
@@ -613,6 +643,7 @@ fn reconcile(custom_dir: &Path, cleanup: CleanupFile) -> io::Result<State> {
                 entry.ended_at = now();
             }
             let cached_stages = cached_stages_from_sidecars(&path, &model_fp, &stages);
+            resolve_entry_layer_end(&mut entry, &cached_stages);
             state.items.insert(
                 model_fp,
                 CacheItem {
@@ -804,6 +835,7 @@ impl CustomCache {
         };
         entry.bytes = bytes;
         entry.ended_at = item.entry.ended_at;
+        resolve_entry_layer_end(&mut entry, &cached_stages);
         item.entry = entry;
         item.completed_files = completed_files;
         item.cached_stages = cached_stages;
@@ -848,6 +880,7 @@ impl CustomCache {
                 false
             }
         };
+        resolve_entry_layer_end(&mut item.entry, &item.cached_stages);
         self.schedule(&mut state, model_fp);
         if let Err(error) = self.0.save(&state) {
             tracing::warn!(%error, "could not persist custom cache");
@@ -1905,5 +1938,158 @@ mod tests {
         let expected_bytes = fs::metadata(&stage_path).unwrap().len() + stage_sidecar_bytes;
         let list = cache.clean("list", None).await.unwrap();
         assert_eq!(list.entries[0].entry.bytes, expected_bytes);
+    }
+
+    #[tokio::test]
+    async fn set_layer_end_updates_entry_and_ignores_zero() {
+        let disk = TestCache::new();
+        let cache = disk.open().await;
+        let entry = CustomCacheEntry {
+            model_fp: disk.fp.clone(),
+            model_id: "tail-model".into(),
+            repo: "owner/repo".into(),
+            room_id: "room-tail".into(),
+            layer_start: 23,
+            layer_end: 0,
+            bytes: 0,
+            ended_at: 0,
+            status: CleanupStatus::Pending,
+        };
+        let guard = cache.mark_active(entry).unwrap();
+        assert_eq!(cache.entries()[0].entry.layer_end, 0);
+
+        let before = disk.changes.load(Ordering::Relaxed);
+        guard.set_layer_end(0);
+        assert_eq!(cache.entries()[0].entry.layer_end, 0);
+        assert_eq!(disk.changes.load(Ordering::Relaxed), before);
+
+        guard.set_layer_end(40);
+        assert_eq!(cache.entries()[0].entry.layer_end, 40);
+        assert!(disk.changes.load(Ordering::Relaxed) > before);
+
+        guard.set_layer_end(0);
+        assert_eq!(cache.entries()[0].entry.layer_end, 40);
+    }
+
+    #[tokio::test]
+    async fn layer_end_zero_backfills_from_cached_stages_on_mark_active_inactive_and_reconcile() {
+        let disk = TestCache::new();
+        let write_tail_stage = |start: u32, end: u32, is_head: bool, is_tail: bool| {
+            let path = disk
+                .dir
+                .join(stage_cache_filename(start, end, is_head, is_tail, false));
+            fs::write(&path, "tail weights").unwrap();
+            let stage = StageSidecar {
+                report: RecomposeReport {
+                    tensor_bytes: 0,
+                    output_bytes: 12,
+                    output_sha256: "f".repeat(64),
+                    tensor_sha256: BTreeMap::new(),
+                    bytes_downloaded: 12,
+                    range_requests: 1,
+                    n_layer: 40,
+                    architecture: "qwen4exp".into(),
+                },
+                model_fp: disk.fp.clone(),
+                model_id: "custom-model".into(),
+                repo: "owner/repo".into(),
+                room_id: "room-one".into(),
+                commit_sha: "a".repeat(40),
+                header_sha256: "b".repeat(64),
+                layer_start: start,
+                layer_end: end,
+                is_head,
+                is_tail,
+                include_mtp: false,
+                file_stamp: FileStamp::read(&fs::metadata(&path).unwrap()).unwrap(),
+                split_count: None,
+                ple_file: None,
+                mtp_file: None,
+            };
+            stage.save(&path).unwrap();
+            stage
+        };
+
+        // Exact layer_start match (23..40) preferred over another stage with layer_end > 23 (0..30).
+        write_tail_stage(0, 30, true, false);
+        let tail = write_tail_stage(23, 40, false, true);
+
+        // 1. reconcile: legacy cleanup.json entry with layer_end == 0 is backfilled and saved.
+        fs::create_dir_all(&disk.data).unwrap();
+        write_json(
+            &disk.data.join("pending-cleanup.json"),
+            &CleanupFile {
+                version: 1,
+                entries: vec![CustomCacheEntry {
+                    model_fp: disk.fp.clone(),
+                    model_id: tail.model_id.clone(),
+                    repo: tail.repo.clone(),
+                    room_id: tail.room_id.clone(),
+                    layer_start: 23,
+                    layer_end: 0,
+                    bytes: 0,
+                    ended_at: 1,
+                    status: CleanupStatus::Pending,
+                }],
+                completed_files: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        let cache = disk.open().await;
+        assert_eq!(cache.entries()[0].entry.layer_end, 40);
+        assert_eq!(disk.cleanup().entries[0].layer_end, 40);
+
+        // 2. mark_active: entry initialized with layer_end == 0 is backfilled from sidecars.
+        let guard = cache
+            .mark_active(CustomCacheEntry {
+                model_fp: disk.fp.clone(),
+                model_id: tail.model_id.clone(),
+                repo: tail.repo.clone(),
+                room_id: tail.room_id.clone(),
+                layer_start: 23,
+                layer_end: 0,
+                bytes: 0,
+                ended_at: 0,
+                status: CleanupStatus::Pending,
+            })
+            .unwrap();
+        assert_eq!(cache.entries()[0].entry.layer_end, 40);
+
+        // 3. mark_inactive: if entry still had layer_end == 0 before drop, it backfills before save.
+        {
+            let mut state = cache.0.state.lock().unwrap();
+            state.items.get_mut(&disk.fp).unwrap().entry.layer_end = 0;
+        }
+        drop(guard);
+        assert_eq!(cache.entries()[0].entry.layer_end, 40);
+        assert_eq!(disk.cleanup().entries[0].layer_end, 40);
+
+        // 4. fallback: when no stage has matching layer_start, pick any stage with layer_end > start.
+        let fallback_disk = TestCache::new();
+        let mut fallback_stage = tail.clone();
+        let path = fallback_disk
+            .dir
+            .join(stage_cache_filename(10, 52, false, true, false));
+        fs::write(&path, "tail weights").unwrap();
+        fallback_stage.model_fp = fallback_disk.fp.clone();
+        fallback_stage.layer_start = 10;
+        fallback_stage.layer_end = 52;
+        fallback_stage.file_stamp = FileStamp::read(&fs::metadata(&path).unwrap()).unwrap();
+        fallback_stage.save(&path).unwrap();
+        let fallback_cache = fallback_disk.open().await;
+        let _guard = fallback_cache
+            .mark_active(CustomCacheEntry {
+                model_fp: fallback_disk.fp.clone(),
+                model_id: "custom-model".into(),
+                repo: "owner/repo".into(),
+                room_id: "room-one".into(),
+                layer_start: 23,
+                layer_end: 0,
+                bytes: 0,
+                ended_at: 0,
+                status: CleanupStatus::Pending,
+            })
+            .unwrap();
+        assert_eq!(fallback_cache.entries()[0].entry.layer_end, 52);
     }
 }

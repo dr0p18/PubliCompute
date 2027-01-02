@@ -2968,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "publicompute"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "crossterm",
  "getrandom 0.4.3",
@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "publicompute-agent"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3030,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "publicompute-proto"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3047,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "publicompute-stage"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytes",
  "prost",

@@ -64,7 +64,7 @@ interrupt() {
 }
 trap interrupt HUP INT TERM
 
-default_version=0.6.0
+default_version=0.6.1
 version=${PUBLICOMPUTE_VERSION:-$default_version}
 case "$version" in
     ''|*[!A-Za-z0-9._-]*) fail 'Invalid package version.' ;;
